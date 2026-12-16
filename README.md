@@ -31,6 +31,9 @@ cat > ~/.lark-dsh-bridge/config.json <<'EOF'
   "dsh": {
     "provider": "magpie",
     "model": "nag-lumosolo/deepseek-flash"
+  },
+  "guest": {
+    "approvalTimeoutMs": 120000
   }
 }
 EOF
@@ -40,6 +43,8 @@ chmod 600 ~/.lark-dsh-bridge/config.json
 - 可选 `ownerOpenId`：`ou_...`。不填时启动时通过飞书「获取应用信息」接口自动识别应用 owner；
   两者都拿不到时，bot 会把收到的发送者 open_id 写进日志但不会执行，把日志里的 open_id 填回 `ownerOpenId` 再重启即可。
 - 可选 `dsh.executable` / `dsh.installDir` / `dsh.appDir`：自动找 `DeepSeek Harness.app`，找不到时手动指定。
+- 可选 `larkCli`：`lark-cli` 可执行文件路径（默认从 PATH / Homebrew 自动找）。
+- 可选 `guest.approvalTimeoutMs`：授权卡等待时长（毫秒，默认 120000）。
 - `dsh-home` 自动创建在 `~/.lark-dsh-bridge/dsh-home/`，软链 `~/.dsh/settings.yaml`、`~/.dsh/.env`，
   并生成 headless profile 的模型 patch。
 
@@ -51,17 +56,37 @@ npm install
 node src/main.js
 ```
 
-启动后在飞书私聊 bot 发一句话即可。第一版仅本人可触发（按 app owner / ownerOpenId），群聊需 `@bot`。
+启动后在飞书私聊 bot 发一句话即可。默认仅本人可触发（按 app owner / ownerOpenId），群聊需 `@bot`；本人可在群里用 `/allow group` 开启访客只读。
 
 ## 命令
 
 | 命令 | 作用 |
 |---|---|
 | `/new` | 清空当前会话上下文（工作目录不变） |
-| `/cd <路径>` | 切换工作目录并重置会话 |
-| `/status` | 查看会话、目录、模型、运行状态 |
-| `/stop` | 停止正在运行的任务，并清空排队消息 |
+| `/status` | 查看会话、目录、角色、运行状态 |
+| `/stop` | 停止当前 scope 正在运行的任务，并清空排队消息 |
 | `/help` | 帮助 |
+| `/cd <路径>`（仅本人） | 切换工作目录并重置会话 |
+| `/allow group`（仅本人） | 开启当前群的访客只读使用 |
+| `/revoke group`（仅本人） | 关闭当前群的访客只读使用 |
+| `/approve <编号> [round]`（仅本人） | 允许访客的一次访问 / 本轮允许（与授权卡按钮等价） |
+| `/deny <编号>`（仅本人） | 拒绝访客的访问请求 |
+
+## 群聊访客只读
+
+默认所有群都只有本人可触发。本人在群里发送 `/allow group` 后，该群成员可 `@bot` 以**访客只读**方式使用，`/revoke group` 关闭。
+
+- **本人**：全量读写，与私聊一致。
+- **访客**：只读；DSH 以 `read-only` 沙箱运行；写/改工具、bash 等执行类工具全部拒绝。
+- **本地文件**：访客调用 `read` / `read_image` / `glob` / `grep` 时，桥会向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号>`、`/deny <编号>`。本轮放行按类型独立生效（读文件 / 读文档 / 搜消息互不连带）。
+- **飞书文档**：访客通过 `feishu_read_doc` 工具读取。若文档协作者包含该群，或链接分享为组织内可读/公开可读，则自动放行；否则向本人发起授权。判断用本机 `lark-cli` 的本人 user 身份查询。
+- **飞书消息**：访客通过 `feishu_search_messages` 工具搜索本人消息，需本人授权（同样支持本轮放行）。
+- **会话隔离**：访客会话按「群 + 话题 + 用户」独立，不与本人共用上下文；卡片顶部带「访客只读」标签，等待授权时状态变为「等待本人授权」。
+- **前置授权**：本机 `lark-cli` 需绑定本人 user 身份并授权以下 scope：`docs:permission.member:retrieve`、`docs:permission.setting:read`、`search:message`。命令：
+  ```bash
+  lark-cli auth login --scope "docs:permission.member:retrieve docs:permission.setting:read search:message"
+  ```
+  未授权时「共享文档免授权」和「搜索本人消息」会失败（本地文件读取授权不受影响）。
 
 ## 卡片说明
 
@@ -92,5 +117,6 @@ npm test
 |---|---|
 | `~/.lark-dsh-bridge/config.json` | 密钥与配置（600） |
 | `~/.lark-dsh-bridge/sessions.json` | 各 scope 的 sessionId / cwd |
+| `~/.lark-dsh-bridge/access.json` | 已开启访客只读的群列表 |
 | `~/.lark-dsh-bridge/logs/bridge-YYYYMMDD.log` | 运行日志 |
 | `~/.lark-dsh-bridge/dsh-home/` | 桥专用 DSH_HOME（session 持久化在这里） |

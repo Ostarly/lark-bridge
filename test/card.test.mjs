@@ -121,6 +121,21 @@ test('群聊时副标题展示群名', () => {
   assert.equal(card.header.subtitle.content, '测试群名称');
 });
 
+test('访客卡片带访客只读标签，等待授权时显示橙色状态', () => {
+  const state = createRunState({ cwd: '/tmp', guest: true });
+  const card = renderCard(state);
+  assert.equal(card.header.text_tag_list.some((t) => t.text.content === '访客只读'), true);
+
+  state.approvalPending = { title: '读取本地文件', detail: '{"path":"/tmp/a.txt"}' };
+  const pending = renderCard(state);
+  assert.equal(pending.header.template, 'orange');
+  assert.ok(pending.header.title.content.includes('等待本人授权'));
+  assert.ok(JSON.stringify(pending).includes('等待本人授权'));
+
+  const ownerCard = renderCard(createRunState({ cwd: '/tmp' }));
+  assert.equal(ownerCard.header.text_tag_list.some((t) => t.text.content === '访客只读'), false);
+});
+
 test('formatDuration', () => {
   assert.equal(formatDuration(0), '0s');
   assert.equal(formatDuration(999), '0s');

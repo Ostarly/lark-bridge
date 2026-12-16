@@ -1,0 +1,54 @@
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+/**
+ * 群聊访客开关（默认全部关闭：群里只有本人可触发）。
+ * 数据：{ version: 1, enabledGroups: { [chatId]: { enabled, enabledAt, enabledBy, disabledAt? } } }
+ */
+export class AccessStore {
+  constructor(file) {
+    this.file = file;
+    this.data = { version: 1, enabledGroups: {} };
+    try {
+      if (existsSync(file)) {
+        const parsed = JSON.parse(readFileSync(file, 'utf8'));
+        if (parsed && typeof parsed === 'object' && parsed.enabledGroups && typeof parsed.enabledGroups === 'object') {
+          this.data = parsed;
+        }
+      }
+    } catch {
+      this.data = { version: 1, enabledGroups: {} };
+    }
+  }
+
+  isGroupEnabled(chatId) {
+    return Boolean(this.data.enabledGroups[chatId]?.enabled);
+  }
+
+  enableGroup(chatId, enabledBy) {
+    this.data.enabledGroups[chatId] = {
+      ...(this.data.enabledGroups[chatId] ?? {}),
+      enabled: true,
+      enabledAt: Date.now(),
+      enabledBy,
+    };
+    delete this.data.enabledGroups[chatId].disabledAt;
+    this.save();
+  }
+
+  disableGroup(chatId) {
+    const cur = this.data.enabledGroups[chatId];
+    if (!cur) return;
+    cur.enabled = false;
+    cur.disabledAt = Date.now();
+    this.save();
+  }
+
+  save() {
+    mkdirSync(dirname(this.file), { recursive: true });
+    const tmp = `${this.file}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(this.data, null, 2) + '\n', { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, this.file);
+  }
+}

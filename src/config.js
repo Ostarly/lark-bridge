@@ -46,6 +46,13 @@ export function loadConfig(stateDir) {
     throw new Error(`workspace 不存在或不是目录: ${workspace}`);
   }
 
+  const guestRaw = raw.guest && typeof raw.guest === 'object' ? raw.guest : {};
+  const approvalTimeoutMs = Number(guestRaw.approvalTimeoutMs);
+  const guest = {
+    approvalTimeoutMs:
+      Number.isFinite(approvalTimeoutMs) && approvalTimeoutMs > 0 ? approvalTimeoutMs : 120_000,
+  };
+
   return {
     path: configPath,
     appId,
@@ -57,6 +64,8 @@ export function loadConfig(stateDir) {
       typeof raw.ownerOpenId === 'string' && raw.ownerOpenId.startsWith('ou_')
         ? raw.ownerOpenId
         : undefined,
+    larkCli: typeof raw.larkCli === 'string' && raw.larkCli ? raw.larkCli : undefined,
+    guest,
     dsh: raw.dsh && typeof raw.dsh === 'object' ? raw.dsh : {},
   };
 }

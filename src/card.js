@@ -4,11 +4,13 @@ const TOOL_RESULT_SUMMARY_LIMIT = 300;
 
 export const CARD_TEXT_LIMIT = 12000;
 
-export function createRunState({ cwd, model, subtitle } = {}) {
+export function createRunState({ cwd, model, subtitle, guest = false } = {}) {
   return {
     cwd,
     model,
     subtitle,
+    guest,
+    approvalPending: null,
     sessionId: undefined,
     phase: 'starting', // starting | thinking | tool_running | generating
     thinking: [],
@@ -181,6 +183,9 @@ function statusOf(state) {
   if (state.terminal === 'done') {
     return { text: '已完成', template: 'green', icon: 'done_outlined', iconColor: 'green', tagColor: 'green' };
   }
+  if (state.approvalPending) {
+    return { text: '等待本人授权', template: 'orange', icon: 'time_outlined', iconColor: 'orange', tagColor: 'orange' };
+  }
   if (state.phase === 'tool_running') {
     return { text: '正在调用工具', template: 'blue', icon: 'loading_outlined', iconColor: 'blue', tagColor: 'blue' };
   }
@@ -206,6 +211,15 @@ function cardHeader(state) {
         text: { tag: 'plain_text', content: elapsed },
         color: s.tagColor,
       },
+      ...(state.guest
+        ? [
+            {
+              tag: 'text_tag',
+              text: { tag: 'plain_text', content: '访客只读' },
+              color: 'orange',
+            },
+          ]
+        : []),
     ],
     ...(state.subtitle ? { subtitle: { tag: 'plain_text', content: state.subtitle } } : {}),
     padding: '12px 16px 12px 16px',
@@ -342,6 +356,16 @@ export function renderCard(state) {
   const running = !state.terminal;
   const body = [];
   body.push(...blockElements(state));
+  if (running && state.approvalPending) {
+    const p = state.approvalPending;
+    body.push(
+      note(
+        `🔐 等待本人授权：${truncate(p.title || '访问请求', 80)}${
+          p.detail ? `（${truncate(p.detail, 160)}）` : ''
+        }`,
+      ),
+    );
+  }
 
   const hasText = state.blocks.some((b) => b.kind === 'text' && b.content.trim());
   const hasTools = state.tools.length > 0;

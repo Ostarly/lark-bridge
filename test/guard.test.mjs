@@ -1,0 +1,284 @@
+import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { ApprovalManager } from '../src/approvals.js';
+import { startGuardServer } from '../src/guard-server.js';
+
+class FakeChannel {
+  constructor() {
+    this.sent = [];
+    this.updated = [];
+    this._seen = 0;
+    this._waiters = [];
+  }
+  send(to, input, opts) {
+    const messageId = `m${this.sent.length + 1}`;
+    const msg = { messageId, to, input, opts };
+    this.sent.push(msg);
+    const waiter = this._waiters.shift();
+    if (waiter) waiter(msg);
+    return Promise.resolve({ messageId });
+  }
+  nextSend() {
+    if (this.sent.length > this._seen) return Promise.resolve(this.sent[this._seen++]);
+    return new Promise((resolve) => {
+      this._waiters.push((msg) => {
+        this._seen += 1;
+        resolve(msg);
+      });
+    });
+  }
+  updateCard(id, card) {
+    this.updated.push({ id, card });
+    return Promise.resolve();
+  }
+}
+
+function approvalIdFromCard(card) {
+  for (const el of card?.body?.elements ?? []) {
+    for (const behavior of el.behaviors ?? []) {
+      if (behavior?.value?.cmd === 'lark_dsh_approval' && behavior.value.decision === 'once') {
+        return behavior.value.id;
+      }
+    }
+  }
+  return null;
+}
+
+function guestRun(overrides = {}) {
+  return {
+    role: 'guest',
+    scope: 'oc_test',
+    chatId: 'oc_test',
+    guest: { openId: 'ou_guest', name: '测试访客' },
+    groupName: '测试群',
+    requestText: '帮我看一个文件',
+    roundAllowed: new Set(),
+    updateCard: null,
+    onPendingChange: () => {},
+    ...overrides,
+  };
+}
+
+function fakeLarkCli(dir) {
+  const file = join(dir, 'fake-lark-cli');
+  writeFileSync(
+    file,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const flag = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const out = (o) => { process.stdout.write(JSON.stringify(o)); process.exit(0); };
+if (args[0] === 'drive' && args[1] === '+member-list') {
+  const token = flag('--token') || '';
+  if (/sharedtoken/.test(token)) out({ ok: true, data: { members: [{ member_type: 'openchat', member_id: 'oc_test' }] } });
+  out({ ok: true, data: { members: [{ member_type: 'user', member_id: 'ou_x' }] } });
+}
+if (args[0] === 'drive' && args[1] === '+permission-get-setting') {
+  const token = flag('--token') || '';
+  if (/publictoken/.test(token)) out({ ok: true, data: { permission_public: { link_share_entity: 'tenant_readable' } } });
+  out({ ok: true, data: { permission_public: { link_share_entity: 'closed' } } });
+}
+if (args[0] === 'docs' && args[1] === '+fetch') {
+  out({ ok: true, data: { document: { content: '# 测试文档 ' + (flag('--doc') || '') } } });
+}
+if (args[0] === 'im' && args[1] === '+messages-search') {
+  out({ ok: true, data: { items: [{ chat_name: '产品群', sender: { name: '张三' }, create_time: '123', content: 'hello search' }] } });
+}
+out({ ok: false, error: { message: 'fake lark-cli unsupported: ' + args.join(' ') } });
+`,
+  );
+  chmodSync(file, 0o755);
+  return file;
+}
+
+async function post(base, path, body) {
+  const res = await fetch(base + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return res.json();
+}
+
+test('ApprovalManager：本人自动放行、访客需授权、拒绝非法操作人、超时拒绝', async () => {
+  const channel = new FakeChannel();
+  let owner = 'ou_owner';
+  const approvals = new ApprovalManager({
+    channel,
+    getOwnerId: () => owner,
+    timeoutMs: 500,
+  });
+  approvals.registerRun('owner-token', { role: 'owner', guest: {}, onPendingChange: () => {} });
+  assert.equal(await approvals.request({ token: 'owner-token', kind: 'tool', title: 't' }), 'once');
+  assert.equal(channel.sent.length, 0);
+
+  const run = guestRun();
+  approvals.registerRun('guest-token', run);
+  const p = approvals.request({
+    token: 'guest-token',
+    kind: 'tool',
+    title: '读取本地文件',
+    detail: '{"path":"/tmp/a"}',
+  });
+  const msg = await channel.nextSend();
+  assert.equal(msg.to, 'ou_owner');
+  const id = approvalIdFromCard(msg.input.card);
+  assert.ok(id);
+  assert.equal(approvals.decide(id, 'once', 'ou_guest').ok, false);
+  assert.equal(approvals.decide(id, 'once', 'ou_owner').ok, true);
+  assert.equal(await p, 'once');
+  assert.equal(channel.updated.length, 1);
+
+  // 本轮都允许：后续请求直接放行
+  const p2 = approvals.request({ token: 'guest-token', kind: 'tool', title: '读取本地文件' });
+  const msg2 = await channel.nextSend();
+  const id2 = approvalIdFromCard(msg2.input.card);
+  assert.equal(approvals.decide(id2, 'round', 'ou_owner').ok, true);
+  assert.equal(await p2, 'round');
+  assert.ok(run.roundAllowed.has('tool'));
+  assert.equal(await approvals.request({ token: 'guest-token', kind: 'tool', title: '读取本地文件' }), 'round');
+  assert.equal(channel.sent.length, 2);
+
+  // 超时
+  const timeoutManager = new ApprovalManager({
+    channel: new FakeChannel(),
+    getOwnerId: () => owner,
+    timeoutMs: 30,
+  });
+  timeoutManager.registerRun('t', guestRun());
+  assert.equal(await timeoutManager.request({ token: 't', kind: 'tool', title: '读取本地文件' }), 'deny');
+  owner = 'ou_owner';
+});
+
+test('guard server：访客工具白名单、逐次授权、本轮放行、文档分享判定、消息搜索', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-guard-test-'));
+  const channel = new FakeChannel();
+  const approvals = new ApprovalManager({
+    channel,
+    getOwnerId: () => 'ou_owner',
+    timeoutMs: 2000,
+  });
+  const guard = await startGuardServer({
+    approvals,
+    config: { larkCli: fakeLarkCli(dir) },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+  });
+  try {
+    approvals.registerRun('owner-token', { role: 'owner', guest: {}, onPendingChange: () => {} });
+    approvals.registerRun('guest-token', guestRun());
+
+    // 本人直接放行
+    assert.equal(
+      (await post(guard.url, '/guard', { token: 'owner-token', tool: 'read', input: {} })).decision,
+      'allow',
+    );
+    // 访客 bash 拒绝
+    const bash = await post(guard.url, '/guard', { token: 'guest-token', tool: 'bash', input: {} });
+    assert.equal(bash.decision, 'deny');
+    // 公开网页工具免授权
+    assert.equal(
+      (await post(guard.url, '/guard', { token: 'guest-token', tool: 'web_search', input: {} })).decision,
+      'allow',
+    );
+
+    // 读文件：逐次授权；拒绝/允许
+    let reqPromise = post(guard.url, '/guard', {
+      token: 'guest-token',
+      tool: 'read',
+      input: { path: '/tmp/a.txt' },
+    });
+    let msg = await channel.nextSend();
+    const id = approvalIdFromCard(msg.input.card);
+    assert.equal(approvals.decide(id, 'deny', 'ou_owner').ok, true);
+    assert.equal((await reqPromise).decision, 'deny');
+
+    reqPromise = post(guard.url, '/guard', {
+      token: 'guest-token',
+      tool: 'grep',
+      input: { pattern: 'foo' },
+    });
+    msg = await channel.nextSend();
+    assert.equal(approvals.decide(approvalIdFromCard(msg.input.card), 'round', 'ou_owner').ok, true);
+    assert.equal((await reqPromise).decision, 'allow');
+    // 本轮放行后，同类读工具不再弹窗
+    const sentBefore = channel.sent.length;
+    assert.equal(
+      (await post(guard.url, '/guard', { token: 'guest-token', tool: 'glob', input: {} })).decision,
+      'allow',
+    );
+    assert.equal(channel.sent.length, sentBefore);
+
+    // 已对群开放的文档：免授权读取
+    const shared = await post(guard.url, '/feishu/doc', {
+      token: 'guest-token',
+      url: 'https://presence.feishu.cn/docx/sharedtoken',
+    });
+    assert.equal(shared.ok, true);
+    assert.ok(shared.content.includes('测试文档'));
+    assert.equal(channel.sent.length, sentBefore);
+
+    // 公开链接文档：免授权读取
+    const pub = await post(guard.url, '/feishu/doc', {
+      token: 'guest-token',
+      url: 'https://presence.feishu.cn/docx/publictoken',
+    });
+    assert.equal(pub.ok, true);
+
+    // 私有文档：需授权；拒绝
+    reqPromise = post(guard.url, '/feishu/doc', {
+      token: 'guest-token',
+      url: 'https://presence.feishu.cn/docx/privatetoken',
+    });
+    msg = await channel.nextSend();
+    const docId = approvalIdFromCard(msg.input.card);
+    assert.ok(msg.input.card.body.elements[0].content.includes('读取飞书文档'));
+    assert.equal(approvals.decide(docId, 'deny', 'ou_owner').ok, true);
+    const denied = await reqPromise;
+    assert.equal(denied.ok, false);
+
+    // 私有文档：本轮都允许（仅作用于 doc 类型）
+    reqPromise = post(guard.url, '/feishu/doc', {
+      token: 'guest-token',
+      url: 'https://presence.feishu.cn/docx/privatetoken',
+    });
+    msg = await channel.nextSend();
+    assert.equal(approvals.decide(approvalIdFromCard(msg.input.card), 'round', 'ou_owner').ok, true);
+    const priv = await reqPromise;
+    assert.equal(priv.ok, true);
+
+    // doc 本轮放行后再次读取不再弹窗
+    const sentBefore2 = channel.sent.length;
+    const priv2 = await post(guard.url, '/feishu/doc', {
+      token: 'guest-token',
+      url: 'https://presence.feishu.cn/docx/privatetoken',
+    });
+    assert.equal(priv2.ok, true);
+    assert.equal(channel.sent.length, sentBefore2);
+
+    // 消息搜索仍需单独授权
+    reqPromise = post(guard.url, '/feishu/messages', {
+      token: 'guest-token',
+      query: 'hello',
+      limit: 3,
+    });
+    msg = await channel.nextSend();
+    assert.ok(msg.input.card.body.elements[0].content.includes('搜索本人飞书消息'));
+    assert.equal(approvals.decide(approvalIdFromCard(msg.input.card), 'once', 'ou_owner').ok, true);
+    const msgs = await reqPromise;
+    assert.equal(msgs.ok, true);
+    assert.ok(msgs.content.includes('hello search'));
+
+    // 无效 token 被拒绝
+    const bad = await post(guard.url, '/guard', {
+      token: 'nope',
+      tool: 'read',
+      input: {},
+    });
+    assert.equal(bad.decision, 'deny');
+  } finally {
+    await guard.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

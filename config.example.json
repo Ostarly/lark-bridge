@@ -8,5 +8,9 @@
   "dsh": {
     "provider": "magpie",
     "model": "nag-lumosolo/deepseek-flash"
-  }
+  },
+  "guest": {
+    "approvalTimeoutMs": 120000
+  },
+  "larkCli": "/opt/homebrew/bin/lark-cli"
 }
