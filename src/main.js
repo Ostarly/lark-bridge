@@ -1,8 +1,11 @@
 import { join } from 'node:path';
 import { createLarkChannel } from '@larksuite/channel';
+import { AccessStore } from './access.js';
+import { ApprovalManager } from './approvals.js';
 import { createBridge } from './bridge.js';
 import { loadConfig, resolveStateDir } from './config.js';
 import { prepareDshHome, resolveDsh } from './dsh.js';
+import { startGuardServer } from './guard-server.js';
 import { errorMessage, initLog, log } from './log.js';
 import { SessionStore } from './sessions.js';
 
@@ -43,6 +46,7 @@ async function main() {
   });
 
   const store = new SessionStore(join(stateDir, 'sessions.json'));
+  const access = new AccessStore(join(stateDir, 'access.json'));
   const channel = createLarkChannel({
     appId: config.appId,
     appSecret: config.appSecret,
@@ -56,13 +60,29 @@ async function main() {
       respondToMentionAll: false,
     },
     safety: { chatQueue: { enabled: false } },
+    resolveSenderNames: true,
     outbound: { streamThrottleMs: 400 },
     handshakeTimeoutMs: 8_000,
     httpTimeoutMs: 30_000,
     respectProxyEnv: true,
   });
 
-  const bridge = createBridge({ config, channel, dsh, store });
+  let bridge;
+  const approvals = new ApprovalManager({
+    channel,
+    getOwnerId: () => bridge?.getOwnerId() ?? config.ownerOpenId,
+    timeoutMs: config.guest?.approvalTimeoutMs,
+  });
+  const guard = await startGuardServer({ approvals, config, log });
+  bridge = createBridge({
+    config,
+    channel,
+    dsh,
+    store,
+    access,
+    approvals,
+    guardUrl: guard.url,
+  });
   await bridge.init();
   if (process.env.LARK_DSH_DEBUG === '1') {
     channel.onRawEvent('im.message.receive_v1', (raw) => {
@@ -93,6 +113,11 @@ async function main() {
     bridge.shutdown();
     try {
       await channel.disconnect();
+    } catch {
+      // 尽力而为。
+    }
+    try {
+      await guard.close();
     } catch {
       // 尽力而为。
     }

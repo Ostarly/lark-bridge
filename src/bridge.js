@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { isDirectory } from './config.js';
@@ -14,13 +15,21 @@ import {
 const HELP_MD = [
   '**飞书 ↔ DSH 命令**',
   '- `/new`：清空当前会话上下文（工作目录不变）',
-  '- `/cd <路径>`：切换工作目录并重置会话',
-  '- `/status`：查看当前会话、目录与运行状态',
+  '- `/status`：查看当前会话、目录、角色与运行状态',
   '- `/stop`：停止正在运行的任务（并清空排队消息）',
   '- `/help`：显示本帮助',
   '',
-  '直接发消息即可与 DSH 对话；群聊里需要 @我。',
+  '**仅本人可用**',
+  '- `/cd <路径>`：切换工作目录并重置会话',
+  '- `/allow group`：开启本群访客只读使用',
+  '- `/revoke group`：关闭本群访客只读使用',
+  '- `/approve <编号> [round]`：允许一次 / 本轮允许（授权卡按钮之外的后备方式）',
+  '- `/deny <编号>`：拒绝',
+  '',
+  '直接发消息即可与 DSH 对话；群聊里需要 @我；授权卡发到本人私聊。',
 ].join('\n');
+
+const OWNER_COMMANDS = new Set(['cd', 'allow', 'revoke', 'approve', 'deny']);
 
 const FORBIDDEN_DIRS = new Set([
   '/',
@@ -58,6 +67,13 @@ function buildTaskPrompt(ctx, { cwd }) {
   return [
     '<bridge_context>',
     '你在通过飞书（Lark）与用户对话，回复会以飞书卡片展示（支持 Markdown）。',
+    ...(ctx.guest
+      ? [
+          '当前是「访客只读」模式：你只能读取，不能修改任何文件，也不能调用写工具。',
+          '读取本地文件/搜索本地内容会被拦截并向本人请求授权；禁止使用 bash。',
+          '读取飞书文档请用 feishu_read_doc 工具（已对本群开放的文档免授权，私有文档需本人授权）；搜索本人飞书消息请用 feishu_search_messages 工具（需本人授权）。',
+        ]
+      : []),
     `会话：${ctx.scope}`,
     `用户：${ctx.msg.senderName || '用户'}`,
     `工作目录：${cwd}`,
@@ -68,7 +84,7 @@ function buildTaskPrompt(ctx, { cwd }) {
   ].join('\n');
 }
 
-export function createBridge({ config, channel, dsh, store }) {
+export function createBridge({ config, channel, dsh, store, access, approvals, guardUrl }) {
   const scopeStates = new Map();
   const chatNameCache = new Map();
   let ownerId = config.ownerOpenId;
@@ -103,7 +119,10 @@ export function createBridge({ config, channel, dsh, store }) {
       }
     }
     if (ownerId) {
-      log.info('访问控制：仅 owner 可触发', { owner: maskId(ownerId), source: ownerSource });
+      log.info('访问控制：本人全量读写；已开启群的访客只读且访问数据需本人授权', {
+        owner: maskId(ownerId),
+        source: ownerSource,
+      });
     } else {
       log.warn('ownerOpenId 未确定：收到的消息只会记录发送者 open_id，不会执行');
     }
@@ -111,6 +130,21 @@ export function createBridge({ config, channel, dsh, store }) {
     channel.on({
       message: (msg) => {
         void handleMessage(msg);
+      },
+      cardAction: async (evt) => {
+        try {
+          const value = evt?.action?.value;
+          if (!value || value.cmd !== 'lark_dsh_approval') return;
+          const res = approvals.decide(
+            String(value.id || ''),
+            String(value.decision || ''),
+            evt.operator?.openId,
+          );
+          return { toast: { type: res.ok ? 'success' : 'error', content: res.message } };
+        } catch (err) {
+          log.error('处理授权卡回调失败', { error: errorMessage(err) });
+          return { toast: { type: 'error', content: '处理失败' } };
+        }
       },
       reject: (evt) => log.debug('消息被 SDK 策略忽略', { reason: evt.reason, chatId: evt.chatId }),
       error: (err) => log.warn('飞书 SDK 错误', { error: errorMessage(err) }),
@@ -138,17 +172,35 @@ export function createBridge({ config, channel, dsh, store }) {
         });
         return;
       }
-      if (msg.senderId !== ownerId) {
-        log.debug('忽略非 owner 消息', { sender: maskId(msg.senderId) });
-        return;
+
+      const isOwner = msg.senderId === ownerId;
+      if (!isOwner) {
+        if (msg.chatType !== 'group') {
+          log.debug('忽略非本人私聊消息', { sender: maskId(msg.senderId) });
+          return;
+        }
+        if (!access.isGroupEnabled(msg.chatId)) {
+          log.info('忽略未开启群的访客消息', { chatId: msg.chatId, sender: maskId(msg.senderId) });
+          return;
+        }
       }
 
-      const scope = msg.threadId ? `${msg.chatId}:${msg.threadId}` : msg.chatId;
+      const baseScope = msg.threadId ? `${msg.chatId}:${msg.threadId}` : msg.chatId;
+      const scope = isOwner ? baseScope : `${baseScope}:guest:${msg.senderId}`;
       const sendOpts = {
         replyTo: msg.messageId,
         ...(msg.threadId ? { replyInThread: true } : {}),
       };
-      const ctx = { msg, scope, chatId: msg.chatId, sendOpts };
+      const ctx = {
+        msg,
+        scope,
+        chatId: msg.chatId,
+        sendOpts,
+        isOwner,
+        guest: !isOwner,
+        senderId: msg.senderId,
+        senderName: msg.senderName,
+      };
       const text = (msg.content ?? '').trim();
 
       if (text.startsWith('/') && (await handleCommand(ctx, text))) return;
@@ -162,7 +214,11 @@ export function createBridge({ config, channel, dsh, store }) {
         return;
       }
 
-      log.info('开始处理消息', { scope, textLen: text.length });
+      log.info(isOwner ? '开始处理消息' : '开始处理访客消息', {
+        scope,
+        textLen: text.length,
+        sender: maskId(msg.senderId),
+      });
       enqueue(ctx);
     } catch (err) {
       log.error('处理消息失败', { error: errorMessage(err) });
@@ -175,7 +231,11 @@ export function createBridge({ config, channel, dsh, store }) {
     const cmd = match[1].toLowerCase();
     const arg = (match[2] ?? '').trim();
     const st = getScope(ctx.scope);
-    log.info('执行命令', { cmd, scope: ctx.scope, hasArg: Boolean(arg) });
+    if (OWNER_COMMANDS.has(cmd) && !ctx.isOwner) {
+      await reply(ctx, '该命令仅本人可用。');
+      return true;
+    }
+    log.info('执行命令', { cmd, scope: ctx.scope, hasArg: Boolean(arg), guest: ctx.guest });
 
     switch (cmd) {
       case 'help':
@@ -184,18 +244,20 @@ export function createBridge({ config, channel, dsh, store }) {
       case 'status': {
         const saved = store.get(ctx.scope) ?? {};
         const cwd = saved.cwd || config.workspace;
-        await reply(
-          ctx,
-          [
-            '**状态**',
-            `- 会话：${saved.sessionId ? `\`${saved.sessionId}\`` : '新会话（下一条消息创建）'}`,
-            `- 工作目录：\`${cwd}\``,
-            `- 模型：\`${dsh.provider} / ${dsh.model}\``,
-            `- 权限：\`${config.permissionMode}\``,
-            `- 运行中：${st.active ? '是' : '否'}`,
-            `- 排队消息：${st.queue.length}`,
-          ].join('\n'),
-        );
+        const lines = [
+          '**状态**',
+          `- 角色：${ctx.isOwner ? '本人（读写）' : '访客（只读，访问数据需本人授权）'}`,
+          `- 会话：${saved.sessionId ? `\`${saved.sessionId}\`` : '新会话（下一条消息创建）'}`,
+          `- 工作目录：\`${cwd}\``,
+          `- 模型：\`${dsh.provider} / ${dsh.model}\``,
+          `- 权限：\`${ctx.isOwner ? config.permissionMode : 'read-only'}\``,
+        ];
+        if (ctx.msg.chatType === 'group') {
+          lines.push(`- 本群访客：${access.isGroupEnabled(ctx.chatId) ? '已开启' : '未开启'}`);
+        }
+        lines.push(`- 运行中：${st.active ? '是' : '否'}`);
+        lines.push(`- 排队消息：${st.queue.length}`);
+        await reply(ctx, lines.join('\n'));
         return true;
       }
       case 'new':
@@ -232,6 +294,45 @@ export function createBridge({ config, channel, dsh, store }) {
         await reply(ctx, `📁 工作目录已切换为 \`${target}\`，会话已重置。`);
         return true;
       }
+      case 'allow':
+      case 'revoke': {
+        if (arg.toLowerCase() !== 'group') {
+          await reply(ctx, `用法：\`/${cmd} group\`（在要操作的群聊里发送）`);
+          return true;
+        }
+        if (ctx.msg.chatType !== 'group') {
+          await reply(ctx, '请在群聊里发送该命令。');
+          return true;
+        }
+        if (cmd === 'allow') {
+          access.enableGroup(ctx.chatId, ownerId);
+          log.info('开启群访客只读', { chatId: ctx.chatId });
+          await reply(
+            ctx,
+            '✅ 已开启本群访客只读访问：群成员 @我 即可使用只读模式；访问你的本地文件、飞书文档/消息仍需在私聊里授权（已对本群开放的文档免授权）。',
+          );
+        } else {
+          access.disableGroup(ctx.chatId);
+          log.info('关闭群访客只读', { chatId: ctx.chatId });
+          await reply(ctx, '✅ 已关闭本群访客只读访问：本群重新仅本人可触发。');
+        }
+        return true;
+      }
+      case 'approve':
+      case 'deny': {
+        const parts = arg.split(/\s+/).filter(Boolean);
+        if (parts.length === 0) {
+          await reply(
+            ctx,
+            `用法：\`/${cmd} <编号>${cmd === 'approve' ? ' [round]' : ''}\`（编号见私聊授权卡）`,
+          );
+          return true;
+        }
+        const decision = cmd === 'deny' ? 'deny' : parts[1] === 'round' ? 'round' : 'once';
+        const res = approvals.decide(parts[0], decision, ctx.senderId);
+        await reply(ctx, res.ok ? `✅ ${res.message}` : `❌ ${res.message}`);
+        return true;
+      }
       case 'stop': {
         if (!st.active) {
           await reply(ctx, '当前没有运行中的任务。');
@@ -246,6 +347,22 @@ export function createBridge({ config, channel, dsh, store }) {
       }
       default:
         return false;
+    }
+  }
+
+  async function subtitleFor(ctx) {
+    // 私聊不展示副标题；群聊展示群名。
+    if (ctx.msg.chatType !== 'group') return undefined;
+    const chatId = ctx.msg.chatId;
+    if (chatNameCache.has(chatId)) return chatNameCache.get(chatId);
+    try {
+      const info = await channel.getChatInfo(chatId);
+      const name = info?.name?.trim() || undefined;
+      chatNameCache.set(chatId, name);
+      return name;
+    } catch (err) {
+      log.warn('获取群名称失败', { chatId, error: errorMessage(err) });
+      return undefined;
     }
   }
 
@@ -276,31 +393,38 @@ export function createBridge({ config, channel, dsh, store }) {
     }
   }
 
-  async function subtitleFor(ctx) {
-    // 私聊不展示副标题；群聊展示群名。
-    if (ctx.msg.chatType !== 'group') return undefined;
-    const chatId = ctx.msg.chatId;
-    if (chatNameCache.has(chatId)) return chatNameCache.get(chatId);
-    try {
-      const info = await channel.getChatInfo(chatId);
-      const name = info?.name?.trim() || undefined;
-      chatNameCache.set(chatId, name);
-      return name;
-    } catch (err) {
-      log.warn('获取群名称失败', { chatId, error: errorMessage(err) });
-      return undefined;
-    }
-  }
-
   async function runOne(ctx, st) {
     const saved = store.get(ctx.scope) ?? {};
     const cwd = saved.cwd || config.workspace;
     const subtitle = await subtitleFor(ctx);
-    const state = createRunState({ cwd, model: `${dsh.provider}/${dsh.model}`, subtitle });
+    const state = createRunState({
+      cwd,
+      model: `${dsh.provider}/${dsh.model}`,
+      subtitle,
+      guest: ctx.guest,
+    });
     const active = { stopping: false, stop: null };
     st.active = active;
     let followUp = null;
-    log.info('开始运行 DSH', { scope: ctx.scope, cwd, sessionId: saved.sessionId ?? null });
+    const token = randomBytes(16).toString('hex');
+    const runCtx = {
+      token,
+      role: ctx.isOwner ? 'owner' : 'guest',
+      scope: ctx.scope,
+      chatId: ctx.chatId,
+      threadId: ctx.msg.threadId,
+      guest: { openId: ctx.senderId, name: ctx.senderName || '' },
+      groupName: subtitle,
+      requestText: (ctx.msg.content ?? '').trim().slice(0, 1000),
+      roundAllowed: new Set(),
+      updateCard: null,
+      onPendingChange: (pending) => {
+        state.approvalPending = pending;
+        runCtx.updateCard?.();
+      },
+    };
+    approvals.registerRun(token, runCtx);
+    log.info('开始运行 DSH', { scope: ctx.scope, role: runCtx.role, cwd, sessionId: saved.sessionId ?? null });
 
     try {
       await channel.stream(
@@ -314,7 +438,8 @@ export function createBridge({ config, channel, dsh, store }) {
                   log.warn('卡片更新失败', { error: errorMessage(err) });
                 });
               };
-              // 顶部计时每秒刷新一次；DSH 事件稀疏时卡片也保持“活着”。
+              runCtx.updateCard = update;
+              // 顶部计时每秒刷新一次；DSH 事件稀疏或等待授权时卡片也保持“活着”。
               const timer = setInterval(() => {
                 if (!state.terminal) update();
               }, 1000);
@@ -325,7 +450,9 @@ export function createBridge({ config, channel, dsh, store }) {
                   task: buildTaskPrompt(ctx, { cwd }),
                   cwd,
                   sessionId: saved.sessionId,
-                  permissionMode: config.permissionMode,
+                  permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
+                  approvalPolicy: ctx.isOwner ? undefined : 'never',
+                  guard: { role: runCtx.role, url: guardUrl, token },
                   onEvent: (evt) => {
                     applyDshEvent(state, evt);
                     if (evt.type === 'session' && evt.sessionId) {
@@ -356,6 +483,7 @@ export function createBridge({ config, channel, dsh, store }) {
               await ctrl.update(renderCard(state)).catch((err) => {
                 log.warn('卡片最终更新失败', { error: errorMessage(err) });
               });
+              runCtx.updateCard = null;
               if (state.terminal === 'done' && state.finalText.length > CARD_TEXT_LIMIT) {
                 followUp = state.finalText;
               }
@@ -376,9 +504,17 @@ export function createBridge({ config, channel, dsh, store }) {
         // 这里再失败也没有更稳的出口了。
       }
     } finally {
+      approvals.finishRun(token);
+      state.approvalPending = null;
+      runCtx.updateCard = null;
       if (st.active === active) st.active = null;
     }
-    log.info('DSH 运行结束', { scope: ctx.scope, terminal: state.terminal, sessionId: state.sessionId ?? null });
+    log.info('DSH 运行结束', {
+      scope: ctx.scope,
+      role: runCtx.role,
+      terminal: state.terminal,
+      sessionId: state.sessionId ?? null,
+    });
 
     if (followUp) {
       try {
