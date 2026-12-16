@@ -94,7 +94,7 @@ node src/main.js
 
 卡片使用飞书 Card 2.0：
 
-- **顶部标题栏**：飞书 2.0 标题组件，浅色主题背景 + 标准图标 + 标题 + 时长标签 + 副标题。运行中蓝色（`loading_outlined`），完成绿色（`done_outlined`），出错红色（`warning_outlined`），停止灰色（`stop_outlined`）。
+- **顶部标题栏**：飞书 2.0 标题组件，浅色主题背景 + 标准图标 + 标题 + 时长标签 + 副标题。运行中蓝色（`time_outlined`），完成绿色（`done_outlined`），出错红色（`warning_outlined`），停止灰色（`stop_outlined`）。
 - **实时计时**：标题右侧标签每秒刷新，如 `1m 5s`；结束后显示总时长。
 - **副标题**：仅群聊展示（当前群名称）；私聊不展示。
 - **正文**：流式展示 DSH 的回复内容（按 DSH 提交的消息块刷新）。
