@@ -1,0 +1,21 @@
+/**
+ * 消息路由：
+ * - 群聊回复一律以「话题（thread）」形式挂在用户消息下（replyInThread），不在群主聊天流里直接回。
+ * - 会话范围按话题根消息隔离：顶层消息用自身 messageId 作为根；话题内后续消息用 rootId（缺省用 threadId），
+ *   从而在群里开启话题后，同话题后续对话仍落到同一个 session。
+ * - 本人 / 访客 scope 继续隔离（访客追加 :guest:<senderId>）。
+ */
+export function buildScope(msg, { isOwner }) {
+  const base =
+    msg.chatType === 'group'
+      ? `${msg.chatId}:${msg.rootId || msg.threadId || msg.messageId}`
+      : msg.chatId;
+  return isOwner ? base : `${base}:guest:${msg.senderId}`;
+}
+
+export function buildSendOpts(msg) {
+  return {
+    replyTo: msg.messageId,
+    ...(msg.chatType === 'group' ? { replyInThread: true } : {}),
+  };
+}
