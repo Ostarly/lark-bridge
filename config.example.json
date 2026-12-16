@@ -1,0 +1,12 @@
+{
+  "appId": "cli_xxx",
+  "appSecret": "REPLACE_ME",
+  "domain": "feishu",
+  "ownerOpenId": "ou_xxx",
+  "workspace": "/Users/you/your-project",
+  "permissionMode": "workspace-write",
+  "dsh": {
+    "provider": "magpie",
+    "model": "nag-lumosolo/deepseek-flash"
+  }
+}

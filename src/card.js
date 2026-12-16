@@ -1,0 +1,372 @@
+const TOOL_SUMMARY_LIMIT = 8000;
+const TOOL_INPUT_SUMMARY_LIMIT = 120;
+const TOOL_RESULT_SUMMARY_LIMIT = 300;
+
+export const CARD_TEXT_LIMIT = 12000;
+
+export function createRunState({ cwd, model, subtitle } = {}) {
+  return {
+    cwd,
+    model,
+    subtitle,
+    sessionId: undefined,
+    phase: 'starting', // starting | thinking | tool_running | generating
+    thinking: [],
+    tools: [],
+    blocks: [], // { kind: 'text', content } | { kind: 'tool', callId }
+    usage: null,
+    finalText: '',
+    terminal: null, // null | 'done' | 'interrupted' | 'error'
+    error: null,
+    completionNote: null,
+    startedAt: Date.now(),
+    finishedAt: undefined,
+  };
+}
+
+function markTerminal(state, terminal) {
+  state.terminal = terminal;
+  if (!state.finishedAt) state.finishedAt = Date.now();
+}
+
+function appendTextBlock(state, text) {
+  if (typeof text !== 'string' || !text) return;
+  const last = state.blocks[state.blocks.length - 1];
+  if (last && last.kind === 'text') {
+    last.content = last.content ? `${last.content}\n\n${text}` : text;
+  } else {
+    state.blocks.push({ kind: 'text', content: text });
+  }
+}
+
+/** 把 DSH headless --json 的一条事件合入渲染状态。 */
+export function applyDshEvent(state, evt) {
+  if (!evt || typeof evt !== 'object') return;
+  switch (evt.type) {
+    case 'session':
+      if (evt.sessionId) state.sessionId = evt.sessionId;
+      if (evt.cwd) state.cwd = evt.cwd;
+      return;
+    case 'status':
+      if (evt.phase === 'turn_start' || evt.phase === 'step_start') state.phase = 'thinking';
+      else if (evt.phase === 'step_end' && evt.usage) state.usage = evt.usage;
+      return;
+    case 'thinking':
+      if (evt.text) {
+        state.thinking.push(evt.text);
+        state.phase = 'thinking';
+      }
+      return;
+    case 'text':
+      if (evt.text) {
+        appendTextBlock(state, evt.text);
+        state.phase = 'generating';
+      }
+      return;
+    case 'tool_call':
+      state.tools.push({
+        callId: evt.callId,
+        tool: evt.tool,
+        input: evt.input,
+        status: 'running',
+        result: undefined,
+        error: undefined,
+      });
+      state.blocks.push({ kind: 'tool', callId: evt.callId });
+      state.phase = 'tool_running';
+      return;
+    case 'tool_result': {
+      const tool = state.tools.find((t) => t.callId === evt.callId);
+      if (tool) {
+        tool.status = evt.status === 'error' ? 'error' : 'completed';
+        tool.result = evt.result;
+        tool.error = evt.error;
+      }
+      state.phase = 'generating';
+      return;
+    }
+    case 'final': {
+      if (evt.sessionId) state.sessionId = evt.sessionId;
+      state.finalText = typeof evt.text === 'string' ? evt.text : '';
+      const last = [...state.blocks].reverse().find((b) => b.kind === 'text');
+      if (state.finalText.trim() && (!last || last.content.trim() !== state.finalText.trim())) {
+        appendTextBlock(state, state.finalText);
+      }
+      const kind = evt.reason?.kind;
+      if (kind === 'error') {
+        state.error = evt.reason?.error?.message || evt.reason?.message || 'DSH 运行失败';
+        markTerminal(state, 'error');
+      } else if (kind === 'interrupted' || kind === 'cancelled' || kind === 'aborted') {
+        markTerminal(state, 'interrupted');
+      } else {
+        markTerminal(state, 'done');
+        if (kind && kind !== 'completed') state.completionNote = `结束原因：${kind}`;
+      }
+      return;
+    }
+    case 'error':
+      state.error = evt.message || 'DSH 运行失败';
+      markTerminal(state, 'error');
+      return;
+    default:
+      return;
+  }
+}
+
+/** DSH 进程退出后补齐终止状态（例如被 /stop 杀掉或异常退出）。 */
+export function applyExit(state, exit, { stopping = false } = {}) {
+  if (!state.terminal) {
+    if (stopping) {
+      markTerminal(state, 'interrupted');
+    } else if (exit?.spawnError) {
+      state.error = `启动 DSH 失败：${exit.spawnError}`;
+      markTerminal(state, 'error');
+    } else if (exit?.code !== 0) {
+      const last = String(exit?.stderrTail || '').trim().split('\n').pop() || '';
+      state.error = `DSH 退出码 ${exit?.code ?? '未知'}${last ? `：${last.slice(0, 300)}` : ''}`;
+      markTerminal(state, 'error');
+    } else {
+      markTerminal(state, 'done');
+    }
+  } else if (state.terminal === 'done' && !stopping && typeof exit?.code === 'number' && exit.code !== 0) {
+    state.error = `DSH 退出码 ${exit.code}`;
+    markTerminal(state, 'error');
+    state.finishedAt = Date.now();
+  }
+}
+
+function markdown(content, extra = {}) {
+  return { tag: 'markdown', content, ...extra };
+}
+
+function note(content) {
+  return { tag: 'markdown', content, text_size: 'notation' };
+}
+
+function truncate(text, max) {
+  const s = String(text ?? '');
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+function flatten(text) {
+  return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function stringify(value) {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+export function formatDuration(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function statusOf(state) {
+  if (state.terminal === 'error') {
+    return { text: '出错了', template: 'red', icon: 'warning_outlined', iconColor: 'red', tagColor: 'red' };
+  }
+  if (state.terminal === 'interrupted') {
+    return { text: '已停止', template: 'grey', icon: 'stop_outlined', iconColor: 'grey', tagColor: 'neutral' };
+  }
+  if (state.terminal === 'done') {
+    return { text: '已完成', template: 'green', icon: 'done_outlined', iconColor: 'green', tagColor: 'green' };
+  }
+  if (state.phase === 'tool_running') {
+    return { text: '正在调用工具', template: 'blue', icon: 'loading_outlined', iconColor: 'blue', tagColor: 'blue' };
+  }
+  if (state.phase === 'generating') {
+    return { text: '正在生成', template: 'blue', icon: 'loading_outlined', iconColor: 'blue', tagColor: 'blue' };
+  }
+  if (state.phase === 'thinking') {
+    return { text: '正在思考', template: 'blue', icon: 'loading_outlined', iconColor: 'blue', tagColor: 'blue' };
+  }
+  return { text: '正在启动', template: 'blue', icon: 'loading_outlined', iconColor: 'blue', tagColor: 'blue' };
+}
+
+function cardHeader(state) {
+  const s = statusOf(state);
+  const elapsed = formatDuration((state.finishedAt ?? Date.now()) - state.startedAt);
+  return {
+    template: s.template,
+    icon: { tag: 'standard_icon', token: s.icon, color: s.iconColor },
+    title: { tag: 'plain_text', content: `DSH · ${s.text}` },
+    text_tag_list: [
+      {
+        tag: 'text_tag',
+        text: { tag: 'plain_text', content: elapsed },
+        color: s.tagColor,
+      },
+    ],
+    ...(state.subtitle ? { subtitle: { tag: 'plain_text', content: state.subtitle } } : {}),
+    padding: '12px 16px 12px 16px',
+  };
+}
+
+function collapsiblePanel({ title, expanded, border, body }) {
+  return {
+    tag: 'collapsible_panel',
+    expanded,
+    header: {
+      title: { tag: 'markdown', content: title },
+      vertical_align: 'center',
+      icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+      icon_position: 'follow_text',
+      icon_expanded_angle: -180,
+    },
+    border: { color: border, corner_radius: '5px' },
+    vertical_spacing: '8px',
+    padding: '8px 8px 8px 8px',
+    elements: [markdown(truncate(body, 12000), { text_size: 'notation' })],
+  };
+}
+
+function summarizeInput(input) {
+  if (input === undefined || input === null) return '';
+  let text;
+  if (typeof input === 'string') {
+    text = input;
+  } else if (typeof input === 'object') {
+    const pick =
+      input.command ??
+      input.query ??
+      input.pattern ??
+      input.path ??
+      input.file_path ??
+      input.url ??
+      input.description;
+    text = typeof pick === 'string' ? pick : JSON.stringify(input);
+  } else {
+    text = String(input);
+  }
+  return truncate(flatten(text), TOOL_INPUT_SUMMARY_LIMIT);
+}
+
+function toolsSummaryPanel(state) {
+  if (state.tools.length === 0) return [];
+  const lines = [];
+  let used = 0;
+  let omitted = 0;
+  for (let i = 0; i < state.tools.length; i += 1) {
+    const tool = state.tools[i];
+    const icon = tool.status === 'error' ? '⚠️' : tool.status === 'running' ? '⏳' : '✅';
+    const summary = summarizeInput(tool.input);
+    let line = `${i + 1}. ${icon} **${tool.tool || 'tool'}**${summary ? ` ${summary}` : ''}`;
+    if (tool.status === 'error' && tool.error !== undefined) {
+      line += `\n   ${truncate(flatten(tool.error), TOOL_RESULT_SUMMARY_LIMIT)}`;
+    } else if (tool.result !== undefined && tool.result !== '') {
+      line += `\n   ${truncate(flatten(tool.result), TOOL_RESULT_SUMMARY_LIMIT)}`;
+    }
+    if (used + line.length > TOOL_SUMMARY_LIMIT) {
+      omitted = state.tools.length - i;
+      break;
+    }
+    lines.push(line);
+    used += line.length;
+  }
+  if (omitted > 0) lines.push(`_… 其余 ${omitted} 个工具调用已省略_`);
+  return [
+    collapsiblePanel({
+      title: `本轮执行详情 · ${state.tools.length} 步`,
+      expanded: false,
+      border: 'grey',
+      body: lines.join('\n'),
+    }),
+  ];
+}
+
+function blockElements(state) {
+  const out = [];
+  let textBudget = CARD_TEXT_LIMIT;
+  let truncatedNoted = false;
+  for (const block of state.blocks) {
+    if (block.kind !== 'text') continue;
+    if (!block.content.trim()) continue;
+    if (textBudget <= 0) {
+      if (!truncatedNoted) {
+        out.push(note('_… 内容过长，卡片已截断；完整回复见后续消息_'));
+        truncatedNoted = true;
+      }
+      continue;
+    }
+    if (block.content.length > textBudget) {
+      out.push(markdown(`${block.content.slice(0, textBudget)}…`));
+      textBudget = 0;
+      if (!truncatedNoted) {
+        out.push(note('_… 内容过长，卡片已截断；完整回复见后续消息_'));
+        truncatedNoted = true;
+      }
+      continue;
+    }
+    out.push(markdown(block.content));
+    textBudget -= block.content.length;
+  }
+  return out;
+}
+
+function placeholder(state) {
+  if (state.terminal === 'error') return `⚠️ 出错了：${state.error || '未知错误'}`;
+  if (state.terminal === 'interrupted') return '_⏹ 已停止_';
+  if (state.phase === 'tool_running') return '🧰 正在调用工具…';
+  if (state.phase === 'generating') return '✍️ 正在生成…';
+  if (state.phase === 'thinking') return '🧠 正在思考…';
+  return '⏳ 正在启动 DSH…';
+}
+
+function lastText(state) {
+  const texts = state.blocks.filter((b) => b.kind === 'text');
+  return texts.length > 0 ? texts[texts.length - 1].content : '';
+}
+
+export function summaryText(state) {
+  if (state.terminal === 'interrupted') return '已停止';
+  if (state.terminal === 'error') return '出错了';
+  if (state.terminal === 'done') {
+    const t = (state.finalText || lastText(state) || '').replace(/\s+/g, ' ').trim();
+    if (!t) return '已完成';
+    return t.length > 48 ? `${t.slice(0, 48)}…` : t;
+  }
+  return statusOf(state).text;
+}
+
+export function renderCard(state) {
+  const running = !state.terminal;
+  const body = [];
+  body.push(...blockElements(state));
+
+  const hasText = state.blocks.some((b) => b.kind === 'text' && b.content.trim());
+  const hasTools = state.tools.length > 0;
+  if (!hasText && !hasTools) {
+    body.push(note(state.terminal === 'done' ? '_（未返回内容）_' : placeholder(state)));
+  } else if (state.terminal === 'error') {
+    body.push(note(`⚠️ 出错了：${state.error || '未知错误'}`));
+  } else if (state.terminal === 'interrupted') {
+    body.push(note('_⏹ 已停止_'));
+  } else if (state.terminal === 'done' && state.completionNote) {
+    body.push(note(state.completionNote));
+  } else if (running && !hasText) {
+    body.push(note(placeholder(state)));
+  }
+
+  body.push(...toolsSummaryPanel(state));
+  if (body.length === 0) body.push(note('⏳ 正在启动 DSH…'));
+
+  return {
+    schema: '2.0',
+    header: cardHeader(state),
+    config: {
+      streaming_mode: running,
+      summary: { content: summaryText(state) },
+    },
+    body: { elements: body },
+  };
+}

@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  CARD_TEXT_LIMIT,
+  applyDshEvent,
+  applyExit,
+  createRunState,
+  formatDuration,
+  renderCard,
+  summaryText,
+} from '../src/card.js';
+
+const TOOL_CALL_EVENT = {
+  type: 'tool_call',
+  callId: 'c1',
+  tool: 'bash',
+  input: { command: 'pwd' },
+};
+
+test('运行中顶部蓝色+计时，完成后绿色+总用时，文本不重复', () => {
+  const state = createRunState({ cwd: '/tmp', model: 'magpie/x' });
+  applyDshEvent(state, { type: 'session', sessionId: 'session-abc', cwd: '/tmp' });
+  const initial = renderCard(state);
+  assert.equal(initial.header.template, 'blue');
+  assert.equal(initial.header.icon.token, 'loading_outlined');
+  assert.equal(initial.header.icon.color, 'blue');
+  assert.equal(initial.header.title.content, 'DSH · 正在启动');
+  assert.equal(initial.header.subtitle, undefined);
+  assert.match(initial.header.text_tag_list[0].text.content, /^\d+s$/);
+  assert.equal(initial.header.text_tag_list[0].color, 'blue');
+  assert.equal(initial.config.streaming_mode, true);
+
+  applyDshEvent(state, { type: 'thinking', text: '先看看目录' });
+  applyDshEvent(state, TOOL_CALL_EVENT);
+  const runningCard = renderCard(state);
+  assert.equal(runningCard.header.template, 'blue');
+  assert.ok(JSON.stringify(runningCard).includes('bash'));
+  assert.ok(JSON.stringify(runningCard).includes('本轮执行详情 · 1 步'));
+
+  applyDshEvent(state, { type: 'tool_result', callId: 'c1', status: 'completed', result: '/tmp\n' });
+  applyDshEvent(state, { type: 'text', text: 'hi' });
+  applyDshEvent(state, { type: 'status', phase: 'step_end', usage: { inputTokens: 1, outputTokens: 2 } });
+  applyDshEvent(state, {
+    type: 'final',
+    sessionId: 'session-abc',
+    reason: { kind: 'completed' },
+    text: 'hi',
+  });
+
+  const doneCard = renderCard(state);
+  assert.equal(doneCard.header.template, 'green');
+  assert.equal(doneCard.header.icon.token, 'done_outlined');
+  assert.equal(doneCard.header.title.content, 'DSH · 已完成');
+  assert.equal(doneCard.header.text_tag_list[0].color, 'green');
+  assert.ok(doneCard.header.text_tag_list[0].text.content.length > 0);
+  assert.equal(doneCard.header.subtitle, undefined);
+  assert.equal(doneCard.config.streaming_mode, false);
+  assert.equal(summaryText(state), 'hi');
+  const textCount = doneCard.body.elements.filter(
+    (e) => e.tag === 'markdown' && e.content === 'hi',
+  ).length;
+  assert.equal(textCount, 1);
+  const last = doneCard.body.elements[doneCard.body.elements.length - 1];
+  assert.equal(last.tag, 'collapsible_panel');
+  assert.ok(last.header.title.content.includes('本轮执行详情 · 1 步'));
+  const panelText = JSON.stringify(last);
+  assert.ok(panelText.includes('bash'));
+  assert.ok(panelText.includes('/tmp'));
+});
+
+test('/stop 杀掉进程后顶部灰色+已停止', () => {
+  const state = createRunState();
+  applyDshEvent(state, { type: 'text', text: 'partial' });
+  applyExit(state, { code: null, signal: 'SIGTERM', stderrTail: '' }, { stopping: true });
+  assert.equal(state.terminal, 'interrupted');
+  const card = renderCard(state);
+  assert.equal(card.header.template, 'grey');
+  assert.equal(card.header.icon.token, 'stop_outlined');
+  assert.equal(card.header.title.content, 'DSH · 已停止');
+  assert.equal(card.header.text_tag_list[0].color, 'neutral');
+  assert.ok(JSON.stringify(card).includes('已停止'));
+  assert.equal(card.config.streaming_mode, false);
+});
+
+test('非零退出且没有 final 时顶部红色+展示错误', () => {
+  const state = createRunState();
+  applyExit(state, { code: 1, signal: null, stderrTail: 'dsh: boom' }, { stopping: false });
+  assert.equal(state.terminal, 'error');
+  const card = renderCard(state);
+  assert.equal(card.header.template, 'red');
+  assert.equal(card.header.icon.token, 'warning_outlined');
+  assert.equal(card.header.title.content, 'DSH · 出错了');
+  assert.ok(JSON.stringify(card).includes('boom'));
+});
+
+test('final 带 error reason 时顶部红色', () => {
+  const state = createRunState();
+  applyDshEvent(state, {
+    type: 'final',
+    sessionId: 's1',
+    reason: { kind: 'error', error: { code: 'E_TEST', message: '模型报错' } },
+    text: '',
+  });
+  assert.equal(state.terminal, 'error');
+  const card = renderCard(state);
+  assert.equal(card.header.template, 'red');
+  assert.ok(JSON.stringify(card).includes('模型报错'));
+});
+
+test('超长文本在卡片里截断并提示', () => {
+  const state = createRunState();
+  applyDshEvent(state, { type: 'text', text: 'a'.repeat(CARD_TEXT_LIMIT + 100) });
+  const cardText = JSON.stringify(renderCard(state));
+  assert.ok(cardText.includes('卡片已截断'));
+});
+
+test('群聊时副标题展示群名', () => {
+  const state = createRunState({ cwd: '/tmp', subtitle: '测试群名称' });
+  const card = renderCard(state);
+  assert.equal(card.header.subtitle.tag, 'plain_text');
+  assert.equal(card.header.subtitle.content, '测试群名称');
+});
+
+test('formatDuration', () => {
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(999), '0s');
+  assert.equal(formatDuration(65_000), '1m 5s');
+  assert.equal(formatDuration(3_661_000), '1h 1m 1s');
+});
+
+test('工具汇总按顺序列出且无工具时不出折叠栏', () => {
+  const state = createRunState();
+  applyDshEvent(state, TOOL_CALL_EVENT);
+  applyDshEvent(state, { type: 'tool_result', callId: 'c1', status: 'error', error: 'boom' });
+  applyDshEvent(state, { type: 'tool_call', callId: 'c2', tool: 'read', input: { path: '/tmp/a.txt' } });
+  const card = renderCard(state);
+  const panel = card.body.elements.find((e) => e.tag === 'collapsible_panel');
+  assert.ok(panel);
+  const body = panel.elements[0].content;
+  assert.ok(body.includes('1. ⚠️ **bash** pwd'));
+  assert.ok(body.includes('boom'));
+  assert.ok(body.includes('2. ⏳ **read** /tmp/a.txt'));
+
+  const textOnly = createRunState();
+  applyDshEvent(textOnly, { type: 'text', text: 'hello' });
+  const textCard = renderCard(textOnly);
+  assert.equal(textCard.body.elements.some((e) => e.tag === 'collapsible_panel'), false);
+});
