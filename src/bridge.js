@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { isDirectory } from './config.js';
 import { log, errorMessage } from './log.js';
 import { runDshTask } from './dsh.js';
+import { buildScope, buildSendOpts } from './routing.js';
 import {
   CARD_TEXT_LIMIT,
   applyDshEvent,
@@ -185,12 +186,8 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
         }
       }
 
-      const baseScope = msg.threadId ? `${msg.chatId}:${msg.threadId}` : msg.chatId;
-      const scope = isOwner ? baseScope : `${baseScope}:guest:${msg.senderId}`;
-      const sendOpts = {
-        replyTo: msg.messageId,
-        ...(msg.threadId ? { replyInThread: true } : {}),
-      };
+      const scope = buildScope(msg, { isOwner });
+      const sendOpts = buildSendOpts(msg);
       const ctx = {
         msg,
         scope,

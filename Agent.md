@@ -10,6 +10,7 @@ src/
   main.js        入口：读配置、建飞书 channel、启动/退出
   config.js      配置加载与校验（~/.lark-dsh-bridge/config.json）
   bridge.js      消息接入、owner/guest 角色、命令、队列、卡片渲染驱动
+  routing.js     群聊话题回复（replyInThread）与按话题根消息隔离的 scope 计算
   dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装）
   card.js        卡片 2.0 状态与渲染（streaming_mode）
   sessions.js    per-scope 会话/工作目录存储
