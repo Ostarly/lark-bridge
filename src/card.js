@@ -187,15 +187,15 @@ function statusOf(state) {
     return { text: '等待本人授权', template: 'orange', icon: 'time_outlined', iconColor: 'orange', tagColor: 'orange' };
   }
   if (state.phase === 'tool_running') {
-    return { text: '正在调用工具', template: 'blue', icon: 'loading_outlined', iconColor: 'blue', tagColor: 'blue' };
+    return { text: '正在调用工具', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
   }
   if (state.phase === 'generating') {
-    return { text: '正在生成', template: 'blue', icon: 'loading_outlined', iconColor: 'blue', tagColor: 'blue' };
+    return { text: '正在生成', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
   }
   if (state.phase === 'thinking') {
-    return { text: '正在思考', template: 'blue', icon: 'loading_outlined', iconColor: 'blue', tagColor: 'blue' };
+    return { text: '正在思考', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
   }
-  return { text: '正在启动', template: 'blue', icon: 'loading_outlined', iconColor: 'blue', tagColor: 'blue' };
+  return { text: '正在启动', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
 }
 
 function cardHeader(state) {

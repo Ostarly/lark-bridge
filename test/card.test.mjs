@@ -22,7 +22,7 @@ test('运行中顶部蓝色+计时，完成后绿色+总用时，文本不重复
   applyDshEvent(state, { type: 'session', sessionId: 'session-abc', cwd: '/tmp' });
   const initial = renderCard(state);
   assert.equal(initial.header.template, 'blue');
-  assert.equal(initial.header.icon.token, 'loading_outlined');
+  assert.equal(initial.header.icon.token, 'time_outlined');
   assert.equal(initial.header.icon.color, 'blue');
   assert.equal(initial.header.title.content, 'DSH · 正在启动');
   assert.equal(initial.header.subtitle, undefined);
