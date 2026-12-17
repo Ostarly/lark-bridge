@@ -68,7 +68,7 @@ test('运行中顶部蓝色+计时，完成后绿色+总用时，文本不重复
   assert.ok(panelText.includes('/tmp'));
 });
 
-test('/stop 杀掉进程后顶部灰色+已停止', () => {
+test('/stop 杀掉进程后顶部灰色+任务已中止', () => {
   const state = createRunState();
   applyDshEvent(state, { type: 'text', text: 'partial' });
   applyExit(state, { code: null, signal: 'SIGTERM', stderrTail: '' }, { stopping: true });
@@ -76,9 +76,9 @@ test('/stop 杀掉进程后顶部灰色+已停止', () => {
   const card = renderCard(state);
   assert.equal(card.header.template, 'grey');
   assert.equal(card.header.icon.token, 'stop_outlined');
-  assert.equal(card.header.title.content, 'DSH · 已停止');
+  assert.equal(card.header.title.content, 'DSH · 任务已中止');
   assert.equal(card.header.text_tag_list[0].color, 'neutral');
-  assert.ok(JSON.stringify(card).includes('已停止'));
+  assert.ok(JSON.stringify(card).includes('任务已中止'));
   assert.equal(card.config.streaming_mode, false);
 });
 
@@ -182,6 +182,55 @@ test('费用单价不可用时显示暂不可用；未启用时不显示', () =>
   assert.ok(JSON.stringify(renderCard(unavailable)).includes('暂不可用'));
   const disabled = createRunState({ cwd: '/tmp' });
   assert.equal(JSON.stringify(renderCard(disabled)).includes('本次费用'), false);
+});
+
+test('停止请求后到达的 error 事件仍显示任务已中止', () => {
+  const state = createRunState();
+  state.stopping = true;
+  applyDshEvent(state, { type: 'error', message: 'flush on a closed handle' });
+  assert.equal(state.terminal, 'interrupted');
+  assert.equal(state.error, null);
+  const card = renderCard(state);
+  assert.equal(card.header.title.content, 'DSH · 任务已中止');
+  assert.equal(card.header.template, 'grey');
+  assert.ok(JSON.stringify(card).includes('任务已中止'));
+});
+
+test('停止请求后 final error 与非零退出不会变成出错', () => {
+  const state = createRunState();
+  state.stopping = true;
+  applyDshEvent(state, {
+    type: 'final',
+    sessionId: 's1',
+    reason: { kind: 'error', error: { message: 'flush on a closed handle' } },
+    text: '',
+  });
+  assert.equal(state.terminal, 'interrupted');
+  applyExit(state, { code: 1, signal: null, stderrTail: 'dsh: error' }, { stopping: true });
+  assert.equal(state.terminal, 'interrupted');
+  assert.equal(state.error, null);
+  assert.ok(JSON.stringify(renderCard(state)).includes('任务已中止'));
+});
+
+test('停止过程中显示正在停止并隐藏停止按钮', () => {
+  const state = createRunState({ stopId: 'stop-x' });
+  state.stopping = true;
+  const card = renderCard(state);
+  assert.equal(card.header.title.content, 'DSH · 正在停止');
+  assert.equal(card.body.elements.some((e) => e.tag === 'button'), false);
+  assert.ok(JSON.stringify(card).includes('正在停止'));
+});
+
+test('停止请求后若任务实际正常完成则保持已完成', () => {
+  const state = createRunState();
+  state.stopping = true;
+  applyDshEvent(state, {
+    type: 'final',
+    sessionId: 's',
+    reason: { kind: 'completed' },
+    text: 'ok',
+  });
+  assert.equal(state.terminal, 'done');
 });
 
 test('formatDuration', () => {

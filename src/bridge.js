@@ -106,6 +106,14 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
     await channel.send(ctx.chatId, { markdown }, ctx.sendOpts);
   }
 
+  function stopActiveRun(active) {
+    if (!active) return;
+    active.stopping = true;
+    if (active.state) active.state.stopping = true;
+    active.stop?.();
+    active.updateCard?.();
+  }
+
   async function init() {
     if (!ownerId) {
       try {
@@ -348,8 +356,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
           return true;
         }
         st.queue.length = 0;
-        st.active.stopping = true;
-        st.active.stop?.();
+        stopActiveRun(st.active);
         log.info('用户请求停止', { scope: ctx.scope });
         await reply(ctx, '⏹ 正在停止…');
         return true;
@@ -415,7 +422,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
       pricing,
       stopId,
     });
-    const active = { stopping: false, stop: null };
+    const active = { stopping: false, stop: null, state, updateCard: null };
     st.active = active;
     let followUp = null;
     const token = randomBytes(16).toString('hex');
@@ -434,8 +441,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
       requestStop: () => {
         const scopeState = getScope(ctx.scope);
         scopeState.queue.length = 0;
-        active.stopping = true;
-        active.stop?.();
+        stopActiveRun(active);
       },
       onPendingChange: (pending) => {
         state.approvalPending = pending;
@@ -459,6 +465,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
                 });
               };
               runCtx.updateCard = update;
+              active.updateCard = update;
               // 顶部计时每秒刷新一次；DSH 事件稀疏或等待授权时卡片也保持“活着”。
               const timer = setInterval(() => {
                 if (!state.terminal) update();
@@ -504,6 +511,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
                 log.warn('卡片最终更新失败', { error: errorMessage(err) });
               });
               runCtx.updateCard = null;
+              active.updateCard = null;
               if (state.terminal === 'done' && state.finalText.length > CARD_TEXT_LIMIT) {
                 followUp = state.finalText;
               }
@@ -528,6 +536,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
       approvals.finishRun(token);
       state.approvalPending = null;
       runCtx.updateCard = null;
+      active.updateCard = null;
       if (st.active === active) st.active = null;
     }
     log.info('DSH 运行结束', {

@@ -30,6 +30,7 @@ export function createRunState({ cwd, model, subtitle, guest = false, pricing, s
     },
     finalText: '',
     terminal: null, // null | 'done' | 'interrupted' | 'error'
+    stopping: false,
     error: null,
     completionNote: null,
     startedAt: Date.now(),
@@ -113,7 +114,11 @@ export function applyDshEvent(state, evt) {
         appendTextBlock(state, state.finalText);
       }
       const kind = evt.reason?.kind;
-      if (kind === 'error') {
+      if (state.stopping && kind !== 'completed') {
+        // 用户已经点了停止：服务端收尾时可能回传 error/cancelled，不应显示成“出错”。
+        state.error = null;
+        markTerminal(state, 'interrupted');
+      } else if (kind === 'error') {
         state.error = evt.reason?.error?.message || evt.reason?.message || 'DSH 运行失败';
         markTerminal(state, 'error');
       } else if (kind === 'interrupted' || kind === 'cancelled' || kind === 'aborted') {
@@ -125,8 +130,13 @@ export function applyDshEvent(state, evt) {
       return;
     }
     case 'error':
-      state.error = evt.message || 'DSH 运行失败';
-      markTerminal(state, 'error');
+      if (state.stopping) {
+        state.error = null;
+        markTerminal(state, 'interrupted');
+      } else {
+        state.error = evt.message || 'DSH 运行失败';
+        markTerminal(state, 'error');
+      }
       return;
     default:
       return;
@@ -135,10 +145,17 @@ export function applyDshEvent(state, evt) {
 
 /** DSH 进程退出后补齐终止状态（例如被 /stop 杀掉或异常退出）。 */
 export function applyExit(state, exit, { stopping = false } = {}) {
-  if (!state.terminal) {
-    if (stopping) {
+  if (stopping) {
+    // 停止优先：除非任务已经正常完成，否则一律归为“任务已中止”，不要被关停时的错误覆盖。
+    if (state.terminal !== 'done') {
+      state.error = null;
+      state.completionNote = null;
       markTerminal(state, 'interrupted');
-    } else if (exit?.spawnError) {
+    }
+    return;
+  }
+  if (!state.terminal) {
+    if (exit?.spawnError) {
       state.error = `启动 DSH 失败：${exit.spawnError}`;
       markTerminal(state, 'error');
     } else if (exit?.code !== 0) {
@@ -148,7 +165,7 @@ export function applyExit(state, exit, { stopping = false } = {}) {
     } else {
       markTerminal(state, 'done');
     }
-  } else if (state.terminal === 'done' && !stopping && typeof exit?.code === 'number' && exit.code !== 0) {
+  } else if (state.terminal === 'done' && typeof exit?.code === 'number' && exit.code !== 0) {
     state.error = `DSH 退出码 ${exit.code}`;
     markTerminal(state, 'error');
     state.finishedAt = Date.now();
@@ -196,10 +213,13 @@ function statusOf(state) {
     return { text: '出错了', template: 'red', icon: 'warning_outlined', iconColor: 'red', tagColor: 'red' };
   }
   if (state.terminal === 'interrupted') {
-    return { text: '已停止', template: 'grey', icon: 'stop_outlined', iconColor: 'grey', tagColor: 'neutral' };
+    return { text: '任务已中止', template: 'grey', icon: 'stop_outlined', iconColor: 'grey', tagColor: 'neutral' };
   }
   if (state.terminal === 'done') {
     return { text: '已完成', template: 'green', icon: 'done_outlined', iconColor: 'green', tagColor: 'green' };
+  }
+  if (state.stopping) {
+    return { text: '正在停止', template: 'grey', icon: 'stop_outlined', iconColor: 'grey', tagColor: 'neutral' };
   }
   if (state.approvalPending) {
     return { text: '等待本人授权', template: 'orange', icon: 'time_outlined', iconColor: 'orange', tagColor: 'orange' };
@@ -347,7 +367,8 @@ function blockElements(state) {
 
 function placeholder(state) {
   if (state.terminal === 'error') return `⚠️ 出错了：${state.error || '未知错误'}`;
-  if (state.terminal === 'interrupted') return '_⏹ 已停止_';
+  if (state.terminal === 'interrupted') return '_⏹ 任务已中止_';
+  if (state.stopping) return '⏹ 正在停止…';
   if (state.phase === 'tool_running') return '🧰 正在调用工具…';
   if (state.phase === 'generating') return '✍️ 正在生成…';
   if (state.phase === 'thinking') return '🧠 正在思考…';
@@ -360,7 +381,7 @@ function lastText(state) {
 }
 
 export function summaryText(state) {
-  if (state.terminal === 'interrupted') return '已停止';
+  if (state.terminal === 'interrupted') return '任务已中止';
   if (state.terminal === 'error') return '出错了';
   if (state.terminal === 'done') {
     const t = (state.finalText || lastText(state) || '').replace(/\s+/g, ' ').trim();
@@ -392,7 +413,7 @@ export function renderCard(state) {
   } else if (state.terminal === 'error') {
     body.push(note(`⚠️ 出错了：${state.error || '未知错误'}`));
   } else if (state.terminal === 'interrupted') {
-    body.push(note('_⏹ 已停止_'));
+    body.push(note('_⏹ 任务已中止_'));
   } else if (state.terminal === 'done' && state.completionNote) {
     body.push(note(state.completionNote));
   } else if (running && !hasText) {
@@ -408,7 +429,7 @@ export function renderCard(state) {
       body.push(note(`💰 本次费用：${formatUsd(cost)}`));
     }
   }
-  if (running && state.stopId) {
+  if (running && state.stopId && !state.stopping) {
     body.push({
       tag: 'button',
       text: { tag: 'plain_text', content: '停止' },
