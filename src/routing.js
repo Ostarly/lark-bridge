@@ -19,3 +19,10 @@ export function buildSendOpts(msg) {
     ...(msg.chatType === 'group' ? { replyInThread: true } : {}),
   };
 }
+
+/** 停止按钮权限：本人任何时候都可以停；访客任务允许发起该任务的访客停。 */
+export function canStopRun(run, operatorOpenId, ownerOpenId) {
+  if (!operatorOpenId) return false;
+  if (ownerOpenId && operatorOpenId === ownerOpenId) return true;
+  return run?.role === 'guest' && Boolean(run.guest?.openId) && operatorOpenId === run.guest.openId;
+}

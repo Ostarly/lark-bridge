@@ -1,15 +1,19 @@
+import { computeCost, formatUsd } from './pricing.js';
+
 const TOOL_SUMMARY_LIMIT = 8000;
 const TOOL_INPUT_SUMMARY_LIMIT = 120;
 const TOOL_RESULT_SUMMARY_LIMIT = 300;
 
 export const CARD_TEXT_LIMIT = 12000;
 
-export function createRunState({ cwd, model, subtitle, guest = false } = {}) {
+export function createRunState({ cwd, model, subtitle, guest = false, pricing, stopId } = {}) {
   return {
     cwd,
     model,
     subtitle,
     guest,
+    pricing,
+    stopId,
     approvalPending: null,
     sessionId: undefined,
     phase: 'starting', // starting | thinking | tool_running | generating
@@ -17,6 +21,13 @@ export function createRunState({ cwd, model, subtitle, guest = false } = {}) {
     tools: [],
     blocks: [], // { kind: 'text', content } | { kind: 'tool', callId }
     usage: null,
+    usageTotals: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+    },
     finalText: '',
     terminal: null, // null | 'done' | 'interrupted' | 'error'
     error: null,
@@ -51,7 +62,14 @@ export function applyDshEvent(state, evt) {
       return;
     case 'status':
       if (evt.phase === 'turn_start' || evt.phase === 'step_start') state.phase = 'thinking';
-      else if (evt.phase === 'step_end' && evt.usage) state.usage = evt.usage;
+      else if (evt.phase === 'step_end' && evt.usage) {
+        state.usage = evt.usage;
+        // 每个 step 是一次独立的模型调用；费用需要按 step 累加。
+        for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']) {
+          const n = Number(evt.usage[key]);
+          if (Number.isFinite(n) && n > 0) state.usageTotals[key] = (state.usageTotals[key] || 0) + n;
+        }
+      }
       return;
     case 'thinking':
       if (evt.text) {
@@ -382,6 +400,22 @@ export function renderCard(state) {
   }
 
   body.push(...toolsSummaryPanel(state));
+  if (state.pricing !== undefined) {
+    if (state.pricing === null) {
+      body.push(note('💰 本次费用：暂不可用（未取到模型单价）'));
+    } else {
+      const cost = computeCost(state.usageTotals, state.pricing);
+      body.push(note(`💰 本次费用：${formatUsd(cost)}`));
+    }
+  }
+  if (running && state.stopId) {
+    body.push({
+      tag: 'button',
+      text: { tag: 'plain_text', content: '停止' },
+      type: 'danger',
+      behaviors: [{ type: 'callback', value: { cmd: 'lark_dsh_stop', id: state.stopId } }],
+    });
+  }
   if (body.length === 0) body.push(note('⏳ 正在启动 DSH…'));
 
   return {

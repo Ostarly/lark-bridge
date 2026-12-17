@@ -10,9 +10,10 @@ src/
   main.js        入口：读配置、建飞书 channel、启动/退出
   config.js      配置加载与校验（~/.lark-dsh-bridge/config.json）
   bridge.js      消息接入、owner/guest 角色、命令、队列、卡片渲染驱动
-  routing.js     群聊话题回复（replyInThread）与按话题根消息隔离的 scope 计算
+  routing.js     群聊话题回复（replyInThread）、scope 与停止权限计算
+  pricing.js     从 Magpie 网关 /v1/models 读取模型单价并计算费用
   dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装）
-  card.js        卡片 2.0 状态与渲染（streaming_mode）
+  card.js        卡片 2.0 状态与渲染（streaming_mode、费用、停止按钮）
   sessions.js    per-scope 会话/工作目录存储
   access.js      群访客只读开关存储
   approvals.js   访客访问授权（授权卡、按钮/文本决定、超时、本轮放行）

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildScope, buildSendOpts } from '../src/routing.js';
+import { buildScope, buildSendOpts, canStopRun } from '../src/routing.js';
 
 test('私聊：不开启话题回复，scope 为 chatId', () => {
   const msg = { chatId: 'oc_dm', chatType: 'p2p', messageId: 'om_dm1', senderId: 'ou_owner' };
@@ -54,4 +54,14 @@ test('访客 scope 追加 guest 标识，不共享本人会话', () => {
   };
   assert.equal(buildScope(msg, { isOwner: false }), 'oc_g:om_1:guest:ou_guest_1');
   assert.notEqual(buildScope(msg, { isOwner: false }), buildScope(msg, { isOwner: true }));
+});
+test('停止按钮权限：本人或任务发起人', () => {
+  const ownerRun = { role: 'owner', guest: { openId: 'ou_owner' } };
+  const guestRun = { role: 'guest', guest: { openId: 'ou_guest' } };
+  assert.equal(canStopRun(ownerRun, 'ou_owner', 'ou_owner'), true);
+  assert.equal(canStopRun(ownerRun, 'ou_other', 'ou_owner'), false);
+  assert.equal(canStopRun(guestRun, 'ou_guest', 'ou_owner'), true);
+  assert.equal(canStopRun(guestRun, 'ou_owner', 'ou_owner'), true);
+  assert.equal(canStopRun(guestRun, 'ou_other', 'ou_owner'), false);
+  assert.equal(canStopRun(guestRun, '', 'ou_owner'), false);
 });
