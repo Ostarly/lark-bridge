@@ -4,7 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { isDirectory } from './config.js';
 import { log, errorMessage } from './log.js';
 import { runDshTask } from './dsh.js';
-import { buildScope, buildSendOpts } from './routing.js';
+import { buildScope, buildSendOpts, canStopRun } from './routing.js';
 import {
   CARD_TEXT_LIMIT,
   applyDshEvent,
@@ -85,9 +85,10 @@ function buildTaskPrompt(ctx, { cwd }) {
   ].join('\n');
 }
 
-export function createBridge({ config, channel, dsh, store, access, approvals, guardUrl }) {
+export function createBridge({ config, channel, dsh, store, access, approvals, guardUrl, pricing }) {
   const scopeStates = new Map();
   const chatNameCache = new Map();
+  const stopRuns = new Map();
   let ownerId = config.ownerOpenId;
   let ownerSource = ownerId ? 'config' : 'unknown';
   let closed = false;
@@ -135,7 +136,18 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
       cardAction: async (evt) => {
         try {
           const value = evt?.action?.value;
-          if (!value || value.cmd !== 'lark_dsh_approval') return;
+          if (!value) return;
+          if (value.cmd === 'lark_dsh_stop') {
+            const run = stopRuns.get(String(value.id || ''));
+            if (!run) return { toast: { type: 'info', content: '任务已结束' } };
+            if (!canStopRun(run, evt.operator?.openId, ownerId)) {
+              return { toast: { type: 'error', content: '只有本人或任务发起人可以停止' } };
+            }
+            run.requestStop?.();
+            log.info('卡片按钮请求停止', { scope: run.scope, role: run.role });
+            return { toast: { type: 'success', content: '正在停止…' } };
+          }
+          if (value.cmd !== 'lark_dsh_approval') return;
           const res = approvals.decide(
             String(value.id || ''),
             String(value.decision || ''),
@@ -394,11 +406,14 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
     const saved = store.get(ctx.scope) ?? {};
     const cwd = saved.cwd || config.workspace;
     const subtitle = await subtitleFor(ctx);
+    const stopId = randomBytes(8).toString('hex');
     const state = createRunState({
       cwd,
       model: `${dsh.provider}/${dsh.model}`,
       subtitle,
       guest: ctx.guest,
+      pricing,
+      stopId,
     });
     const active = { stopping: false, stop: null };
     st.active = active;
@@ -406,6 +421,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
     const token = randomBytes(16).toString('hex');
     const runCtx = {
       token,
+      stopId,
       role: ctx.isOwner ? 'owner' : 'guest',
       scope: ctx.scope,
       chatId: ctx.chatId,
@@ -415,12 +431,19 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
       requestText: (ctx.msg.content ?? '').trim().slice(0, 1000),
       roundAllowed: new Set(),
       updateCard: null,
+      requestStop: () => {
+        const scopeState = getScope(ctx.scope);
+        scopeState.queue.length = 0;
+        active.stopping = true;
+        active.stop?.();
+      },
       onPendingChange: (pending) => {
         state.approvalPending = pending;
         runCtx.updateCard?.();
       },
     };
     approvals.registerRun(token, runCtx);
+    stopRuns.set(stopId, runCtx);
     log.info('开始运行 DSH', { scope: ctx.scope, role: runCtx.role, cwd, sessionId: saved.sessionId ?? null });
 
     try {
@@ -501,6 +524,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
         // 这里再失败也没有更稳的出口了。
       }
     } finally {
+      stopRuns.delete(stopId);
       approvals.finishRun(token);
       state.approvalPending = null;
       runCtx.updateCard = null;

@@ -136,6 +136,54 @@ test('访客卡片带访客只读标签，等待授权时显示橙色状态', ()
   assert.equal(ownerCard.header.text_tag_list.some((t) => t.text.content === '访客只读'), false);
 });
 
+test('底部展示累计费用与停止按钮', () => {
+  const pricing = {
+    prompt: 0.00000015,
+    completion: 0.0000006,
+    cacheRead: 0.000000003,
+    cacheWrite: 0.00000015,
+  };
+  const state = createRunState({ cwd: '/tmp', pricing, stopId: 'stop-1' });
+  applyDshEvent(state, {
+    type: 'status',
+    phase: 'step_end',
+    usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 5000 },
+  });
+  applyDshEvent(state, {
+    type: 'status',
+    phase: 'step_end',
+    usage: { inputTokens: 200, outputTokens: 50, cacheReadTokens: 6000 },
+  });
+  const card = renderCard(state);
+  const serialized = JSON.stringify(card);
+  assert.ok(serialized.includes('$0.000303'));
+  const last = card.body.elements[card.body.elements.length - 1];
+  assert.equal(last.tag, 'button');
+  assert.equal(last.text.content, '停止');
+  assert.equal(last.behaviors[0].value.cmd, 'lark_dsh_stop');
+  assert.equal(last.behaviors[0].value.id, 'stop-1');
+
+  applyDshEvent(state, {
+    type: 'final',
+    sessionId: 's1',
+    reason: { kind: 'completed' },
+    text: 'done',
+  });
+  const done = renderCard(state);
+  assert.ok(JSON.stringify(done).includes('$0.000303'));
+  assert.equal(done.body.elements.some((e) => e.tag === 'button'), false);
+  assert.ok(
+    JSON.stringify(done.body.elements[done.body.elements.length - 1]).includes('本次费用'),
+  );
+});
+
+test('费用单价不可用时显示暂不可用；未启用时不显示', () => {
+  const unavailable = createRunState({ cwd: '/tmp', pricing: null });
+  assert.ok(JSON.stringify(renderCard(unavailable)).includes('暂不可用'));
+  const disabled = createRunState({ cwd: '/tmp' });
+  assert.equal(JSON.stringify(renderCard(disabled)).includes('本次费用'), false);
+});
+
 test('formatDuration', () => {
   assert.equal(formatDuration(0), '0s');
   assert.equal(formatDuration(999), '0s');

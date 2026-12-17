@@ -8,6 +8,7 @@ import { prepareDshHome, resolveDsh } from './dsh.js';
 import { startGuardServer } from './guard-server.js';
 import { errorMessage, initLog, log } from './log.js';
 import { SessionStore } from './sessions.js';
+import { fetchModelPricing } from './pricing.js';
 
 function sdkLogger() {
   const stringify = (args) =>
@@ -44,6 +45,15 @@ async function main() {
     permissionMode: config.permissionMode,
     model: `${dsh.provider}/${dsh.model}`,
   });
+
+  const pricing = await fetchModelPricing({
+    dshHome: dsh.home,
+    provider: dsh.provider,
+    model: dsh.model,
+    log,
+  });
+  if (pricing) log.info('模型单价已加载', { model: `${dsh.provider}/${dsh.model}`, ...pricing });
+  else log.warn('未获取到模型单价，卡片将显示暂不可用', { model: `${dsh.provider}/${dsh.model}` });
 
   const store = new SessionStore(join(stateDir, 'sessions.json'));
   const access = new AccessStore(join(stateDir, 'access.json'));
@@ -82,6 +92,7 @@ async function main() {
     access,
     approvals,
     guardUrl: guard.url,
+    pricing: pricing ?? null,
   });
   await bridge.init();
   if (process.env.LARK_DSH_DEBUG === '1') {
