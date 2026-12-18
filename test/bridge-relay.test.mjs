@@ -123,10 +123,18 @@ function makeFakeDsh(dir) {
 
 function makeFakeLinear(issueRef) {
   const handles = [];
+  const createdIssues = [];
   return {
     handles,
+    createdIssues,
     service: {
       enabled: true,
+      project: { name: '测试项目' },
+      async createIssue(details) {
+        createdIssues.push(details);
+        const n = createdIssues.length;
+        return { id: `issue_manual_${n}`, identifier: `AI-M${n}`, url: `https://linear.app/issue/issue_manual_${n}` };
+      },
       createRunHandle(details) {
         const handle = {
           details,
@@ -287,6 +295,80 @@ test('bot1 发起协作：真实 Guard API → 请求消息 → 收到 bot2 回�
       ),
     );
     assert.ok(channel.cards.some((item) => JSON.stringify(item.card).includes('收到：验证通过')));
+  } finally {
+    bridge.shutdown();
+    await guard.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('/linear：本人命令在当前 Project 创建 Todo 任务，不启动 agent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-linear-command-'));
+  const channel = new FakeChannel({
+    openId: 'ou_b1',
+    name: 'bot1',
+    bots: [{ bot_id: 'ou_b1', bot_name: 'bot1' }],
+  });
+  const config = baseConfig('cli_bot1', []);
+  const approvals = new ApprovalManager({ channel, getOwnerId: () => 'ou_owner', timeoutMs: 500 });
+  const guard = await startGuardServer({ approvals, config, channel, log: SILENT_LOG });
+  const store = new SessionStore(join(dir, 'sessions.json'));
+  const access = new AccessStore(join(dir, 'access.json'));
+  const fakeLinear = makeFakeLinear(null);
+  const bridge = createBridge({
+    config,
+    channel,
+    dsh: makeFakeDsh(dir),
+    store,
+    access,
+    approvals,
+    guardUrl: guard.url,
+    rootDir: dir,
+    stateDir: dir,
+    timeouts: config.timeouts,
+    profile: 'bot1',
+    linear: fakeLinear.service,
+  });
+  try {
+    await bridge.init();
+    channel.handlers.message({
+      messageId: 'om_linear_1',
+      chatId: 'oc_dm',
+      chatType: 'p2p',
+      senderId: 'ou_owner',
+      senderName: '本人',
+      senderType: 'user',
+      senderIsBot: false,
+      content: '/linear "验证 Codex profile" owner/访客/授权/会话/费用',
+      resources: [],
+      mentions: [],
+      mentionedBot: false,
+    });
+    await channel.waitForSends(1);
+    assert.equal(fakeLinear.createdIssues.length, 1);
+    assert.equal(fakeLinear.createdIssues[0].title, '验证 Codex profile');
+    assert.match(fakeLinear.createdIssues[0].description, /owner\/访客\/授权\/会话\/费用/);
+    assert.match(fakeLinear.createdIssues[0].description, /\/linear 手动添加/);
+    assert.match(channel.sent[0].input.markdown, /已创建 Linear 任务/);
+    assert.equal(channel.cards.length, 0);
+
+    channel.handlers.message({
+      messageId: 'om_linear_2',
+      chatId: 'oc_dm',
+      chatType: 'p2p',
+      senderId: 'ou_owner',
+      senderName: '本人',
+      senderType: 'user',
+      senderIsBot: false,
+      content: '/linear 标题 | 内容',
+      resources: [],
+      mentions: [],
+      mentionedBot: false,
+    });
+    await channel.waitForSends(2);
+    assert.equal(fakeLinear.createdIssues.length, 2);
+    assert.equal(fakeLinear.createdIssues[1].title, '标题');
+    assert.match(fakeLinear.createdIssues[1].description, /\*\*任务内容\*\*\n内容/);
   } finally {
     bridge.shutdown();
     await guard.close();
