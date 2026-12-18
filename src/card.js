@@ -29,8 +29,10 @@ export function createRunState({ cwd, model, subtitle, guest = false, pricing, s
       reasoningTokens: 0,
     },
     finalText: '',
-    terminal: null, // null | 'done' | 'interrupted' | 'error'
+    terminal: null, // null | 'done' | 'interrupted' | 'timeout' | 'error'
     stopping: false,
+    timeoutKind: null, // null | 'idle' | 'maxTurn'
+    timeoutText: null,
     error: null,
     completionNote: null,
     startedAt: Date.now(),
@@ -56,6 +58,7 @@ function appendTextBlock(state, text) {
 /** 把 DSH headless --json 的一条事件合入渲染状态。 */
 export function applyDshEvent(state, evt) {
   if (!evt || typeof evt !== 'object') return;
+  if (state.terminal === 'timeout') return;
   switch (evt.type) {
     case 'session':
       if (evt.sessionId) state.sessionId = evt.sessionId;
@@ -144,7 +147,16 @@ export function applyDshEvent(state, evt) {
 }
 
 /** DSH 进程退出后补齐终止状态（例如被 /stop 杀掉或异常退出）。 */
-export function applyExit(state, exit, { stopping = false } = {}) {
+export function applyExit(state, exit, { stopping = false, timeoutKind = null } = {}) {
+  if (timeoutKind || state.terminal === 'timeout') {
+    if (state.terminal !== 'done') {
+      state.timeoutKind = state.timeoutKind || timeoutKind || 'idle';
+      state.error = null;
+      state.completionNote = null;
+      markTerminal(state, 'timeout');
+    }
+    return;
+  }
   if (stopping) {
     // 停止优先：除非任务已经正常完成，否则一律归为“任务已中止”，不要被关停时的错误覆盖。
     if (state.terminal !== 'done') {
@@ -170,6 +182,17 @@ export function applyExit(state, exit, { stopping = false } = {}) {
     markTerminal(state, 'error');
     state.finishedAt = Date.now();
   }
+}
+
+/** 超时终止：由桥的 watchdog 调用，后续 error/非零退出不应覆盖。 */
+export function applyTimeout(state, { kind = 'idle', text } = {}) {
+  if (state.terminal) return false;
+  state.timeoutKind = kind;
+  state.timeoutText = text || (kind === 'maxTurn' ? '整轮超时' : '空闲超时');
+  state.error = null;
+  state.completionNote = null;
+  markTerminal(state, 'timeout');
+  return true;
 }
 
 function markdown(content, extra = {}) {
@@ -214,6 +237,9 @@ function statusOf(state) {
   }
   if (state.terminal === 'interrupted') {
     return { text: '任务已中止', template: 'grey', icon: 'stop_outlined', iconColor: 'grey', tagColor: 'neutral' };
+  }
+  if (state.terminal === 'timeout') {
+    return { text: '已超时', template: 'orange', icon: 'time_outlined', iconColor: 'orange', tagColor: 'orange' };
   }
   if (state.terminal === 'done') {
     return { text: '已完成', template: 'green', icon: 'done_outlined', iconColor: 'green', tagColor: 'green' };
@@ -367,6 +393,7 @@ function blockElements(state) {
 
 function placeholder(state) {
   if (state.terminal === 'error') return `⚠️ 出错了：${state.error || '未知错误'}`;
+  if (state.terminal === 'timeout') return `⏱ ${state.timeoutText || '已超时'}`;
   if (state.terminal === 'interrupted') return '_⏹ 任务已中止_';
   if (state.stopping) return '⏹ 正在停止…';
   if (state.phase === 'tool_running') return '🧰 正在调用工具…';
@@ -382,6 +409,7 @@ function lastText(state) {
 
 export function summaryText(state) {
   if (state.terminal === 'interrupted') return '任务已中止';
+  if (state.terminal === 'timeout') return '已超时';
   if (state.terminal === 'error') return '出错了';
   if (state.terminal === 'done') {
     const t = (state.finalText || lastText(state) || '').replace(/\s+/g, ' ').trim();
@@ -414,6 +442,8 @@ export function renderCard(state) {
     body.push(note(`⚠️ 出错了：${state.error || '未知错误'}`));
   } else if (state.terminal === 'interrupted') {
     body.push(note('_⏹ 任务已中止_'));
+  } else if (state.terminal === 'timeout') {
+    body.push(note(`⏱ ${state.timeoutText || '已超时'}`));
   } else if (state.terminal === 'done' && state.completionNote) {
     body.push(note(state.completionNote));
   } else if (running && !hasText) {
@@ -429,7 +459,7 @@ export function renderCard(state) {
       body.push(note(`💰 本次费用：${formatUsd(cost)}`));
     }
   }
-  if (running && state.stopId && !state.stopping) {
+  if (running && state.stopId && !state.stopping && !state.timeoutKind) {
     body.push({
       tag: 'button',
       text: { tag: 'plain_text', content: '停止' },
@@ -447,5 +477,21 @@ export function renderCard(state) {
       summary: { content: summaryText(state) },
     },
     body: { elements: body },
+  };
+}
+
+/** 桥重启后把遗留卡片标为已中止（此时没有完整 run 状态）。 */
+export function renderStaleCard({ label = 'DSH', reason = '桥重启，任务已中止' } = {}) {
+  return {
+    schema: '2.0',
+    header: {
+      template: 'grey',
+      icon: { tag: 'standard_icon', token: 'stop_outlined', color: 'grey' },
+      title: { tag: 'plain_text', content: `${label} · 任务已中止` },
+      text_tag_list: [],
+      padding: '12px 16px 12px 16px',
+    },
+    config: { streaming_mode: false, summary: { content: '任务已中止' } },
+    body: { elements: [note(`_⏹ ${reason}_`)] },
   };
 }

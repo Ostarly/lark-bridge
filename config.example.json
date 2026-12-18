@@ -12,5 +12,9 @@
   "guest": {
     "approvalTimeoutMs": 120000
   },
-  "larkCli": "/opt/homebrew/bin/lark-cli"
+  "larkCli": "/opt/homebrew/bin/lark-cli",
+  "timeouts": {
+    "idleMinutes": 30,
+    "maxTurnMinutes": 240
+  }
 }

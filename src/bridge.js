@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -9,9 +10,12 @@ import {
   CARD_TEXT_LIMIT,
   applyDshEvent,
   applyExit,
+  applyTimeout,
   createRunState,
   renderCard,
+  renderStaleCard,
 } from './card.js';
+import { checkTimeout, normalizeTimeouts, timeoutMs, timeoutText } from './timeouts.js';
 
 const HELP_MD = [
   '**飞书 ↔ DSH 命令**',
@@ -85,10 +89,62 @@ function buildTaskPrompt(ctx, { cwd }) {
   ].join('\n');
 }
 
-export function createBridge({ config, channel, dsh, store, access, approvals, guardUrl, pricing }) {
+function killStaleAgentProcess(run) {
+  const pid = Number(run?.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!run.cmdHint) return false;
+  let command = '';
+  try {
+    command = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'command='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return false;
+  }
+  if (!command || !command.includes(run.cmdHint)) return false;
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      return false;
+    }
+  }
+  const timer = setTimeout(() => {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // 已退出。
+      }
+    }
+  }, 2000);
+  timer.unref?.();
+  return true;
+}
+
+export function createBridge({
+  config,
+  channel,
+  dsh,
+  store,
+  access,
+  approvals,
+  guardUrl,
+  pricing,
+  activeRuns,
+  timeouts,
+  profile,
+}) {
   const scopeStates = new Map();
   const chatNameCache = new Map();
   const stopRuns = new Map();
+  const timeoutCfg = normalizeTimeouts(timeouts ?? config.timeouts);
+  const { idleMs, maxTurnMs } = timeoutMs(timeoutCfg);
   let ownerId = config.ownerOpenId;
   let ownerSource = ownerId ? 'config' : 'unknown';
   let closed = false;
@@ -112,6 +168,29 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
     if (active.state) active.state.stopping = true;
     active.stop?.();
     active.updateCard?.();
+  }
+
+  async function recoverActiveRuns(snapshot) {
+    if (!activeRuns) return;
+    const runs = Array.isArray(snapshot) ? snapshot : activeRuns.list();
+    if (runs.length === 0) return;
+    log.info('清理上一轮遗留任务', { profile, count: runs.length });
+    for (const run of runs) {
+      if (!run?.runId) continue;
+      const killed = killStaleAgentProcess(run);
+      if (run.cardMessageId) {
+        try {
+          await channel.updateCard(
+            run.cardMessageId,
+            renderStaleCard({ label: run.agentLabel || 'DSH', reason: '桥重启，任务已中止' }),
+          );
+        } catch (err) {
+          log.warn('更新遗留卡片失败', { runId: run.runId, error: errorMessage(err) });
+        }
+      }
+      activeRuns.remove(run.runId);
+      log.info('遗留任务已清理', { runId: run.runId, killed });
+    }
   }
 
   async function init() {
@@ -268,6 +347,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
           `- 工作目录：\`${cwd}\``,
           `- 模型：\`${dsh.provider} / ${dsh.model}\``,
           `- 权限：\`${ctx.isOwner ? config.permissionMode : 'read-only'}\``,
+          `- 超时：空闲 ${timeoutCfg.idleMinutes} 分钟 / 整轮 ${timeoutCfg.maxTurnMinutes} 分钟（0 = 关闭）`,
         ];
         if (ctx.msg.chatType === 'group') {
           lines.push(`- 本群访客：${access.isGroupEnabled(ctx.chatId) ? '已开启' : '未开启'}`);
@@ -422,9 +502,17 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
       pricing,
       stopId,
     });
-    const active = { stopping: false, stop: null, state, updateCard: null };
+    const active = { stopping: false, stop: null, state, updateCard: null, timeoutKind: null };
     st.active = active;
     let followUp = null;
+    let lastActivityAt = Date.now();
+    const triggerTimeout = (kind) => {
+      if (state.terminal) return;
+      applyTimeout(state, { kind, text: timeoutText(kind, timeoutCfg) });
+      active.timeoutKind = kind;
+      active.stop?.();
+      active.updateCard?.();
+    };
     const token = randomBytes(16).toString('hex');
     const runCtx = {
       token,
@@ -445,11 +533,21 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
       },
       onPendingChange: (pending) => {
         state.approvalPending = pending;
+        if (!pending) lastActivityAt = Date.now();
         runCtx.updateCard?.();
       },
     };
     approvals.registerRun(token, runCtx);
     stopRuns.set(stopId, runCtx);
+    activeRuns?.add({
+      runId: stopId,
+      pid: null,
+      cmdHint: null,
+      chatId: ctx.chatId,
+      cardMessageId: null,
+      startedAt: state.startedAt,
+      agentLabel: 'DSH',
+    });
     log.info('开始运行 DSH', { scope: ctx.scope, role: runCtx.role, cwd, sessionId: saved.sessionId ?? null });
 
     try {
@@ -466,8 +564,21 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
               };
               runCtx.updateCard = update;
               active.updateCard = update;
-              // 顶部计时每秒刷新一次；DSH 事件稀疏或等待授权时卡片也保持“活着”。
+              activeRuns?.update(stopId, { cardMessageId: ctrl.messageId });
+              // 顶部计时每秒刷新一次；同时做空闲/整轮超时检查。
               const timer = setInterval(() => {
+                if (state.terminal) return;
+                const kind = checkTimeout({
+                  now: Date.now(),
+                  startedAt: state.startedAt,
+                  lastActivityAt,
+                  approvalPending: Boolean(state.approvalPending),
+                  stopping: active.stopping,
+                  timeoutKind: active.timeoutKind,
+                  idleMs,
+                  maxTurnMs,
+                });
+                if (kind) triggerTimeout(kind);
                 if (!state.terminal) update();
               }, 1000);
 
@@ -481,6 +592,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
                   approvalPolicy: ctx.isOwner ? undefined : 'never',
                   guard: { role: runCtx.role, url: guardUrl, token },
                   onEvent: (evt) => {
+                    lastActivityAt = Date.now();
                     applyDshEvent(state, evt);
                     if (evt.type === 'session' && evt.sessionId) {
                       store.patch(ctx.scope, { sessionId: evt.sessionId, cwd });
@@ -494,13 +606,27 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
                   log,
                 });
                 active.stop = () => run.stop();
-                if (active.stopping) run.stop();
+                if (run.pid) {
+                  activeRuns?.update(stopId, {
+                    pid: run.pid,
+                    cmdHint: join(dsh.installDir, 'lib', 'bin.js'),
+                  });
+                }
+                if (active.stopping || active.timeoutKind) run.stop();
                 exit = await run.done;
               } finally {
                 clearInterval(timer);
               }
-              applyExit(state, exit, { stopping: active.stopping });
-              if (typeof exit.code === 'number' && exit.code !== 0 && !active.stopping) {
+              applyExit(state, exit, {
+                stopping: active.stopping,
+                timeoutKind: active.timeoutKind,
+              });
+              if (
+                typeof exit.code === 'number' &&
+                exit.code !== 0 &&
+                !active.stopping &&
+                !active.timeoutKind
+              ) {
                 log.warn('dsh 非零退出', {
                   scope: ctx.scope,
                   code: exit.code,
@@ -533,6 +659,7 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
       }
     } finally {
       stopRuns.delete(stopId);
+      activeRuns?.remove(stopId);
       approvals.finishRun(token);
       state.approvalPending = null;
       runCtx.updateCard = null;
@@ -563,5 +690,5 @@ export function createBridge({ config, channel, dsh, store, access, approvals, g
     }
   }
 
-  return { init, shutdown, getOwnerId: () => ownerId };
+  return { init, shutdown, getOwnerId: () => ownerId, recoverActiveRuns };
 }

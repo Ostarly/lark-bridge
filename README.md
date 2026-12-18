@@ -34,6 +34,10 @@ cat > ~/.lark-dsh-bridge/config.json <<'EOF'
   },
   "guest": {
     "approvalTimeoutMs": 120000
+  },
+  "timeouts": {
+    "idleMinutes": 30,
+    "maxTurnMinutes": 240
   }
 }
 EOF
@@ -47,18 +51,34 @@ chmod 600 ~/.lark-dsh-bridge/config.json
 - 可选 `guest.approvalTimeoutMs`：授权卡等待时长（毫秒，默认 120000）。
 - `dsh-home` 自动创建在 `~/.lark-dsh-bridge/dsh-home/`，软链 `~/.dsh/settings.yaml`、`~/.dsh/.env`，
   并生成 headless profile 的模型 patch。
+- 可选 `timeouts`：`idleMinutes`（无 agent 输出多久算卡住，默认 30）与 `maxTurnMinutes`（整轮上限，默认 240）；`0` 关闭对应超时。触发后卡片显示“已超时”，并继续处理排队消息；等待本人授权时暂停空闲计时。
+- **多 bot / profile**：默认 profile 使用 `~/.lark-dsh-bridge/`；其它 bot 使用 `~/.lark-dsh-bridge/profiles/<name>/`（独立 config、会话、群访客开关、日志、dsh-home）。启动时用 `--profile <name>`（或环境变量 `LARK_BRIDGE_PROFILE`）选择；`default` 保持现有状态目录不动。
 
 ## 运行
 
 ```bash
 cd lark-bridge
 npm install
-node src/main.js
+node bin/lark-bridge run                # default profile
+node bin/lark-bridge run --profile claude
 ```
 
 启动后在飞书私聊 bot 发一句话即可。默认仅本人可触发（按 app owner / ownerOpenId），群聊需 `@bot`；本人可在群里用 `/allow group` 开启访客只读。
 
 群聊中 bot 的所有回复（包括命令回复与卡片）都会以**话题（thread）**形式挂在触发消息下方，不在群主聊天流里直接回复；会话按话题根消息隔离。
+
+## 常驻运行（macOS launchd）
+
+```bash
+node bin/lark-bridge service install [--profile <name>]        # 安装并启动（加 --dry-run 只打印 plist）
+node bin/lark-bridge service start|stop|status|uninstall [--profile <name>]
+node bin/lark-bridge service logs [--profile <name>] [-n 80]
+```
+
+- 安装后写入 `~/Library/LaunchAgents/com.ostarly.lark-bridge.<profile>.plist`，登录后自启、崩溃自动拉起；日志在 profile 的 `logs/launchd.out.log` / `launchd.err.log`。
+- **安装前必须停掉手动运行的同 profile 桥**（例如当前 `node src/main.js` 或 DSH 后台任务）：飞书长连接是集群模式，同一 app 两个连接会分流事件。每个 profile 有 `bridge.lock` 单实例锁防止双开。
+- 多 bot 时每个 bot 一个 profile + 一个 launchd 服务，互不影响。
+- 运行时会把正在执行的 run 写入 `active-runs.json`；桥崩溃/重启后会清理遗留 agent 进程，并尽量把旧卡片更新为“任务已中止（桥重启）”。
 
 ## 命令
 
@@ -119,8 +139,12 @@ npm test
 
 | 路径 | 内容 |
 |---|---|
-| `~/.lark-dsh-bridge/config.json` | 密钥与配置（600） |
+| `~/.lark-dsh-bridge/config.json` | 默认 profile 密钥与配置（600） |
 | `~/.lark-dsh-bridge/sessions.json` | 各 scope 的 sessionId / cwd |
 | `~/.lark-dsh-bridge/access.json` | 已开启访客只读的群列表 |
 | `~/.lark-dsh-bridge/logs/bridge-YYYYMMDD.log` | 运行日志 |
+| `~/.lark-dsh-bridge/logs/launchd.out.log` / `launchd.err.log` | launchd 模式 stdout/stderr |
 | `~/.lark-dsh-bridge/dsh-home/` | 桥专用 DSH_HOME（session 持久化在这里） |
+| `~/.lark-dsh-bridge/bridge.lock` | 单实例锁（运行中） |
+| `~/.lark-dsh-bridge/active-runs.json` | 运行中任务记录（重启清理用） |
+| `~/.lark-dsh-bridge/profiles/<name>/` | 其它 bot profile 的状态目录，结构同上 |

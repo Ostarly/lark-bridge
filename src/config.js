@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { normalizeTimeouts } from './timeouts.js';
 
 export const PERMISSION_MODES = ['read-only', 'workspace-write', 'danger-full-access'];
 
@@ -67,5 +68,6 @@ export function loadConfig(stateDir) {
     larkCli: typeof raw.larkCli === 'string' && raw.larkCli ? raw.larkCli : undefined,
     guest,
     dsh: raw.dsh && typeof raw.dsh === 'object' ? raw.dsh : {},
+    timeouts: normalizeTimeouts(raw.timeouts),
   };
 }
