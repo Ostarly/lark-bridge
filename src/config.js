@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { normalizeTimeouts } from './timeouts.js';
 
 export const PERMISSION_MODES = ['read-only', 'workspace-write', 'danger-full-access'];
-export const AGENT_TYPES = ['dsh', 'claude', 'codex'];
+export const AGENT_TYPES = ['dsh', 'claude'];
 
 export function resolveStateDir() {
   return process.env.LARK_DSH_BRIDGE_HOME
@@ -184,28 +184,11 @@ export function loadConfig(stateDir) {
         ? claudeRaw.model.trim()
         : undefined,
   };
-  const codexRaw = raw.codex && typeof raw.codex === 'object' ? raw.codex : {};
-  const codex = {
-    executable:
-      typeof codexRaw.executable === 'string' && codexRaw.executable.trim()
-        ? expandHome(codexRaw.executable.trim())
-        : undefined,
-    home:
-      typeof codexRaw.home === 'string' && codexRaw.home.trim()
-        ? expandHome(codexRaw.home.trim())
-        : undefined,
-    model:
-      typeof codexRaw.model === 'string' && codexRaw.model.trim()
-        ? codexRaw.model.trim()
-        : undefined,
-  };
-
   return {
     path: configPath,
     appId,
     agent: agentType,
     claude,
-    codex,
     appSecret,
     domain,
     permissionMode,

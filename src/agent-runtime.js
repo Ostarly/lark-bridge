@@ -1,13 +1,11 @@
 import { join } from 'node:path';
 import { prepareClaudeAgent } from './claude.js';
-import { prepareCodexAgent } from './codex.js';
 import { prepareDshHome, resolveDsh, runDshTask } from './dsh.js';
 
-/** 构造一个 agent runtime（DSH / Claude Code / Codex），由 profile 的 agent 配置决定。 */
+/** 构造一个 agent runtime（DSH / Claude Code），由 profile 的 agent 配置决定。 */
 export function resolveAgentRuntime({ config, stateDir }) {
   const type = config.agent || 'dsh';
   if (type === 'claude') return prepareClaudeAgent({ config, stateDir });
-  if (type === 'codex') return prepareCodexAgent({ config, stateDir });
 
   const dsh = resolveDsh(config, stateDir);
   prepareDshHome(dsh);

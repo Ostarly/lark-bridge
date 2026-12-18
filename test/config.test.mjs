@@ -208,7 +208,7 @@ test('loadConfig：linear 默认关闭与显式配置', () => {
   }
 });
 
-test('loadConfig：agent 类型与 Claude/Codex profile 配置', () => {
+test('loadConfig：agent 类型与 Claude profile 配置', () => {
   const prevConfig = process.env.LARK_DSH_BRIDGE_CONFIG;
   const prevApp = process.env.LARK_DSH_APP_ID;
   const prevSecret = process.env.LARK_DSH_APP_SECRET;
@@ -222,12 +222,10 @@ test('loadConfig：agent 类型与 Claude/Codex profile 配置', () => {
     let cfg = loadConfig(dir);
     assert.equal(cfg.agent, 'dsh');
     assert.deepEqual(cfg.claude, { executable: undefined, configDir: undefined, model: undefined });
-    assert.deepEqual(cfg.codex, { executable: undefined, home: undefined, model: undefined });
 
     dir = withConfig({
       agent: 'Claude',
       claude: { executable: '~/bin/claude', configDir: '~/claude-cfg', model: 'claude-model' },
-      codex: { executable: '/opt/homebrew/bin/codex', home: '~/codex-home', model: 'gpt-model' },
     });
     dirs.push(dir);
     cfg = loadConfig(dir);
@@ -235,9 +233,6 @@ test('loadConfig：agent 类型与 Claude/Codex profile 配置', () => {
     assert.equal(cfg.claude.executable, join(homedir(), 'bin/claude'));
     assert.equal(cfg.claude.configDir, join(homedir(), 'claude-cfg'));
     assert.equal(cfg.claude.model, 'claude-model');
-    assert.equal(cfg.codex.executable, '/opt/homebrew/bin/codex');
-    assert.equal(cfg.codex.home, join(homedir(), 'codex-home'));
-    assert.equal(cfg.codex.model, 'gpt-model');
 
     dir = withConfig({ agent: 'unknown' });
     dirs.push(dir);

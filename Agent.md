@@ -1,14 +1,14 @@
 # Agent.md — lark-bridge
 
-飞书/Lark 消息 ↔ 本机 coding agent（DSH / Claude Code / Codex）的轻量桥。参考 `zarazhangrui/lark-coding-agent-bridge`
-的思路；默认 agent 是 DSH（`dsh --profile headless --json`），每个 profile 可固定选 Claude Code 或 Codex。
+飞书/Lark 消息 ↔ 本机 coding agent（DSH / Claude Code）的轻量桥。参考 `zarazhangrui/lark-coding-agent-bridge`
+的思路；默认 agent 是 DSH（`dsh --profile headless --json`），每个 profile 可固定选 Claude Code。
 
 ## 目录结构
 
 ```
 bin/lark-bridge       可执行 CLI：run / service install|start|stop|status|logs|uninstall
-bin/lark-bridge-hook  Claude/Codex 访客 PreToolUse hook（调用 guard 做逐次授权）
-bin/lark-bridge-mcp   桥 MCP server（Claude/Codex 的只读/飞书/附件/协作工具）
+bin/lark-bridge-hook  Claude 访客 PreToolUse hook（调用 guard 做逐次授权）
+bin/lark-bridge-mcp   桥 MCP server（Claude 的只读/飞书/附件/协作工具）
 src/
   main.js        入口：读配置、建飞书 channel、单实例锁、启动/退出
   profiles.js    多 profile 解析（default=根目录；其它=profiles/<name>）
@@ -22,12 +22,11 @@ src/
   config.js      配置加载与校验（~/.lark-dsh-bridge/config.json 或 profiles/<name>/config.json）
   bridge.js      消息接入、owner/guest 角色、命令、队列、卡片渲染、agent 运行、附件/群通知、bot 协作、Linear 生命周期
   routing.js     群聊话题回复（replyInThread）、scope 与停止权限计算
-  pricing.js     从 Magpie/Codex provider 网关 /models 读取模型单价并计算费用
-  agent-runtime.js 按 profile 选择 agent（DSH/Claude/Codex）并构造 runtime
+  pricing.js     从 Magpie provider 网关 /models 读取模型单价并计算费用
+  agent-runtime.js 按 profile 选择 agent（DSH/Claude）并构造 runtime
   agent-process.js JSONL 子进程管理（stdin 任务、stderr、进程组停止）
   agent-utils.js   agent CLI 可执行文件定位与 shell 转义
   claude.js         Claude Code 适配（stream-json、session 续接、费用、干净访客配置）
-  codex.js          Codex 适配（exec --json、resume、干净访客 CODEX_HOME/MCP、pricing）
   dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装）
   card.js        卡片 2.0 状态与渲染（agent 标签、streaming_mode、费用、停止按钮）
   sessions.js    per-scope 会话/工作目录存储
@@ -43,7 +42,7 @@ test/            node:test 单测（不访问飞书、不调真实模型）
 
 状态/密钥目录：`~/.lark-dsh-bridge/`（权限 600，绝不入 Git）
 - 默认 profile 直接使用根目录；其它 bot 使用 `profiles/<name>/`，各有完整的 config/sessions/access/logs/dsh-home。
-- `config.json`   appId / appSecret / owner / workspace / agent / 权限模式 / claude / codex / timeouts / attachments / notify / relay / linear
+- `config.json`   appId / appSecret / owner / workspace / agent / 权限模式 / claude / timeouts / attachments / notify / relay / linear
 - `sessions.json` 各会话 scope 的 sessionId 与 cwd
 - `access.json`   已开启访客只读的群列表
 - `logs/`         按天日志 + launchd stdout/stderr
@@ -52,7 +51,7 @@ test/            node:test 单测（不访问飞书、不调真实模型）
 - `media/`        入站附件（按 TTL 清理）
 - `relay.secret` / `relay-peers/` bot 间协作共享密钥与本机桥 bot 注册表
 - `linear.secret` / `linear-pending.json` Linear API key 与未终态 issue 对账记录
-- `guest-cwd/` / `claude-guest/` / `codex-guest/` Claude/Codex 访客隔离工作目录与干净配置（config/settings 600）
+- `guest-cwd/` / `claude-guest/` Claude 访客隔离工作目录与干净配置（config/settings 600）
 
 ## 运行
 
@@ -63,9 +62,9 @@ node bin/lark-bridge service install [--profile <name>]   # 见 README；安装�
 npm test
 ```
 
-要求：macOS，Node >= 20.12。默认 agent 需要 DeepSeek Harness.app；`agent: claude` / `agent: codex` profile 需要本机可用的 `claude` / `codex` CLI。
-DSH 模型来自 `~/.dsh/settings.yaml`，可在 `config.json` 的 `dsh.provider` / `dsh.model` 指定；Claude/Codex 沿用各自用户配置。
-访客：DSH 用 guard 插件，Claude/Codex 用干净配置 + PreToolUse hook + 桥 MCP；三者都禁止 Bash/shell，读文件/飞书文档/消息逐次授权。
+要求：macOS，Node >= 20.12。默认 agent 需要 DeepSeek Harness.app；`agent: claude` profile 需要本机可用的 `claude` CLI。
+DSH 模型来自 `~/.dsh/settings.yaml`，可在 `config.json` 的 `dsh.provider` / `dsh.model` 指定；Claude 沿用用户配置。
+访客：DSH 用 guard 插件，Claude 用干净配置 + PreToolUse hook + 桥 MCP；两者都禁止 Bash/shell，读文件/飞书文档/消息逐次授权。
 
 ## 约定
 

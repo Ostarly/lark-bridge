@@ -1,14 +1,14 @@
 # lark-bridge
 
-飞书 / Lark 私聊或群 `@` 消息 → 本机 coding agent（DSH / Claude Code / Codex）→ 飞书流式卡片回复。默认是 DSH（DeepSeek Harness，`dsh --profile headless --json`）；每个 profile 固定选一个 agent。
+飞书 / Lark 私聊或群 `@` 消息 → 本机 coding agent（DSH / Claude Code）→ 飞书流式卡片回复。默认是 DSH（DeepSeek Harness，`dsh --profile headless --json`）；每个 profile 固定选一个 agent。
 
 思路参考 [lark-coding-agent-bridge](https://github.com/zarazhangrui/lark-coding-agent-bridge)：复用它的飞书通道层
-（`@larksuite/channel`，长连接 WebSocket + 归一化消息 + 流式卡片），agent 侧默认接 DSH，也可接 Claude Code / Codex。
+（`@larksuite/channel`，长连接 WebSocket + 归一化消息 + 流式卡片），agent 侧默认接 DSH，也可接 Claude Code。
 
 ## 前置
 
 - macOS，Node.js >= 20.12
-- 默认 agent 需要已安装 DeepSeek Harness.app；用 Claude Code / Codex 的 profile 需要对应 `claude` / `codex` CLI（本机已登录/可用）
+- 默认 agent 需要已安装 DeepSeek Harness.app；用 Claude Code 的 profile 需要对应 `claude` CLI（本机已登录/可用）
 - 飞书开放平台应用（自建应用）已开启：
   - **机器人**能力
   - **事件订阅**方式「长连接」，订阅 `im.message.receive_v1`
@@ -69,10 +69,10 @@ EOF
 chmod 600 ~/.lark-dsh-bridge/config.json
 ```
 
-- `permissionMode`：DSH 本人任务的权限模式（默认 `workspace-write`）；Claude/Codex 的本人任务固定使用各自的全量权限模式；访客始终只读。
+- `permissionMode`：DSH 本人任务的权限模式（默认 `workspace-write`）；Claude 的本人任务固定使用各自的全量权限模式；访客始终只读。
 - 可选 `ownerOpenId`：`ou_...`。不填时启动时通过飞书「获取应用信息」接口自动识别应用 owner；
   两者都拿不到时，bot 会把收到的发送者 open_id 写进日志但不会执行，把日志里的 open_id 填回 `ownerOpenId` 再重启即可。
-- `agent`：`dsh`（默认）/ `claude` / `codex`；一个 profile 固定一种 agent。Claude/Codex 的配置见下文「多 Agent」。
+- `agent`：`dsh`（默认）/ `claude`；一个 profile 固定一种 agent。Claude 的配置见下文「多 Agent」。
 - 可选 `dsh.executable` / `dsh.installDir` / `dsh.appDir`：自动找 `DeepSeek Harness.app`，找不到时手动指定。
 - 可选 `larkCli`：`lark-cli` 可执行文件路径（默认从 PATH / Homebrew 自动找）。
 - 可选 `guest.approvalTimeoutMs`：授权卡等待时长（毫秒，默认 120000）。
@@ -98,9 +98,9 @@ node bin/lark-bridge run --profile claude
 
 群聊中 bot 的所有回复（包括命令回复与卡片）都会以**话题（thread）**形式挂在触发消息下方，不在群主聊天流里直接回复；会话按话题根消息隔离。
 
-## 多 Agent（Claude Code / Codex）
+## 多 Agent（Claude Code）
 
-每个 profile 的 `config.json` 用 `agent` 选择固定 agent。Claude/Codex 的 **本人**任务按 cc-connect 习惯给全量权限；**访客**任务用干净配置 + PreToolUse hook + 桥 MCP 做只读隔离与逐次授权，Bash/shell 一律禁用。所有 profile 共用同一个 `relay.secret` / `relay-peers/` / `linear.secret`，所以 P4 协作和 P5 Linear 对 DSH / Claude / Codex 一视同仁。
+每个 profile 的 `config.json` 用 `agent` 选择固定 agent。Claude 的 **本人**任务按 cc-connect 习惯给全量权限；**访客**任务用干净配置 + PreToolUse hook + 桥 MCP 做只读隔离与逐次授权，Bash/shell 一律禁用。所有 profile 共用同一个 `relay.secret` / `relay-peers/` / `linear.secret`，所以 P4 协作和 P5 Linear 对 DSH / Claude 一视同仁。
 
 **Claude Code profile**
 
@@ -119,42 +119,20 @@ node bin/lark-bridge run --profile claude
 - 会话用 `--resume <sessionId>` 恢复；Claude 的 stream-json 带逐 token 文本增量，卡片正文实时流式；费用由桥用 Magpie `/v1/models` 单价 × token usage 计算（与 DSH 同口径，不采用 Claude Code 对非 Anthropic 模型按 Opus 档兜底的 `total_cost_usd`）。
 - 钩子超时 300s、MCP 工具超时 600s，足够等待本人授权和 P4 `ask_peer`。
 
-**Codex profile**
-
-```jsonc
-"agent": "codex",
-"codex": {
-  "executable": "/opt/homebrew/bin/codex", // 可选
-  "home": "~/.codex",                      // 可选；owner 的用户 CODEX_HOME
-  "model": "..."                          // 可选；不填则沿用用户 config.toml
-}
-```
-
-- 本人：使用用户 `CODEX_HOME`（config/hooks/MCP 都保留），`--dangerously-bypass-approvals-and-sandbox`；通过 `-c` 额外注入桥 MCP。
-- 访客：profile 下生成干净的 `codex-guest/`：
-  - `config.toml` 只保留用户模型/provider 配置（含 provider 凭据，600 权限）并注入桥 MCP；**不加载**用户的 hooks、MCP servers、AGENTS.md。
-  - `auth.json` 软链用户 `~/.codex/auth.json`。
-  - `hooks.json` 安装 PreToolUse hook：拒绝 `Bash`/`apply_patch`/写工具，只放行桥 MCP 工具与只读 `view_image`；`Bash` 即使被模型尝试也会被 hook 拦截。
-  - 以 `--sandbox read-only --dangerously-bypass-hook-trust` 运行；桥 MCP 的 `read_file` / `glob` / `grep` 负责访问文件并逐次向本人授权（访客没有 shell）。
-  - 访客进程跑在 `guest-cwd/`；`CODEX_HOME` 用 `codex-guest/`。
-- 费用：从 Codex 用户配置的 provider `base_url` 请求 `/models` 读取当前模型 pricing，用 `turn.completed` 的 token 累加计算；取不到时卡片显示费用暂不可用。会话用 `codex exec resume`。
-- 桥 MCP 在 Codex 侧设置 `default_tools_approval_mode = "approve"`（避免 Codex 的 never-approval 策略拒绝 MCP 调用）；真正的权限仍由桥 MCP/guard 逐次校验。
-- OS 沙箱和 hook 是双保险；如果 Codex 版本变化导致 hook 不生效，访客仍被 read-only sandbox 限制，但请升级/回归后再开放访客。
-
 **桥 MCP 工具**
 
-Claude/Codex owner 和访客都由同一个 stdio MCP server 提供工具：
+Claude owner 和访客都由同一个 stdio MCP server 提供工具：
 - 只读：`read_file`、`glob`、`grep`、`feishu_read_doc`、`feishu_search_messages`。
 - 仅本人：`send_attachment`、`list_peers`、`ask_peer`。
 - 访客的本地文件读取、飞书文档、飞书消息都会调用同一个 guard 授权链路；DSH 继续使用原来的 guard 插件 + 同名工具。
 
 ## Bot 间协作（P4）
 
-默认开启。本机多个桥 profile 共用 `relay.secret` 和 `relay-peers/`，同一群里的 bot 可以通过 `list_peers` / `ask_peer`（Claude/Codex 走桥 MCP）互相派任务，请求和回复以 @ 对方 bot 的文本消息在同一个话题里完成。
+默认开启。本机多个桥 profile 共用 `relay.secret` 和 `relay-peers/`，同一群里的 bot 可以通过 `list_peers` / `ask_peer`（Claude 走桥 MCP）互相派任务，请求和回复以 @ 对方 bot 的文本消息在同一个话题里完成。
 
 - **飞书前置**：两个应用都需要发布 `im:message.group_at_msg.include_bot:readonly`（接收其它 bot @ 本 bot 的消息）和 `im:chat:read`（列群内 bot）；目标 bot 所在群还需要本人 `@目标bot /allow group`。发起方本人任务不需要本群开启。
 - **签名**：请求/回复正文末尾附 HMAC 签名和元数据（发送方、token、过期时间、协作链、正文 hash）。签名用不可见的 Unicode tag 字符编码，聊天界面不显示，也不会进入 agent prompt 或卡片；接收端验签后剥离。旧的可见签名仍可解析，但新消息统一发隐藏格式——**参与协作的 bot 需要升级到同一版本**。
-- **调用方式**：本人可在 DSH 的工具里使用 bridge 插件，在 Claude/Codex 里使用桥 MCP，或 shell 运行 `lark-bridge relay ask --to <bot 名> --message "..."`；`lark-bridge relay peers` 查看可协作列表。Claude/Codex 优先用 MCP 工具，Bash 工具有 120 秒超时。
+- **调用方式**：本人可在 DSH 的工具里使用 bridge 插件，在 Claude 里使用桥 MCP，或 shell 运行 `lark-bridge relay ask --to <bot 名> --message "..."`；`lark-bridge relay peers` 查看可协作列表。Claude 优先用 MCP 工具，Bash 工具有 120 秒超时。
 - **方向与权限**：两边 bot 都在同一群且都有 `include_bot` 后，双向都可协作；但每次都要以目标 bot 所在群已 `/allow group` 为前提。`/revoke group` 可关闭访客使用。
 - 协作请求是本人会话的延伸，不会递归超过两层；每个协作任务的卡片会带「协作」标签。
 
@@ -197,8 +175,8 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 默认所有群都只有本人可触发。本人在群里发送 `/allow group` 后，该群成员可 `@bot` 以**访客只读**方式使用，`/revoke group` 关闭。
 
 - **本人**：全量读写，与私聊一致。
-- **访客**：只读；DSH 以 `read-only` 沙箱运行，Claude 用干净配置+PreToolUse hook，Codex 用干净 CODEX_HOME+hook+read-only sandbox；三者都禁止 Bash/shell 与写/改/执行类工具。
-- **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image`，或 Codex 的桥 MCP `read_file` / `glob` / `grep` 时，桥会向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝本次 / 本轮拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号> [round]`、`/deny <编号> [round]`。本轮放行按类型独立生效（读文件 / 读文档 / 搜消息互不连带）；**本轮拒绝**会拒绝本轮后续所有数据访问请求，不再生成授权卡，并让其它挂起的授权卡失效。
+- **访客**：只读；DSH 以 `read-only` 沙箱运行，Claude 用干净配置+PreToolUse hook；两者都禁止 Bash/shell 与写/改/执行类工具。
+- **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image` 时，桥会向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝本次 / 本轮拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号> [round]`、`/deny <编号> [round]`。本轮放行按类型独立生效（读文件 / 读文档 / 搜消息互不连带）；**本轮拒绝**会拒绝本轮后续所有数据访问请求，不再生成授权卡，并让其它挂起的授权卡失效。
 - **飞书文档**：访客通过 `feishu_read_doc` 工具（DSH 插件或桥 MCP）读取。若文档协作者包含该群，或链接分享为组织内可读/公开可读，则自动放行；否则向本人发起授权。判断用本机 `lark-cli` 的本人 user 身份查询。
 - **飞书消息**：访客通过 `feishu_search_messages` 工具（DSH 插件或桥 MCP）搜索本人消息，需本人授权（同样支持本轮放行）。
 - **会话隔离**：访客会话按「群 + 话题 + 用户」独立，不与本人共用上下文；卡片顶部带「访客只读」标签，等待授权时状态变为「等待本人授权」。
@@ -210,22 +188,22 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 
 ## 附件与完成通知
 
-- **接收附件**：本人或群访客发来的图片/文件会下载到 profile 的 `media/<scope>/<messageId>/`，并在任务的 `<attachments>` 里给出本机绝对路径；DSH 可用 `read_image`/`read`，Claude 可用 Read，Codex 可用桥 MCP `read_file`（图片用其只读 `view_image` 若可用）查看。默认单文件 50MB、单消息 10 个、总量 100MB，超限/失败只在 prompt 里说明并给用户一句提示，不阻塞任务。
+- **接收附件**：本人或群访客发来的图片/文件会下载到 profile 的 `media/<scope>/<messageId>/`，并在任务的 `<attachments>` 里给出本机绝对路径；DSH 可用 `read_image`/`read`，Claude 可用 Read 查看。默认单文件 50MB、单消息 10 个、总量 100MB，超限/失败只在 prompt 里说明并给用户一句提示，不阻塞任务。
 - **访客附件**：访客可以发自己的材料；本次 run 的附件读取自动放行，其它本地文件仍要本人授权。访客不能主动发文件。
-- **主动发文件/图片**：本人任务里，DSH 可调用 `send_attachment` 工具；Claude/Codex 通过桥 MCP 的 `send_attachment` 或 `lark-bridge send --image <路径> --file <路径> [--caption "说明"]`；文件发到当前聊天，群聊中发在当前话题。单次最多 10 个，单文件 50MB。访客不能主动发文件。
+- **主动发文件/图片**：本人任务里，DSH 可调用 `send_attachment` 工具；Claude 通过桥 MCP 的 `send_attachment` 或 `lark-bridge send --image <路径> --file <路径> [--caption "说明"]`；文件发到当前聊天，群聊中发在当前话题。单次最多 10 个，单文件 50MB。访客不能主动发文件。
 - **完成通知**：任务在群聊结束（done/error/timeout/interrupted）后，会向当前话题发一条 text 消息，并**固定 @ 触发这条任务的人**（本人任务 @ 本人，访客任务 @ 访客）；私聊不发额外通知，斜杠命令不触发。可用 `notify.groupOnFinish` 调整。
 
 卡片使用飞书 Card 2.0：
 
-- **顶部标题栏**：飞书 2.0 标题组件，浅色主题背景 + 标准图标 + 标题（`DSH` / `Claude` / `Codex`）+ 时长标签 + 副标题。运行中蓝色（`time_outlined`），完成绿色（`done_outlined`），出错红色（`warning_outlined`），停止灰色（`stop_outlined`）。
+- **顶部标题栏**：飞书 2.0 标题组件，浅色主题背景 + 标准图标 + 标题（`DSH` / `Claude`）+ 时长标签 + 副标题。运行中蓝色（`time_outlined`），完成绿色（`done_outlined`），出错红色（`warning_outlined`），停止灰色（`stop_outlined`）。
 - **实时计时**：标题右侧标签每秒刷新，如 `1m 5s`；结束后显示总时长。
 - **副标题**：仅群聊展示（当前群名称）；私聊不展示。
-- **正文**：流式展示当前 agent 的回复内容（DSH 按提交的消息块，Claude 逐 token 增量，Codex 按 agent 消息刷新）。
+- **正文**：流式展示当前 agent 的回复内容（DSH 按提交的消息块，Claude 逐 token 增量）。
 - **底部折叠栏**：`本轮执行详情 · N 步`，汇总本轮全部工具调用（状态图标 + 工具名 + 输入摘要 + 结果摘要）。
-- **费用**：底部显示 `💰 本次费用：$x.xxxxxx`（USD）。DSH 用 step usage（未缓存输入 / 输出 / 缓存读 / 缓存写 token）累加乘以 Magpie 网关 `/v1/models` 的模型单价；Claude 用 `result` 的 token usage 乘以 Magpie 网关 `/v1/models` 的模型单价（查价时去掉 `[1m]` 这类上下文后缀，忽略 Claude Code 的 `total_cost_usd`）；Codex 用 `turn.completed` 的 token usage 乘以用户 provider 网关 `/models` 的模型单价。取不到时显示“暂不可用”或不显示。
+- **费用**：底部显示 `💰 本次费用：$x.xxxxxx`（USD）。DSH 用 step usage（未缓存输入 / 输出 / 缓存读 / 缓存写 token）累加乘以 Magpie 网关 `/v1/models` 的模型单价；Claude 用 `result` 的 token usage 乘以 Magpie 网关 `/v1/models` 的模型单价（查价时去掉 `[1m]` 这类上下文后缀，忽略 Claude Code 的 `total_cost_usd`）。取不到时显示“暂不可用”或不显示。
 - **停止按钮**：运行中卡片最底部有「停止」按钮；点击后终止当前任务（同时清空该会话排队消息），卡片同步变为“任务已中止”（进程退出前显示“正在停止”，关停时的错误事件不会显示为出错）。只有本人或任务发起人（访客）可以点击。
 
-刷新时机：DSH 的 headless `--json` 事件（步骤/思考/工具/文本/最终）；Claude 的 stream-json（含部分文本增量）；Codex 的 `exec --json`（thread/turn/item 事件）。DSH/Codex 的自动化协议只在消息块完成时暴露文本，所以不是逐字打字机；Claude 有逐 token 文本增量。
+刷新时机：DSH 的 headless `--json` 事件（步骤/思考/工具/文本/最终）；Claude 的 stream-json（含部分文本增量）。DSH 的自动化协议只在消息块完成时暴露文本，所以不是逐字打字机；Claude 有逐 token 文本增量。
 
 长回复（> 12000 字符）卡片会截断，并在卡片结束后补发完整内容（自动分片）。
 
@@ -235,7 +213,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 npm test
 ```
 
-单测覆盖卡片状态机、DSH/Claude/Codex 事件翻译、agent 参数与干净访客配置、PreToolUse hook、桥 MCP、访客授权链路、relay 往返与 Linear 生命周期（用假 CLI / 假网关 / 假飞书，不访问真实模型）。
+单测覆盖卡片状态机、DSH/Claude 事件翻译、agent 参数与干净访客配置、PreToolUse hook、桥 MCP、访客授权链路、relay 往返与 Linear 生命周期（用假 CLI / 假网关 / 假飞书，不访问真实模型）。
 
 ## 状态文件
 
@@ -255,6 +233,5 @@ npm test
 | `~/.lark-dsh-bridge/linear.secret` | Linear personal API key（600，用户提供） |
 | `~/.lark-dsh-bridge/linear-pending.json` | 未终态 Linear issue 记录（重启对账用） |
 | `~/.lark-dsh-bridge/profiles/<name>/` | 其它 bot profile 的状态目录，结构同上 |
-| `~/.lark-dsh-bridge/guest-cwd/` | Claude/Codex 访客运行的隔离工作目录（避免自动加载本人项目配置） |
+| `~/.lark-dsh-bridge/guest-cwd/` | Claude 访客运行的隔离工作目录（避免自动加载本人项目配置） |
 | `~/.lark-dsh-bridge/claude-guest/` | Claude 访客干净配置与 hooks（settings 600） |
-| `~/.lark-dsh-bridge/codex-guest/` | Codex 访客干净 config/hooks/auth 软链（config 600，含 provider 配置） |
