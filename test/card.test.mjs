@@ -323,3 +323,19 @@ test('协作卡片：协作标签与等待 bot 状态', () => {
   state.peerPending = null;
   assert.equal(renderCard(state).header.title.content, 'DSH · 正在启动');
 });
+
+test('多 agent 卡片：agent 标签与 CLI 报告费用', () => {
+  const state = createRunState({ agentLabel: 'Claude', stopId: 'stop-claude' });
+  let card = renderCard(state);
+  assert.equal(card.header.title.content, 'Claude · 正在启动');
+  assert.ok(JSON.stringify(card).includes('正在启动 Claude'));
+  applyDshEvent(state, { type: 'cost', usd: 0.012345 });
+  card = renderCard(state);
+  assert.ok(JSON.stringify(card).includes('本次费用：$0.012345'));
+
+  const peer = createRunState({ agentLabel: 'Codex' });
+  applyExit(peer, { code: 2, stderrTail: 'boom' }, { label: 'Codex' });
+  assert.ok(peer.error.includes('Codex 退出码 2'));
+  const pc = renderCard(peer);
+  assert.equal(pc.header.title.content, 'Codex · 出错了');
+});

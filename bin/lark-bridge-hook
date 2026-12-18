@@ -1,0 +1,116 @@
+#!/usr/bin/env node
+import { isAbsolute, resolve } from 'node:path';
+// PreToolUse hook shared by Claude Code and Codex guest runs.
+// It fails closed: only explicit read/web/MCP-bridge tools are considered.
+const AUTO_ALLOW = new Set([
+  'WebSearch',
+  'WebFetch',
+  'TodoWrite',
+  'Skill',
+  'web_search',
+  'web_fetch',
+  'update_plan',
+  'TodoWrite',
+]);
+const READ_TOOL_MAP = {
+  Read: 'read',
+  read: 'read',
+  Glob: 'glob',
+  glob: 'glob',
+  Grep: 'grep',
+  grep: 'grep',
+  view_image: 'read_image',
+  ReadImage: 'read_image',
+  read_image: 'read_image',
+};
+
+function emit(decision, reason = '') {
+  process.stdout.write(
+    JSON.stringify({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: decision,
+        permissionDecisionReason: reason,
+      },
+    }),
+  );
+}
+
+async function post(path, payload) {
+  const base = process.env.LARK_DSH_GUARD_URL;
+  const token = process.env.LARK_DSH_GUARD_TOKEN;
+  if (!base || !token) throw new Error('guard 未配置');
+  const res = await fetch(base + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token, ...payload }),
+  });
+  if (!res.ok) throw new Error(`guard HTTP ${res.status}`);
+  return res.json();
+}
+
+function normalizeHookInput(value) {
+  if (!value || typeof value !== 'object') return value;
+  const out = { ...value };
+  for (const key of ['file_path', 'path']) {
+    if (typeof out[key] === 'string' && out[key] && out[key] !== '~' && !out[key].startsWith('~/') && !isAbsolute(out[key])) {
+      out[key] = resolve(process.cwd(), out[key]);
+    }
+  }
+  return out;
+}
+
+async function main() {
+  let raw = '';
+  for await (const chunk of process.stdin) raw += chunk;
+  let input;
+  try {
+    input = JSON.parse(raw || '{}');
+  } catch {
+    emit('deny', '无法解析 hook 输入');
+    return;
+  }
+  const role = process.env.LARK_DSH_GUARD_ROLE;
+  if (role === 'owner') {
+    emit('allow');
+    return;
+  }
+  if (role !== 'guest') {
+    emit('deny', '访客权限守卫未配置');
+    return;
+  }
+  if (input.hook_event_name && input.hook_event_name !== 'PreToolUse') {
+    emit('allow');
+    return;
+  }
+  const tool = typeof input.tool_name === 'string' ? input.tool_name : '';
+  if (AUTO_ALLOW.has(tool)) {
+    emit('allow');
+    return;
+  }
+  if (/^mcp__lark[-_]bridge__/.test(tool)) {
+    // 桥 MCP 工具自行调用 guard 做授权（文件读取、飞书文档、协作都走 run token）。
+    emit('allow');
+    return;
+  }
+  const mapped = READ_TOOL_MAP[tool];
+  if (!mapped) {
+    emit('deny', `访客只读模式：不允许使用工具 ${tool || '未知工具'}`);
+    return;
+  }
+  try {
+    const r = await post('/guard', { tool: mapped, input: normalizeHookInput(input.tool_input ?? null) });
+    if (r.decision === 'allow') {
+      emit('allow');
+      return;
+    }
+    emit('deny', r.reason || '本人未授权本次访问');
+  } catch (err) {
+    emit('deny', `授权检查失败，已拒绝：${err.message}`);
+  }
+}
+
+main().catch((err) => {
+  emit('deny', `授权检查失败，已拒绝：${err.message}`);
+});

@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDirectory } from './config.js';
 import { log, errorMessage } from './log.js';
-import { runDshTask } from './dsh.js';
+import { legacyDshRuntime } from './agent-runtime.js';
 import { buildScope, buildSendOpts, buildPeerScope, canStopRun, isBotSender } from './routing.js';
 import {
   CARD_TEXT_LIMIT,
@@ -24,22 +24,24 @@ import { chunkRelayBody, makeRelayMessage, parseRelayMessage, validateRelayReque
 const BRIDGE_BIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'bin');
 const BRIDGE_CLI = join(BRIDGE_BIN_DIR, 'lark-bridge');
 
-const HELP_MD = [
-  '**飞书 ↔ DSH 命令**',
-  '- `/new`：清空当前会话上下文（工作目录不变）',
-  '- `/status`：查看当前会话、目录、角色与运行状态',
-  '- `/stop`：停止正在运行的任务（并清空排队消息）',
-  '- `/help`：显示本帮助',
-  '',
-  '**仅本人可用**',
-  '- `/cd <路径>`：切换工作目录并重置会话',
-  '- `/allow group`：开启本群访客只读使用',
-  '- `/revoke group`：关闭本群访客只读使用',
-  '- `/approve <编号> [round]`：允许一次 / 本轮允许（授权卡按钮之外的后备方式）',
-  '- `/deny <编号>`：拒绝',
-  '',
-  '直接发消息即可与 DSH 对话；群聊里需要 @我；授权卡发到本人私聊。',
-].join('\n');
+function helpMd(label = 'DSH') {
+  return [
+    `**飞书 ↔ ${label} 命令**`,
+    '- `/new`：清空当前会话上下文（工作目录不变）',
+    '- `/status`：查看当前会话、目录、角色与运行状态',
+    '- `/stop`：停止正在运行的任务（并清空排队消息）',
+    '- `/help`：显示本帮助',
+    '',
+    '**仅本人可用**',
+    '- `/cd <路径>`：切换工作目录并重置会话',
+    '- `/allow group`：开启本群访客只读使用',
+    '- `/revoke group`：关闭本群访客只读使用',
+    '- `/approve <编号> [round]`：允许一次 / 本轮允许（授权卡按钮之外的后备方式）',
+    '- `/deny <编号>`：拒绝',
+    '',
+    `直接发消息即可与 ${label} 对话；群聊里需要 @我；授权卡发到本人私聊。`,
+  ].join('\n');
+}
 
 const OWNER_COMMANDS = new Set(['cd', 'allow', 'revoke', 'approve', 'deny']);
 
@@ -82,7 +84,7 @@ function normalizeIssueRef(ref) {
   };
 }
 
-export function buildTaskPrompt(ctx, { cwd }) {
+export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
   const now = new Date().toLocaleString('zh-CN', {
     timeZone: 'Asia/Shanghai',
     hour12: false,
@@ -93,8 +95,13 @@ export function buildTaskPrompt(ctx, { cwd }) {
     ...(ctx.guest
       ? [
           '当前是「访客只读」模式：你只能读取，不能修改任何文件，也不能调用写工具。',
-          '读取本地文件/搜索本地内容会被拦截并向本人请求授权；禁止使用 bash。',
-          '读取飞书文档请用 feishu_read_doc 工具（已对本群开放的文档免授权，私有文档需本人授权）；搜索本人飞书消息请用 feishu_search_messages 工具（需本人授权）。',
+          '读取本地文件/搜索本地内容会被拦截并向本人请求授权；禁止使用 bash/shell。',
+          '读取飞书文档请用桥提供的 feishu_read_doc 工具（已对本群开放的文档免授权，私有文档需本人授权）；搜索本人飞书消息请用 feishu_search_messages 工具（需本人授权）。',
+          ...(agentCwd && agentCwd !== cwd
+            ? [
+                `当前 agent 进程运行在隔离目录 ${agentCwd}（避免自动加载本人项目配置）；读取本人工作目录中的文件请用绝对路径，并会经过授权。`,
+              ]
+            : []),
         ]
       : []),
     `会话：${ctx.scope}`,
@@ -106,7 +113,7 @@ export function buildTaskPrompt(ctx, { cwd }) {
     ...(ctx.attachments?.length
       ? [
           '<attachments>',
-          '用户随消息发送了以下附件，已下载到本机；图片可用 read_image 查看，文件可用 read 读取：',
+          '用户随消息发送了以下附件，已下载到本机；图片可用当前 agent 的图片读取工具（DSH read_image / Claude Read / Codex view_image 若可用）查看，文件可用 read / read_file 读取：',
           ...ctx.attachments.map(
             (item) =>
               `- ${item.type || 'file'}：${item.path}（${item.name || '附件'}，${formatBytes(item.size)}）`,
@@ -219,6 +226,7 @@ export function createBridge({
   config,
   channel,
   dsh,
+  agent,
   store,
   access,
   approvals,
@@ -245,6 +253,8 @@ export function createBridge({
   const seenRelayRequests = new Map();
   const timeoutCfg = normalizeTimeouts(timeouts ?? config.timeouts);
   const { idleMs, maxTurnMs } = timeoutMs(timeoutCfg);
+  const runtime = agent ?? (dsh ? legacyDshRuntime(dsh, config) : null);
+  if (!runtime?.runTask) throw new Error('createBridge 缺少 agent runtime');
   let ownerId = config.ownerOpenId;
   let ownerSource = ownerId ? 'config' : 'unknown';
   let closed = false;
@@ -1033,18 +1043,20 @@ export function createBridge({
 
     switch (cmd) {
       case 'help':
-        await reply(ctx, HELP_MD);
+        await reply(ctx, helpMd(runtime.label));
         return true;
       case 'status': {
         const saved = store.get(ctx.scope) ?? {};
         const cwd = saved.cwd || config.workspace;
+        const sessionMatches = Boolean(saved.sessionId) && (saved.agentType || 'dsh') === runtime.type;
         const lines = [
           '**状态**',
           `- 角色：${ctx.isOwner ? '本人（读写）' : '访客（只读，访问数据需本人授权）'}`,
-          `- 会话：${saved.sessionId ? `\`${saved.sessionId}\`` : '新会话（下一条消息创建）'}`,
+          `- 会话：${sessionMatches ? `\`${saved.sessionId}\`` : '新会话（下一条消息创建）'}`,
           `- 工作目录：\`${cwd}\``,
-          `- 模型：\`${dsh.provider} / ${dsh.model}\``,
-          `- 权限：\`${ctx.isOwner ? config.permissionMode : 'read-only'}\``,
+          `- Agent：\`${runtime.label}\``,
+          `- 模型：\`${runtime.modelLabel}\``,
+          `- 权限：\`${ctx.isOwner ? runtime.ownerPermissionLabel || config.permissionMode : 'read-only'}\``,
           `- 超时：空闲 ${timeoutCfg.idleMinutes} 分钟 / 整轮 ${timeoutCfg.maxTurnMinutes} 分钟（0 = 关闭）`,
         ];
         if (ctx.msg.chatType === 'group') {
@@ -1062,7 +1074,7 @@ export function createBridge({
           return true;
         }
         store.clearSession(ctx.scope);
-        await reply(ctx, '✅ 已重置会话：下一条消息会开启一个新的 DSH 会话（工作目录不变）。');
+        await reply(ctx, `✅ 已重置会话：下一条消息会开启一个新的 ${runtime.label} 会话（工作目录不变）。`);
         return true;
       }
       case 'cd': {
@@ -1191,16 +1203,20 @@ export function createBridge({
   async function runOne(ctx, st) {
     const saved = store.get(ctx.scope) ?? {};
     const cwd = saved.cwd || config.workspace;
+    const resumeSession =
+      saved.sessionId && (saved.agentType || 'dsh') === runtime.type ? saved.sessionId : undefined;
+    const agentCwd = ctx.guest && runtime.guestCwd ? runtime.guestCwd : cwd;
     const subtitle = await subtitleFor(ctx);
     const stopId = randomBytes(8).toString('hex');
     const state = createRunState({
       cwd,
-      model: `${dsh.provider}/${dsh.model}`,
+      model: runtime.modelLabel,
       subtitle,
       guest: ctx.guest,
       peer: Boolean(ctx.peer),
       pricing,
       stopId,
+      agentLabel: runtime.label,
     });
     const active = { stopping: false, stop: null, state, updateCard: null, timeoutKind: null };
     st.active = active;
@@ -1269,7 +1285,7 @@ export function createBridge({
       chatId: ctx.chatId,
       cardMessageId: null,
       startedAt: state.startedAt,
-      agentLabel: 'DSH',
+      agentLabel: runtime.label,
     });
     if (ctx.linear) {
       try {
@@ -1278,7 +1294,12 @@ export function createBridge({
         log.warn('Linear 状态更新失败', { error: errorMessage(err) });
       }
     }
-    log.info('开始运行 DSH', { scope: ctx.scope, role: runCtx.role, cwd, sessionId: saved.sessionId ?? null });
+    log.info(`开始运行 ${runtime.label}`, {
+      scope: ctx.scope,
+      role: runCtx.role,
+      cwd: agentCwd,
+      sessionId: resumeSession ?? null,
+    });
 
     try {
       await channel.stream(
@@ -1315,10 +1336,14 @@ export function createBridge({
 
               let exit;
               try {
-                const run = runDshTask(dsh, {
-                  task: buildTaskPrompt(ctx, { cwd }),
-                  cwd,
-                  sessionId: saved.sessionId,
+                const run = runtime.runTask({
+                  task: buildTaskPrompt(ctx, {
+                    cwd,
+                    agentCwd: agentCwd !== cwd ? agentCwd : undefined,
+                  }),
+                  cwd: agentCwd,
+                  sessionId: resumeSession,
+                  role: runCtx.role,
                   permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
                   approvalPolicy: ctx.isOwner ? undefined : 'never',
                   guard: { role: runCtx.role, url: guardUrl, token },
@@ -1327,27 +1352,30 @@ export function createBridge({
                     LARK_BRIDGE_RUN_TOKEN: token,
                     LARK_BRIDGE_BIN: BRIDGE_CLI,
                     LARK_BRIDGE_PROFILE: profile ?? 'default',
+                    LARK_BRIDGE_CWD: cwd,
+                    LARK_BRIDGE_AGENT: runtime.type,
                   },
                   pathPrepend: BRIDGE_BIN_DIR,
                   onEvent: (evt) => {
                     lastActivityAt = Date.now();
                     applyDshEvent(state, evt);
                     if (evt.type === 'session' && evt.sessionId) {
-                      store.patch(ctx.scope, { sessionId: evt.sessionId, cwd });
+                      store.patch(ctx.scope, { sessionId: evt.sessionId, cwd, agentType: runtime.type });
                     }
-                    if (evt.type === 'final' && evt.sessionId && evt.sessionId !== saved.sessionId) {
-                      store.patch(ctx.scope, { sessionId: evt.sessionId, cwd });
+                    if (evt.type === 'final' && evt.sessionId && evt.sessionId !== resumeSession) {
+                      store.patch(ctx.scope, { sessionId: evt.sessionId, cwd, agentType: runtime.type });
                     }
                     update();
                   },
-                  onStderr: (line) => log.debug('dsh stderr', { line: line.slice(0, 300) }),
+                  onStderr: (line) =>
+                    log.debug(`${runtime.type} stderr`, { line: line.slice(0, 300) }),
                   log,
                 });
                 active.stop = () => run.stop();
                 if (run.pid) {
                   activeRuns?.update(stopId, {
                     pid: run.pid,
-                    cmdHint: join(dsh.installDir, 'lib', 'bin.js'),
+                    cmdHint: runtime.cmdHint,
                   });
                 }
                 if (active.stopping || active.timeoutKind) run.stop();
@@ -1358,6 +1386,7 @@ export function createBridge({
               applyExit(state, exit, {
                 stopping: active.stopping,
                 timeoutKind: active.timeoutKind,
+                label: runtime.label,
               });
               if (
                 typeof exit.code === 'number' &&
@@ -1365,7 +1394,7 @@ export function createBridge({
                 !active.stopping &&
                 !active.timeoutKind
               ) {
-                log.warn('dsh 非零退出', {
+                log.warn(`${runtime.type} 非零退出`, {
                   scope: ctx.scope,
                   code: exit.code,
                   stderr: String(exit.stderrTail || '').slice(-500),
@@ -1413,7 +1442,7 @@ export function createBridge({
         log.warn('Linear 状态更新失败', { error: errorMessage(err) });
       }
     }
-    log.info('DSH 运行结束', {
+    log.info(`${runtime.label} 运行结束`, {
       scope: ctx.scope,
       role: runCtx.role,
       terminal: state.terminal,

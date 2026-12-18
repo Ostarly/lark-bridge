@@ -4,6 +4,7 @@
   "domain": "feishu",
   "ownerOpenId": "ou_xxx",
   "workspace": "/Users/you/your-project",
+  "agent": "dsh",
   "permissionMode": "workspace-write",
   "dsh": {
     "provider": "magpie",

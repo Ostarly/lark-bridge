@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { normalizeTimeouts } from './timeouts.js';
 
 export const PERMISSION_MODES = ['read-only', 'workspace-write', 'danger-full-access'];
+export const AGENT_TYPES = ['dsh', 'claude', 'codex'];
 
 export function resolveStateDir() {
   return process.env.LARK_DSH_BRIDGE_HOME
@@ -39,6 +40,11 @@ export function loadConfig(stateDir) {
   if (!appSecret) throw new Error('config 缺少 appSecret（或设置 LARK_DSH_APP_SECRET）');
 
   const domain = raw.domain === 'lark' ? 'lark' : 'feishu';
+  const agentTypeRaw = typeof raw.agent === 'string' ? raw.agent.trim().toLowerCase() : 'dsh';
+  if (!AGENT_TYPES.includes(agentTypeRaw)) {
+    throw new Error(`agent 必须是 ${AGENT_TYPES.join(' / ')} 之一`);
+  }
+  const agentType = agentTypeRaw;
   const permissionMode = PERMISSION_MODES.includes(raw.permissionMode)
     ? raw.permissionMode
     : 'workspace-write';
@@ -163,9 +169,43 @@ export function loadConfig(stateDir) {
     maxTaskChars: positiveInt(relayRaw.maxTaskChars, 1_500),
   };
 
+  const claudeRaw = raw.claude && typeof raw.claude === 'object' ? raw.claude : {};
+  const claude = {
+    executable:
+      typeof claudeRaw.executable === 'string' && claudeRaw.executable.trim()
+        ? expandHome(claudeRaw.executable.trim())
+        : undefined,
+    configDir:
+      typeof claudeRaw.configDir === 'string' && claudeRaw.configDir.trim()
+        ? expandHome(claudeRaw.configDir.trim())
+        : undefined,
+    model:
+      typeof claudeRaw.model === 'string' && claudeRaw.model.trim()
+        ? claudeRaw.model.trim()
+        : undefined,
+  };
+  const codexRaw = raw.codex && typeof raw.codex === 'object' ? raw.codex : {};
+  const codex = {
+    executable:
+      typeof codexRaw.executable === 'string' && codexRaw.executable.trim()
+        ? expandHome(codexRaw.executable.trim())
+        : undefined,
+    home:
+      typeof codexRaw.home === 'string' && codexRaw.home.trim()
+        ? expandHome(codexRaw.home.trim())
+        : undefined,
+    model:
+      typeof codexRaw.model === 'string' && codexRaw.model.trim()
+        ? codexRaw.model.trim()
+        : undefined,
+  };
+
   return {
     path: configPath,
     appId,
+    agent: agentType,
+    claude,
+    codex,
     appSecret,
     domain,
     permissionMode,

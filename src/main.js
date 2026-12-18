@@ -6,7 +6,8 @@ import { ActiveRunStore } from './active-runs.js';
 import { ApprovalManager } from './approvals.js';
 import { createBridge } from './bridge.js';
 import { expandHome, loadConfig } from './config.js';
-import { prepareDshHome, resolveDsh } from './dsh.js';
+import { resolveAgentRuntime } from './agent-runtime.js';
+import { fetchCodexModelPricing } from './codex.js';
 import { startGuardServer } from './guard-server.js';
 import { InstanceLock } from './lock.js';
 import { cleanupOldMedia } from './media.js';
@@ -78,8 +79,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       stateDir,
       log,
     });
-    const dsh = resolveDsh(config, stateDir);
-    prepareDshHome(dsh);
+    const agent = resolveAgentRuntime({ config, stateDir });
 
     log.info('bridge 启动', {
       profile: profileInfo.name,
@@ -88,20 +88,33 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       domain: config.domain,
       workspace: config.workspace,
       permissionMode: config.permissionMode,
-      model: `${dsh.provider}/${dsh.model}`,
+      agent: agent.type,
+      model: agent.modelLabel,
       timeouts: config.timeouts,
       relay: Boolean(relaySecret),
       linear: Boolean(linear),
     });
 
-    const pricing = await fetchModelPricing({
-      dshHome: dsh.home,
-      provider: dsh.provider,
-      model: dsh.model,
-      log,
-    });
-    if (pricing) log.info('模型单价已加载', { model: `${dsh.provider}/${dsh.model}`, ...pricing });
-    else log.warn('未获取到模型单价，卡片将显示暂不可用', { model: `${dsh.provider}/${dsh.model}` });
+    let pricing;
+    if (agent.type === 'dsh') {
+      pricing = await fetchModelPricing({
+        dshHome: agent.dsh.home,
+        provider: agent.dsh.provider,
+        model: agent.dsh.model,
+        log,
+      });
+    } else if (agent.type === 'codex') {
+      pricing = await fetchCodexModelPricing({
+        codexHome: agent.ownerHome,
+        provider: agent.codexProvider,
+        model: agent.model,
+        log,
+      });
+    }
+    if (agent.type === 'dsh' || agent.type === 'codex') {
+      if (pricing) log.info('模型单价已加载', { model: agent.modelLabel, ...pricing });
+      else log.warn('未获取到模型单价，卡片将显示暂不可用', { model: agent.modelLabel });
+    }
 
     const store = new SessionStore(join(stateDir, 'sessions.json'));
     const access = new AccessStore(join(stateDir, 'access.json'));
@@ -144,12 +157,12 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
     bridge = createBridge({
       config,
       channel,
-      dsh,
+      agent,
       store,
       access,
       approvals,
       guardUrl: guard.url,
-      pricing: pricing ?? null,
+      pricing: agent.type === 'dsh' || agent.type === 'codex' ? (pricing ?? null) : undefined,
       activeRuns,
       timeouts: config.timeouts,
       profile: profileInfo.name,

@@ -389,3 +389,118 @@ test('bot2 处理协作请求：独立会话、协作卡片、@ 回请求方 bot
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('bridge + agent runtime：Claude 标签/费用、guest 沙盒目录与角色透传', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-agent-bridge-'));
+  const work = join(dir, 'work');
+  const guestCwd = join(dir, 'guest-cwd');
+  mkdirSync(work, { recursive: true });
+  mkdirSync(guestCwd, { recursive: true });
+  const channel = new FakeChannel({
+    openId: 'ou_b1',
+    name: 'bot1',
+    bots: [{ bot_id: 'ou_b1', bot_name: 'bot1' }],
+  });
+  const config = baseConfig('cli_agent', []);
+  config.workspace = work;
+  config.relay.enabled = false;
+  const approvals = new ApprovalManager({ channel, getOwnerId: () => 'ou_owner', timeoutMs: 500 });
+  const store = new SessionStore(join(dir, 'sessions.json'));
+  const access = new AccessStore(join(dir, 'access.json'));
+  access.enableGroup('oc_group', 'ou_owner');
+  const calls = [];
+  const fakeAgent = {
+    type: 'claude',
+    label: 'Claude',
+    provider: 'claude',
+    modelLabel: 'fake-model',
+    ownerPermissionLabel: 'bypassPermissions（本人全量）',
+    guestCwd,
+    cmdHint: '/fake/claude',
+    runTask(opts) {
+      calls.push(opts);
+      opts.onEvent({ type: 'session', sessionId: `sess-${calls.length}` });
+      opts.onEvent({ type: 'status', phase: 'turn_start' });
+      opts.onEvent({ type: 'text', text: 'hello' });
+      opts.onEvent({ type: 'cost', usd: 0.0123 });
+      opts.onEvent({
+        type: 'final',
+        sessionId: `sess-${calls.length}`,
+        text: 'hello',
+        reason: { kind: 'completed' },
+      });
+      return { pid: null, done: Promise.resolve({ code: 0, signal: null, stderrTail: '' }), stop() {} };
+    },
+  };
+  const bridge = createBridge({
+    config,
+    channel,
+    agent: fakeAgent,
+    store,
+    access,
+    approvals,
+    guardUrl: 'http://127.0.0.1:1',
+    pricing: undefined,
+    rootDir: dir,
+    stateDir: dir,
+    timeouts: config.timeouts,
+    profile: 'claude',
+  });
+  try {
+    await bridge.init();
+    channel.handlers.message({
+      messageId: 'om_owner',
+      chatId: 'oc_dm',
+      chatType: 'p2p',
+      senderId: 'ou_owner',
+      senderName: '本人',
+      senderType: 'user',
+      senderIsBot: false,
+      content: 'hello',
+      resources: [],
+      mentions: [],
+      mentionedBot: false,
+    });
+    await channel.waitForStreams(1);
+    await channel.waitForSends(0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].role, 'owner');
+    assert.equal(calls[0].cwd, work);
+    assert.equal(calls[0].runEnv.LARK_BRIDGE_AGENT, 'claude');
+    assert.equal(calls[0].guard.role, 'owner');
+    const ownerCard = JSON.stringify(channel.cards.at(-1).card);
+    assert.ok(ownerCard.includes('Claude · 已完成'));
+    assert.ok(ownerCard.includes('$0.012300'));
+
+    channel.handlers.message({
+      messageId: 'om_guest',
+      chatId: 'oc_group',
+      chatType: 'group',
+      senderId: 'ou_guest',
+      senderName: '访客',
+      senderType: 'user',
+      senderIsBot: false,
+      content: 'read for me',
+      resources: [],
+      mentions: [],
+      mentionedBot: true,
+      threadId: 'omt_guest',
+      rootId: 'om_root',
+    });
+    await channel.waitForStreams(2);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].role, 'guest');
+    assert.equal(calls[1].cwd, guestCwd);
+    assert.equal(calls[1].runEnv.LARK_BRIDGE_CWD, work);
+    assert.equal(calls[1].guard.role, 'guest');
+    assert.ok(calls[1].task.includes(guestCwd));
+    assert.ok(calls[1].task.includes('访客只读'));
+    const guestCard = JSON.stringify(channel.cards.at(-1).card);
+    assert.ok(guestCard.includes('Claude · 已完成'));
+    assert.ok(guestCard.includes('访客只读'));
+  } finally {
+    bridge.shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { loadConfig } from '../src/config.js';
@@ -200,6 +200,48 @@ test('loadConfig：linear 默认关闭与显式配置', () => {
     cfg = loadConfig(dir);
     assert.equal(cfg.linear.configured, true);
     assert.equal(cfg.linear.enabled, false);
+  } finally {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+    if (prevConfig !== undefined) process.env.LARK_DSH_BRIDGE_CONFIG = prevConfig;
+    if (prevApp !== undefined) process.env.LARK_DSH_APP_ID = prevApp;
+    if (prevSecret !== undefined) process.env.LARK_DSH_APP_SECRET = prevSecret;
+  }
+});
+
+test('loadConfig：agent 类型与 Claude/Codex profile 配置', () => {
+  const prevConfig = process.env.LARK_DSH_BRIDGE_CONFIG;
+  const prevApp = process.env.LARK_DSH_APP_ID;
+  const prevSecret = process.env.LARK_DSH_APP_SECRET;
+  delete process.env.LARK_DSH_BRIDGE_CONFIG;
+  delete process.env.LARK_DSH_APP_ID;
+  delete process.env.LARK_DSH_APP_SECRET;
+  const dirs = [];
+  try {
+    let dir = withConfig({});
+    dirs.push(dir);
+    let cfg = loadConfig(dir);
+    assert.equal(cfg.agent, 'dsh');
+    assert.deepEqual(cfg.claude, { executable: undefined, configDir: undefined, model: undefined });
+    assert.deepEqual(cfg.codex, { executable: undefined, home: undefined, model: undefined });
+
+    dir = withConfig({
+      agent: 'Claude',
+      claude: { executable: '~/bin/claude', configDir: '~/claude-cfg', model: 'claude-model' },
+      codex: { executable: '/opt/homebrew/bin/codex', home: '~/codex-home', model: 'gpt-model' },
+    });
+    dirs.push(dir);
+    cfg = loadConfig(dir);
+    assert.equal(cfg.agent, 'claude');
+    assert.equal(cfg.claude.executable, join(homedir(), 'bin/claude'));
+    assert.equal(cfg.claude.configDir, join(homedir(), 'claude-cfg'));
+    assert.equal(cfg.claude.model, 'claude-model');
+    assert.equal(cfg.codex.executable, '/opt/homebrew/bin/codex');
+    assert.equal(cfg.codex.home, join(homedir(), 'codex-home'));
+    assert.equal(cfg.codex.model, 'gpt-model');
+
+    dir = withConfig({ agent: 'unknown' });
+    dirs.push(dir);
+    assert.throws(() => loadConfig(dir), /agent 必须是/);
   } finally {
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
     if (prevConfig !== undefined) process.env.LARK_DSH_BRIDGE_CONFIG = prevConfig;
