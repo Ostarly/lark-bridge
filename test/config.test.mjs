@@ -147,3 +147,63 @@ test('loadConfig：relay 默认值与显式值', () => {
     if (prevSecret !== undefined) process.env.LARK_DSH_APP_SECRET = prevSecret;
   }
 });
+
+test('loadConfig：linear 默认关闭与显式配置', () => {
+  const prevConfig = process.env.LARK_DSH_BRIDGE_CONFIG;
+  const prevApp = process.env.LARK_DSH_APP_ID;
+  const prevSecret = process.env.LARK_DSH_APP_SECRET;
+  delete process.env.LARK_DSH_BRIDGE_CONFIG;
+  delete process.env.LARK_DSH_APP_ID;
+  delete process.env.LARK_DSH_APP_SECRET;
+  const dirs = [];
+  try {
+    let dir = withConfig({});
+    dirs.push(dir);
+    let cfg = loadConfig(dir);
+    assert.equal(cfg.linear.configured, false);
+    assert.equal(cfg.linear.enabled, false);
+    assert.equal(cfg.linear.apiKeyEnv, 'LINEAR_API_KEY');
+    assert.equal(cfg.linear.assignee, 'none');
+    assert.equal(cfg.linear.resultExcerptChars, 1500);
+    assert.equal(cfg.linear.endpoint, 'https://api.linear.app/graphql');
+
+    dir = withConfig({
+      linear: {
+        enabled: true,
+        team: 'AI Bots',
+        project: 'DSH',
+        states: { inProgress: 'Started', bad: 1 },
+        labels: ['lark', 'lark', '', 3],
+        assignee: 'viewer',
+        resultExcerptChars: 500,
+        endpoint: 'http://127.0.0.1:1234/graphql',
+        apiKeyFile: '~/linear.secret',
+        apiKeyEnv: 'MY_LINEAR_KEY',
+      },
+    });
+    dirs.push(dir);
+    cfg = loadConfig(dir);
+    assert.equal(cfg.linear.configured, true);
+    assert.equal(cfg.linear.enabled, true);
+    assert.equal(cfg.linear.team, 'AI Bots');
+    assert.equal(cfg.linear.project, 'DSH');
+    assert.deepEqual(cfg.linear.states, { inProgress: 'Started' });
+    assert.deepEqual(cfg.linear.labels, ['lark']);
+    assert.equal(cfg.linear.assignee, 'viewer');
+    assert.equal(cfg.linear.resultExcerptChars, 500);
+    assert.equal(cfg.linear.endpoint, 'http://127.0.0.1:1234/graphql');
+    assert.equal(cfg.linear.apiKeyFile, '~/linear.secret');
+    assert.equal(cfg.linear.apiKeyEnv, 'MY_LINEAR_KEY');
+
+    dir = withConfig({ linear: { enabled: false } });
+    dirs.push(dir);
+    cfg = loadConfig(dir);
+    assert.equal(cfg.linear.configured, true);
+    assert.equal(cfg.linear.enabled, false);
+  } finally {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+    if (prevConfig !== undefined) process.env.LARK_DSH_BRIDGE_CONFIG = prevConfig;
+    if (prevApp !== undefined) process.env.LARK_DSH_APP_ID = prevApp;
+    if (prevSecret !== undefined) process.env.LARK_DSH_APP_SECRET = prevSecret;
+  }
+});

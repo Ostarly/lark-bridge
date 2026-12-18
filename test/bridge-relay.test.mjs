@@ -121,6 +121,40 @@ function makeFakeDsh(dir) {
   };
 }
 
+function makeFakeLinear(issueRef) {
+  const handles = [];
+  return {
+    handles,
+    service: {
+      enabled: true,
+      createRunHandle(details) {
+        const handle = {
+          details,
+          startedCount: 0,
+          finishedState: null,
+          cancelReason: null,
+          children: [],
+          issueRef: () => issueRef,
+          addChildIssue(ref) {
+            this.children.push(ref);
+          },
+          started() {
+            this.startedCount += 1;
+          },
+          finished(state) {
+            this.finishedState = state;
+          },
+          cancel(reason) {
+            this.cancelReason = reason;
+          },
+        };
+        handles.push(handle);
+        return handle;
+      },
+    },
+  };
+}
+
 function baseConfig(appId, peers) {
   return {
     appId,
@@ -152,6 +186,7 @@ test('bot1 发起协作：真实 Guard API → 请求消息 → 收到 bot2 回�
   const guard = await startGuardServer({ approvals, config, channel, log: SILENT_LOG });
   const store = new SessionStore(join(dir, 'sessions.json'));
   const access = new AccessStore(join(dir, 'access.json'));
+  const fakeLinear = makeFakeLinear({ id: 'issue_parent', identifier: 'AI-1', url: 'https://linear.app/issue/issue_parent' });
   const bridge = createBridge({
     config,
     channel,
@@ -165,6 +200,7 @@ test('bot1 发起协作：真实 Guard API → 请求消息 → 收到 bot2 回�
     stateDir: dir,
     timeouts: config.timeouts,
     profile: 'bot1',
+    linear: fakeLinear.service,
   });
   try {
     channel.onOutbound = async ({ input, opts }) => {
@@ -185,6 +221,7 @@ test('bot1 发起协作：真实 Guard API → 请求消息 → 收到 bot2 回�
           total: 1,
           end: true,
           status: 'done',
+          childIssue: { id: 'issue_child', identifier: 'AI-2', url: 'https://linear.app/issue/issue_child' },
         },
         '验证通过',
       );
@@ -233,7 +270,13 @@ test('bot1 发起协作：真实 Guard API → 请求消息 → 收到 bot2 回�
     assert.equal(parsed.meta.fromAppId, 'cli_bot1');
     assert.deepEqual(parsed.meta.chain, ['cli_bot1']);
     assert.equal(parsed.meta.requester.openId, 'ou_owner');
+    assert.equal(parsed.meta.parentIssue.identifier, 'AI-1');
     assert.ok(parsed.body.includes('验证 X'));
+    assert.equal(fakeLinear.handles.length, 1);
+    assert.ok(fakeLinear.handles[0].details.title.includes('COLLAB_REQUEST'));
+    assert.equal(fakeLinear.handles[0].startedCount, 1);
+    assert.equal(fakeLinear.handles[0].finishedState.terminal, 'done');
+    assert.equal(fakeLinear.handles[0].children[0].identifier, 'AI-2');
     assert.ok(
       channel.sent.some(
         (item) =>
@@ -264,6 +307,7 @@ test('bot2 处理协作请求：独立会话、协作卡片、@ 回请求方 bot
   const store = new SessionStore(join(dir, 'sessions.json'));
   const access = new AccessStore(join(dir, 'access.json'));
   access.enableGroup('oc_group', 'ou_owner');
+  const fakeLinear = makeFakeLinear({ id: 'issue_child', identifier: 'AI-2', url: 'https://linear.app/issue/issue_child' });
   const bridge = createBridge({
     config,
     channel,
@@ -277,6 +321,7 @@ test('bot2 处理协作请求：独立会话、协作卡片、@ 回请求方 bot
     stateDir: dir,
     timeouts: config.timeouts,
     profile: 'bot2',
+    linear: fakeLinear.service,
   });
   try {
     await bridge.init();
@@ -291,6 +336,7 @@ test('bot2 处理协作请求：独立会话、协作卡片、@ 回请求方 bot
         requester: { openId: 'ou_owner', name: '本人' },
         chain: ['cli_bot1'],
         exp: Date.now() + 60_000,
+        parentIssue: { id: 'issue_parent', identifier: 'AI-1', url: 'https://linear.app/issue/issue_parent' },
       },
       '验证 X',
     );
@@ -322,7 +368,13 @@ test('bot2 处理协作请求：独立会话、协作卡片、@ 回请求方 bot
     assert.equal(parsed.meta.type, 'reply');
     assert.equal(parsed.meta.token, 't'.repeat(32));
     assert.equal(parsed.meta.status, 'done');
+    assert.equal(parsed.meta.childIssue.identifier, 'AI-2');
     assert.match(parsed.body, /答案：OK/);
+    assert.equal(fakeLinear.handles.length, 1);
+    assert.ok(fakeLinear.handles[0].details.title.startsWith('协作：'));
+    assert.equal(fakeLinear.handles[0].details.parentIssue.identifier, 'AI-1');
+    assert.equal(fakeLinear.handles[0].startedCount, 1);
+    assert.equal(fakeLinear.handles[0].finishedState.terminal, 'done');
     // 协作任务不给人 @ 完成通知
     assert.equal(
       channel.sent.some((item) => item.opts.mentions?.some((m) => m.openId === 'ou_owner')),

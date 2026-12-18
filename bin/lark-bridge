@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.js';
+import { discoverLinear, initLinear, readLinearApiKey } from '../src/linear.js';
 import { startBridge } from '../src/main.js';
 import { resolveProfile } from '../src/profiles.js';
 import {
@@ -52,6 +53,8 @@ function usage() {
     '  lark-bridge send --image <path>... --file <path>... [--caption <text>]   # agent 运行内',
     '  lark-bridge relay ask --to <bot> --message <text> [--to ... --message ...] [--timeout <sec>] [--json]',
     '  lark-bridge peers',
+    '  lark-bridge linear discover [--profile <name>]',
+    '  lark-bridge linear test [--profile <name>]',
     '',
     '说明：',
     '  default profile 使用 ~/.lark-dsh-bridge/；其它 profile 使用 ~/.lark-dsh-bridge/profiles/<name>/。',
@@ -237,6 +240,67 @@ async function relayCommand(flags) {
   if (!res.ok) process.exitCode = 1;
 }
 
+async function linearCommand(flags) {
+  const sub = flags.rest[1];
+  if (!sub || sub === 'help' || sub === '--help') {
+    console.log(usage());
+    return;
+  }
+  const p = resolveProfile(flags.profile);
+  const config = loadConfig(p.stateDir);
+  if (sub === 'discover') {
+    const keyInfo = readLinearApiKey({ config, rootDir: p.rootDir });
+    if (!keyInfo) {
+      throw new Error(
+        '未找到 Linear API key：设置 LINEAR_API_KEY，或写入 ~/.lark-dsh-bridge/linear.secret（600）',
+      );
+    }
+    const data = await discoverLinear({ apiKey: keyInfo.key, endpoint: config.linear.endpoint });
+    const viewer = data?.viewer;
+    console.log(`Viewer: ${viewer?.name || '?'} <${viewer?.email || ''}> (${viewer?.id || '?'})`);
+    for (const team of data?.teams?.nodes ?? []) {
+      console.log(`\nTeam: ${team.name} (id=${team.id}, key=${team.key})`);
+      console.log('  Projects:');
+      for (const project of team.projects?.nodes ?? []) {
+        console.log(`    - ${project.name} (id=${project.id})`);
+      }
+      console.log('  States:');
+      for (const state of team.states?.nodes ?? []) {
+        console.log(`    - ${state.name} [${state.type}] (id=${state.id})`);
+      }
+    }
+    console.log('\n把 team / project 名称或 ID 填到各 profile 的 linear.team / linear.project。');
+    return;
+  }
+  if (sub === 'test') {
+    if (!config.linear?.enabled) {
+      throw new Error('Linear 未启用：在 profile config.json 配置 linear 并设置 enabled: true');
+    }
+    const service = await initLinear({
+      config,
+      rootDir: p.rootDir,
+      stateDir: p.stateDir,
+      log: {
+        info: (...args) => console.log(...args),
+        warn: (...args) => console.error(...args),
+        error: (...args) => console.error(...args),
+        debug() {},
+      },
+    });
+    console.log(`✅ Linear 就绪：team=${service.team.name}（${service.team.id}） project=${service.project.name}（${service.project.id}）`);
+    console.log(
+      `   states: ${Object.entries(service.states)
+        .map(([role, state]) => `${role}=${state?.name || '（缺省）'}`)
+        .join(', ')}`,
+    );
+    console.log(
+      `   labels: ${service.labels.length > 0 ? service.labels.join(', ') : '（无）'}；assignee: ${service.assigneeId || 'none'}`,
+    );
+    return;
+  }
+  throw new Error(`未知 linear 子命令：${sub}`);
+}
+
 async function peersCommand(flags) {
   const res = await postLongJson('/peers', {});
   if (flags.asJson) {
@@ -389,6 +453,10 @@ async function main() {
   }
   if (cmd === 'peers') {
     await peersCommand(flags);
+    return;
+  }
+  if (cmd === 'linear') {
+    await linearCommand(flags);
     return;
   }
   throw new Error(`未知命令：${cmd}\n\n${usage()}`);

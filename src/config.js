@@ -83,6 +83,65 @@ export function loadConfig(stateDir) {
     const n = Number(value);
     return Number.isFinite(n) && n > 0 ? n : fallback;
   };
+  const linearRaw = raw.linear && typeof raw.linear === 'object' ? raw.linear : null;
+  const linearStatesRaw =
+    linearRaw && linearRaw.states && typeof linearRaw.states === 'object' ? linearRaw.states : {};
+  const linearStates = Object.fromEntries(
+    Object.entries(linearStatesRaw).filter(
+      ([key, value]) => typeof key === 'string' && typeof value === 'string' && value.trim(),
+    ),
+  );
+  const linear = linearRaw
+    ? {
+        configured: true,
+        enabled: linearRaw.enabled !== false,
+        apiKeyFile:
+          typeof linearRaw.apiKeyFile === 'string' && linearRaw.apiKeyFile.trim()
+            ? linearRaw.apiKeyFile.trim()
+            : undefined,
+        apiKeyEnv:
+          typeof linearRaw.apiKeyEnv === 'string' && linearRaw.apiKeyEnv.trim()
+            ? linearRaw.apiKeyEnv.trim()
+            : 'LINEAR_API_KEY',
+        team: typeof linearRaw.team === 'string' && linearRaw.team.trim() ? linearRaw.team.trim() : undefined,
+        project:
+          typeof linearRaw.project === 'string' && linearRaw.project.trim()
+            ? linearRaw.project.trim()
+            : undefined,
+        states: linearStates,
+        labels: Array.isArray(linearRaw.labels)
+          ? [
+              ...new Set(
+                linearRaw.labels
+                  .map((item) => (typeof item === 'string' ? item.trim() : ''))
+                  .filter(Boolean),
+              ),
+            ]
+          : [],
+        assignee:
+          typeof linearRaw.assignee === 'string' && linearRaw.assignee.trim()
+            ? linearRaw.assignee.trim()
+            : 'none',
+        resultExcerptChars: positiveInt(linearRaw.resultExcerptChars, 1500),
+        endpoint:
+          typeof linearRaw.endpoint === 'string' && linearRaw.endpoint.trim()
+            ? linearRaw.endpoint.trim()
+            : 'https://api.linear.app/graphql',
+      }
+    : {
+        configured: false,
+        enabled: false,
+        apiKeyFile: undefined,
+        apiKeyEnv: 'LINEAR_API_KEY',
+        team: undefined,
+        project: undefined,
+        states: {},
+        labels: [],
+        assignee: 'none',
+        resultExcerptChars: 1500,
+        endpoint: 'https://api.linear.app/graphql',
+      };
+
   const relay = {
     enabled: relayRaw.enabled !== false,
     secretFile:
@@ -120,6 +179,7 @@ export function loadConfig(stateDir) {
     attachments,
     notify: { groupOnFinish },
     relay,
+    linear,
     dsh: raw.dsh && typeof raw.dsh === 'object' ? raw.dsh : {},
     timeouts: normalizeTimeouts(raw.timeouts),
   };

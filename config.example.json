@@ -33,5 +33,13 @@
     "maxDepth": 2,
     "maxResponseChars": 12000,
     "maxTaskChars": 1500
+  },
+  "linear": {
+    "enabled": false,
+    "team": "Your Team",
+    "project": "Your Bot Project",
+    "labels": [],
+    "assignee": "none",
+    "resultExcerptChars": 1500
   }
 }

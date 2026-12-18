@@ -71,6 +71,17 @@ function maskId(id) {
   return id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id;
 }
 
+function normalizeIssueRef(ref) {
+  if (!ref || typeof ref !== 'object') return null;
+  if (typeof ref.id !== 'string' || !ref.id) return null;
+  if (typeof ref.identifier !== 'string' || !ref.identifier) return null;
+  return {
+    id: ref.id,
+    identifier: ref.identifier,
+    url: typeof ref.url === 'string' ? ref.url : '',
+  };
+}
+
 export function buildTaskPrompt(ctx, { cwd }) {
   const now = new Date().toLocaleString('zh-CN', {
     timeZone: 'Asia/Shanghai',
@@ -219,6 +230,7 @@ export function createBridge({
   stateDir,
   relaySecret,
   rootDir,
+  linear,
 }) {
   const scopeStates = new Map();
   const mediaRootDir = stateDir ? join(stateDir, 'media') : null;
@@ -226,6 +238,7 @@ export function createBridge({
   const stopRuns = new Map();
   const relayCfg = config.relay ?? {};
   const relayEnabled = Boolean(relayCfg.enabled && relaySecret);
+  const linearService = linear?.enabled ? linear : null;
   const relayPeersDir = rootDir ? join(rootDir, 'relay-peers') : null;
   const relayPending = new Map();
   const peerCache = new Map();
@@ -255,6 +268,16 @@ export function createBridge({
     if (active.state) active.state.stopping = true;
     active.stop?.();
     active.updateCard?.();
+  }
+
+  function cancelQueuedLinear(st) {
+    for (const queued of st?.queue ?? []) {
+      try {
+        queued.linear?.cancel?.('排队中被停止');
+      } catch {
+        // 排队任务的 Linear 取消失败不影响 /stop。
+      }
+    }
   }
 
   async function recoverActiveRuns(snapshot) {
@@ -331,6 +354,46 @@ export function createBridge({
       log.warn('写入 relay peer 注册表失败', { error: errorMessage(err) });
       return false;
     }
+  }
+
+  function createLinearHandle(ctx) {
+    if (!linearService) return null;
+    const task = String(ctx.taskText ?? ctx.msg.content ?? '').trim();
+    const requesterName =
+      ctx.displaySenderName || ctx.msg.senderName || (ctx.isOwner ? '本人' : '访客');
+    const firstLine = task.split('\n').map((line) => line.trim()).find(Boolean) || '';
+    let title = firstLine.slice(0, 80);
+    if (!title) {
+      title = ctx.attachments?.length ? `任务（${ctx.attachments.length} 个附件）` : '任务';
+    }
+    if (ctx.peer) title = `协作：${title}`;
+    const lines = [
+      '**来源**：飞书' + (ctx.msg.chatType === 'group' ? '群聊' : '私聊'),
+      `**触发人**：${requesterName}`,
+      `**Bot**：${channel.botIdentity?.name || profile || 'bot'}（profile ${profile || 'default'}）`,
+      ...(ctx.peer ? [`**协作来源**：bot「${ctx.peer.fromBotName || '另一个 bot'}」的协作请求`] : []),
+      ...(ctx.peer?.parentIssue
+        ? [
+            `**主任务**：${ctx.peer.parentIssue.identifier}${
+              ctx.peer.parentIssue.url ? `（${ctx.peer.parentIssue.url}）` : ''
+            }`,
+          ]
+        : []),
+      '',
+      '**任务内容**',
+      task || '（无文字，只有附件）',
+    ];
+    const attachments = Array.isArray(ctx.attachments) ? ctx.attachments : [];
+    if (attachments.length > 0) {
+      lines.push('', '**附件**', ...attachments.map((item) => `- ${item.type || 'file'}：${item.name || '附件'}`));
+    }
+    lines.push('', `**创建时间**：${new Date().toISOString()}`);
+    return linearService.createRunHandle({
+      title,
+      description: lines.join('\n'),
+      parentIssue: ctx.peer?.parentIssue ?? null,
+      kind: ctx.peer ? 'peer' : 'owner',
+    });
   }
 
   async function listPeersForChat(chatId) {
@@ -467,6 +530,7 @@ export function createBridge({
       }
       const peer = resolved.peer;
       const token = randomBytes(16).toString('hex');
+      const parentIssue = normalizeIssueRef(runCtx.linear?.issueRef?.());
       const meta = {
         v: 1,
         type: 'request',
@@ -476,6 +540,7 @@ export function createBridge({
         requester,
         chain,
         exp: Date.now() + RELAY_REQUEST_TTL_MS,
+        ...(parentIssue ? { parentIssue } : {}),
       };
       let messageData;
       try {
@@ -580,6 +645,8 @@ export function createBridge({
       });
       return;
     }
+    const childIssue = normalizeIssueRef(meta.childIssue);
+    if (childIssue) pending.runCtx.linear?.addChildIssue?.(childIssue);
     const total = Number(meta.total);
     const seq = Number(meta.seq);
     if (
@@ -674,7 +741,7 @@ export function createBridge({
         fromBotName: meta.fromBotName,
         fromBotOpenId: msg.senderId,
         chain: meta.chain,
-        parentIssue: meta.parentIssue ?? null,
+        parentIssue: normalizeIssueRef(meta.parentIssue),
       },
     };
     log.info('收到 bot 协作请求', {
@@ -683,6 +750,7 @@ export function createBridge({
       taskLen: task.length,
       depth: meta.chain.length,
     });
+    if (linearService) ctx.linear = createLinearHandle(ctx);
     enqueue(ctx);
   }
 
@@ -731,6 +799,7 @@ export function createBridge({
     }
     const chunks = chunkRelayBody(answer, RELAY_REPLY_CHUNK_CHARS);
     for (let i = 0; i < chunks.length; i += 1) {
+      const childIssue = normalizeIssueRef(ctx.linear?.issueRef?.());
       const meta = {
         v: 1,
         type: 'reply',
@@ -741,6 +810,7 @@ export function createBridge({
         total: chunks.length,
         end: i === chunks.length - 1,
         status,
+        ...(childIssue ? { childIssue } : {}),
       };
       const message = makeRelayMessage(relaySecret, meta, chunks[i]);
       let sent = false;
@@ -933,6 +1003,9 @@ export function createBridge({
           ctx.peers = [];
         }
       }
+      if (isOwner && linearService) {
+        ctx.linear = createLinearHandle(ctx);
+      }
 
       log.info(isOwner ? '开始处理消息' : '开始处理访客消息', {
         scope,
@@ -1060,6 +1133,7 @@ export function createBridge({
           await reply(ctx, '当前没有运行中的任务。');
           return true;
         }
+        cancelQueuedLinear(st);
         st.queue.length = 0;
         stopActiveRun(st.active);
         log.info('用户请求停止', { scope: ctx.scope });
@@ -1162,11 +1236,13 @@ export function createBridge({
       peerWaiters: new Map(),
       relayAsk: null,
       listPeers: null,
+      linear: ctx.linear ?? null,
       requestText: (ctx.taskText ?? ctx.msg.content ?? '').trim().slice(0, 1000),
       roundAllowed: new Set(),
       updateCard: null,
       requestStop: () => {
         const scopeState = getScope(ctx.scope);
+        cancelQueuedLinear(scopeState);
         scopeState.queue.length = 0;
         stopActiveRun(active);
       },
@@ -1195,6 +1271,13 @@ export function createBridge({
       startedAt: state.startedAt,
       agentLabel: 'DSH',
     });
+    if (ctx.linear) {
+      try {
+        ctx.linear.started?.();
+      } catch (err) {
+        log.warn('Linear 状态更新失败', { error: errorMessage(err) });
+      }
+    }
     log.info('开始运行 DSH', { scope: ctx.scope, role: runCtx.role, cwd, sessionId: saved.sessionId ?? null });
 
     try {
@@ -1323,6 +1406,13 @@ export function createBridge({
       active.updateCard = null;
       if (st.active === active) st.active = null;
     }
+    if (ctx.linear) {
+      try {
+        ctx.linear.finished?.(state);
+      } catch (err) {
+        log.warn('Linear 状态更新失败', { error: errorMessage(err) });
+      }
+    }
     log.info('DSH 运行结束', {
       scope: ctx.scope,
       role: runCtx.role,
@@ -1362,6 +1452,7 @@ export function createBridge({
   function shutdown() {
     closed = true;
     for (const st of scopeStates.values()) {
+      cancelQueuedLinear(st);
       st.queue.length = 0;
       st.active?.stop?.();
     }

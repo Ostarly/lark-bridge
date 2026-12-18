@@ -15,9 +15,10 @@ src/
   timeouts.js    空闲/整轮超时配置与判定
   media.js       入站附件下载/文件名安全/过期清理
   relay.js       bot 协作签名/验签、正文 hash、分块与共享密钥
+  linear.js      Linear GraphQL 客户端、项目/状态解析、issue 生命周期与重启对账
   active-runs.js 运行中任务记录（重启清理/旧卡片标记）
   config.js      配置加载与校验（~/.lark-dsh-bridge/config.json 或 profiles/<name>/config.json）
-  bridge.js      消息接入、owner/guest 角色、命令、队列、卡片渲染、附件/群通知、bot 协作
+  bridge.js      消息接入、owner/guest 角色、命令、队列、卡片渲染、附件/群通知、bot 协作、Linear 生命周期
   routing.js     群聊话题回复（replyInThread）、scope 与停止权限计算
   pricing.js     从 Magpie 网关 /v1/models 读取模型单价并计算费用
   dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装）
@@ -35,7 +36,7 @@ test/            node:test 单测（不访问飞书、不调真实模型）
 
 状态/密钥目录：`~/.lark-dsh-bridge/`（权限 600，绝不入 Git）
 - 默认 profile 直接使用根目录；其它 bot 使用 `profiles/<name>/`，各有完整的 config/sessions/access/logs/dsh-home。
-- `config.json`   appId / appSecret / owner / workspace / 权限模式 / timeouts / attachments / notify / relay
+- `config.json`   appId / appSecret / owner / workspace / 权限模式 / timeouts / attachments / notify / relay / linear
 - `sessions.json` 各会话 scope 的 sessionId 与 cwd
 - `access.json`   已开启访客只读的群列表
 - `logs/`         按天日志 + launchd stdout/stderr
@@ -43,6 +44,7 @@ test/            node:test 单测（不访问飞书、不调真实模型）
 - `bridge.lock` / `active-runs.json` 单实例锁与运行中任务记录
 - `media/`        入站附件（按 TTL 清理）
 - `relay.secret` / `relay-peers/` bot 间协作共享密钥与本机桥 bot 注册表
+- `linear.secret` / `linear-pending.json` Linear API key 与未终态 issue 对账记录
 
 ## 运行
 

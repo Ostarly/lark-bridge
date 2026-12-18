@@ -10,6 +10,7 @@ import { prepareDshHome, resolveDsh } from './dsh.js';
 import { startGuardServer } from './guard-server.js';
 import { InstanceLock } from './lock.js';
 import { cleanupOldMedia } from './media.js';
+import { createLinearService } from './linear.js';
 import { errorMessage, initLog, log } from './log.js';
 import { fetchModelPricing } from './pricing.js';
 import { ensureRelaySecret } from './relay.js';
@@ -71,6 +72,12 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
         log.warn('初始化 bot 协作密钥失败，协作功能已禁用', { error: errorMessage(err) });
       }
     }
+    const linear = await createLinearService({
+      config,
+      rootDir: profileInfo.rootDir,
+      stateDir,
+      log,
+    });
     const dsh = resolveDsh(config, stateDir);
     prepareDshHome(dsh);
 
@@ -84,6 +91,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       model: `${dsh.provider}/${dsh.model}`,
       timeouts: config.timeouts,
       relay: Boolean(relaySecret),
+      linear: Boolean(linear),
     });
 
     const pricing = await fetchModelPricing({
@@ -148,6 +156,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       stateDir,
       relaySecret: relaySecret ?? null,
       rootDir: profileInfo.rootDir,
+      linear,
     });
     await bridge.init();
     if (process.env.LARK_DSH_DEBUG === '1') {
@@ -178,6 +187,14 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       await bridge.registerRelayPeer?.();
     } catch (err) {
       log.warn('注册 relay peer 失败', { error: errorMessage(err) });
+    }
+
+    if (linear) {
+      try {
+        await linear.reconcilePending();
+      } catch (err) {
+        log.warn('Linear 对账失败', { error: errorMessage(err) });
+      }
     }
 
     try {

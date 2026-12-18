@@ -54,6 +54,13 @@ cat > ~/.lark-dsh-bridge/config.json <<'EOF'
     "maxDepth": 2,
     "maxResponseChars": 12000,
     "maxTaskChars": 1500
+  },
+  "linear": {
+    "enabled": false,
+    "team": "Your Team",
+    "project": "Your Bot Project",
+    "assignee": "none",
+    "resultExcerptChars": 1500
   }
 }
 EOF
@@ -71,6 +78,7 @@ chmod 600 ~/.lark-dsh-bridge/config.json
 - 可选 `attachments`：入站/出站单文件上限（默认 50MB）、入站单消息总量上限（默认 100MB）、单消息最多附件数（默认 10）、附件保留天数（默认 7）。
 - 可选 `notify.groupOnFinish`：`all`（默认，done/error/timeout/interrupted 都通知）、`success`（仅成功）、`off`。
 - `relay`：bot 间协作（见下文）。默认开启；`peers` 可选（bot 名称白名单或 `["*"]`），不填时自动使用本机 `relay-peers/` 注册表里其它桥 bot 的名称。`secretFile` 可选，默认 `<根目录>/relay.secret`（多机部署时复制同一个 secret）。
+- `linear`：Linear issue 同步（见下文）。不配置即关闭；每个 profile 配置自己的 `team` / `project`（或 ID），同一团队下每个 bot 一个 Project。API key 放 `~/.lark-dsh-bridge/linear.secret`（600）或环境变量 `LINEAR_API_KEY`（密钥不写入仓库）。
 - **多 bot / profile**：默认 profile 使用 `~/.lark-dsh-bridge/`；其它 bot 使用 `~/.lark-dsh-bridge/profiles/<name>/`（独立 config、会话、群访客开关、日志、dsh-home）。启动时用 `--profile <name>`（或环境变量 `LARK_BRIDGE_PROFILE`）选择；`default` 保持现有状态目录不动。
 
 ## 运行
@@ -174,4 +182,6 @@ npm test
 | `~/.lark-dsh-bridge/media/` | 入站附件下载目录（按 TTL 清理） |
 | `~/.lark-dsh-bridge/relay.secret` | bot 间协作共享密钥（600，自动生成） |
 | `~/.lark-dsh-bridge/relay-peers/` | 本机各桥 profile 注册的 bot 名称（用于自动发现） |
+| `~/.lark-dsh-bridge/linear.secret` | Linear personal API key（600，用户提供） |
+| `~/.lark-dsh-bridge/linear-pending.json` | 未终态 Linear issue 记录（重启对账用） |
 | `~/.lark-dsh-bridge/profiles/<name>/` | 其它 bot profile 的状态目录，结构同上 |
