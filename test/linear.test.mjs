@@ -65,6 +65,18 @@ function startMock({ rejectParent = false, failCreate = false } = {}) {
         });
         return;
       }
+      if (query.includes('LinearTeamDetail')) {
+        done({
+          team: {
+            id: 'team_1',
+            name: 'AI Bots',
+            key: 'AI',
+            projects: { nodes: [{ id: 'proj_dsh', name: 'DSH' }] },
+            states: { nodes: STATES },
+          },
+        });
+        return;
+      }
       if (query.includes('LinearTeamLabels')) {
         done({ team: { labels: { nodes: [{ id: 'lab_1', name: 'lark' }] } } });
         return;

@@ -90,6 +90,8 @@ const ISSUE_FIELDS = `
   state { id name type }
 `;
 
+// Linear 会按请求的 first 值估算复杂度；把 teams/projects/states 全嵌套放大会触发
+// “Query too complex”。先取团队列表，再逐个团队取项目和状态，避免一次性展开。
 const DISCOVER_QUERY = `
   query LinearDiscover {
     viewer { id name email }
@@ -98,9 +100,19 @@ const DISCOVER_QUERY = `
         id
         name
         key
-        projects(first: 100) { nodes { id name } }
-        states(first: 100) { nodes { id name type } }
       }
+    }
+  }
+`;
+
+const TEAM_DETAIL_QUERY = `
+  query LinearTeamDetail($teamId: String!) {
+    team(id: $teamId) {
+      id
+      name
+      key
+      projects(first: 100) { nodes { id name } }
+      states(first: 100) { nodes { id name type } }
     }
   }
 `;
@@ -206,7 +218,21 @@ function createLinearClient({ apiKey, endpoint, fetchImpl = fetch, log }) {
 
   return {
     async discover() {
-      return request(DISCOVER_QUERY, {});
+      const base = await request(DISCOVER_QUERY, {});
+      const nodes = [];
+      for (const team of base?.teams?.nodes ?? []) {
+        if (!team?.id) {
+          nodes.push(team);
+          continue;
+        }
+        const detail = await request(TEAM_DETAIL_QUERY, { teamId: team.id });
+        nodes.push({
+          ...team,
+          projects: detail?.team?.projects ?? { nodes: [] },
+          states: detail?.team?.states ?? { nodes: [] },
+        });
+      }
+      return { ...base, teams: { ...(base?.teams ?? {}), nodes } };
     },
     async teamLabels(teamId) {
       const data = await request(TEAM_LABELS_QUERY, { teamId });
