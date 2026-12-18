@@ -68,7 +68,7 @@ export function createClaudeTranslator() {
         const delta = event.delta;
         if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
           sawTextDelta = true;
-          out.push({ type: 'text', text: delta.text });
+          out.push({ type: 'text', text: delta.text, append: true });
         }
       }
       return out;

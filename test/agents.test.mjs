@@ -28,7 +28,9 @@ test('Claude stream-json 事件翻译：session/partial text/tool/usage/cost/fin
   ];
   for (const evt of raw) events.push(...translate(evt));
   assert.ok(events.some((e) => e.type === 'session' && e.sessionId === 's1'));
-  assert.equal(events.filter((e) => e.type === 'text').map((e) => e.text).join(''), 'OK');
+  const textEvents = events.filter((e) => e.type === 'text');
+  assert.equal(textEvents.map((e) => e.text).join(''), 'OK');
+  assert.equal(textEvents[0].append, true);
   assert.ok(events.some((e) => e.type === 'tool_call' && e.callId === 'c1' && e.tool === 'Read'));
   assert.ok(events.some((e) => e.type === 'tool_result' && e.callId === 'c1' && e.result.includes('A')));
   assert.ok(events.some((e) => e.type === 'cost' && e.usd === 0.0012));

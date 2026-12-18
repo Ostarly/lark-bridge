@@ -58,10 +58,12 @@ function markTerminal(state, terminal) {
   if (!state.finishedAt) state.finishedAt = Date.now();
 }
 
-function appendTextBlock(state, text) {
+function appendTextBlock(state, text, { append = false } = {}) {
   if (typeof text !== 'string' || !text) return;
   const last = state.blocks[state.blocks.length - 1];
-  if (last && last.kind === 'text') {
+  if (append && last && last.kind === 'text') {
+    last.content += text;
+  } else if (last && last.kind === 'text') {
     last.content = last.content ? `${last.content}\n\n${text}` : text;
   } else {
     state.blocks.push({ kind: 'text', content: text });
@@ -96,7 +98,9 @@ export function applyDshEvent(state, evt) {
       return;
     case 'text':
       if (evt.text) {
-        appendTextBlock(state, evt.text);
+        // Claude 的 stream-json 会逐 token 发 text_delta；append 表示同一段文本的连续增量，
+        // 不能像完整消息块那样插入空行。
+        appendTextBlock(state, evt.text, { append: evt.append === true });
         state.phase = 'generating';
       }
       return;

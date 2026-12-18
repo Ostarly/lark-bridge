@@ -339,3 +339,16 @@ test('多 agent 卡片：agent 标签与 CLI 报告费用', () => {
   const pc = renderCard(peer);
   assert.equal(pc.header.title.content, 'Codex · 出错了');
 });
+
+test('Claude 流式增量：连续 text_delta 不插入空行，完整消息块仍分段', () => {
+  const state = createRunState({ agentLabel: 'Claude', stopId: 's' });
+  for (const ch of ['咋', '啦', '？']) {
+    applyDshEvent(state, { type: 'text', text: ch, append: true });
+  }
+  assert.equal(state.blocks.length, 1);
+  assert.equal(state.blocks[0].content, '咋啦？');
+
+  applyDshEvent(state, { type: 'text', text: '第二段' });
+  assert.equal(state.blocks.length, 1);
+  assert.equal(state.blocks[0].content, '咋啦？\n\n第二段');
+});
