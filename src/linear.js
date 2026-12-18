@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expandHome } from './config.js';
@@ -156,9 +157,9 @@ function isRetryableGraphqlError(error) {
 
 /** Linear GraphQL 客户端（personal API key；不打印 key）。 */
 function createLinearClient({ apiKey, endpoint, fetchImpl = fetch, log }) {
-  async function request(query, variables) {
+  async function request(query, variables, { retries = 2 } = {}) {
     let lastError;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
       let response;
       try {
         const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined;
@@ -174,7 +175,8 @@ function createLinearClient({ apiKey, endpoint, fetchImpl = fetch, log }) {
         });
       } catch (err) {
         lastError = new Error(`Linear 网络请求失败：${messageOf(err)}`);
-        if (attempt < 2) {
+        lastError.retryable = true;
+        if (attempt < retries) {
           await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
           continue;
         }
@@ -191,29 +193,41 @@ function createLinearClient({ apiKey, endpoint, fetchImpl = fetch, log }) {
         const msg = payload?.errors?.[0]?.message || payload?.message || text.slice(0, 200) || `HTTP ${response.status}`;
         const retryable = response.status === 429 || response.status >= 500;
         lastError = new Error(`Linear HTTP ${response.status}：${msg}`);
-        if (retryable && attempt < 2) {
-          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
-          continue;
+        if (retryable) {
+          lastError.retryable = true;
+          if (attempt < retries) {
+            await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+            continue;
+          }
         }
         throw lastError;
       }
       if (!payload) {
         lastError = new Error('Linear 返回了非 JSON 响应');
-        if (attempt < 2) continue;
+        lastError.retryable = true;
+        if (attempt < retries) continue;
         throw lastError;
       }
       if (Array.isArray(payload.errors) && payload.errors.length > 0) {
         const first = payload.errors[0];
         lastError = new Error(`Linear GraphQL 错误：${first?.message || '未知错误'}`);
-        if (isRetryableGraphqlError(first) && attempt < 2) {
-          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
-          continue;
+        if (isRetryableGraphqlError(first)) {
+          lastError.retryable = true;
+          if (attempt < retries) {
+            await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+            continue;
+          }
         }
         throw lastError;
       }
       return payload.data ?? {};
     }
     throw lastError ?? new Error('Linear 请求失败');
+  }
+
+  async function fetchIssue(id) {
+    const data = await request(ISSUE_GET_QUERY, { id });
+    return data?.issue ?? null;
   }
 
   return {
@@ -239,8 +253,7 @@ function createLinearClient({ apiKey, endpoint, fetchImpl = fetch, log }) {
       return data?.team?.labels?.nodes ?? [];
     },
     async getIssue(id) {
-      const data = await request(ISSUE_GET_QUERY, { id });
-      return data?.issue ?? null;
+      return fetchIssue(id);
     },
     async updateIssue(id, input) {
       const data = await request(ISSUE_UPDATE_MUTATION, { id, input });
@@ -250,11 +263,29 @@ function createLinearClient({ apiKey, endpoint, fetchImpl = fetch, log }) {
       return data.issueUpdate.issue;
     },
     async createIssue(input) {
-      const data = await request(ISSUE_CREATE_MUTATION, { input });
-      if (!data?.issueCreate?.success || !data.issueCreate.issue) {
-        throw new Error('Linear issueCreate 未成功');
+      const issueInput = { ...input, id: input.id || randomUUID() };
+      let lastError;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          const data = await request(ISSUE_CREATE_MUTATION, { input: issueInput }, { retries: 0 });
+          if (!data?.issueCreate?.success || !data.issueCreate.issue) {
+            throw new Error('Linear issueCreate 未成功');
+          }
+          return data.issueCreate.issue;
+        } catch (err) {
+          lastError = err;
+          // 服务端可能已经落单，只是响应丢失。客户端 UUID 让回查和重试都指向同一张 issue。
+          try {
+            const existing = await fetchIssue(issueInput.id);
+            if (existing) return existing;
+          } catch {
+            // 查询也失败时，仍可用同一 UUID 重试，不会产生重复 issue。
+          }
+          if (!err.retryable || attempt === 2) throw err;
+          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+        }
       }
-      return data.issueCreate.issue;
+      throw lastError ?? new Error('Linear issueCreate 未成功');
     },
   };
 }
@@ -402,19 +433,7 @@ export async function initLinear({ config, rootDir, stateDir, log, fetchImpl = f
       if (labelIds.length > 0) input.labelIds = labelIds;
       if (resolved.assigneeId) input.assigneeId = resolved.assigneeId;
       if (details.parentIssue?.id) input.parentId = details.parentIssue.id;
-      try {
-        return await client.createIssue(input);
-      } catch (err) {
-        if (input.parentId) {
-          delete input.parentId;
-          log?.warn?.('Linear 子任务父子关系创建失败，降级为仅描述中引用父任务', {
-            error: messageOf(err),
-            parent: details.parentIssue?.identifier,
-          });
-          return client.createIssue(input);
-        }
-        throw err;
-      }
+      return client.createIssue(input);
     },
     getIssue(id) {
       return client.getIssue(id);
