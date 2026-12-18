@@ -338,11 +338,6 @@ test('多 agent 卡片：agent 标签与 Magpie 费用', () => {
   card = renderCard(state);
   assert.ok(JSON.stringify(card).includes('本次费用：$0.002000'));
 
-  const peer = createRunState({ agentLabel: 'Codex' });
-  applyExit(peer, { code: 2, stderrTail: 'boom' }, { label: 'Codex' });
-  assert.ok(peer.error.includes('Codex 退出码 2'));
-  const pc = renderCard(peer);
-  assert.equal(pc.header.title.content, 'Codex · 出错了');
 });
 
 test('Claude 流式增量：连续 text_delta 不插入空行，完整消息块仍分段', () => {

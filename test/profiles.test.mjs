@@ -24,10 +24,10 @@ test('命名 profile 使用 profiles/<name>，根目录可由环境变量覆盖'
 
     const fromEnv = resolveProfile(undefined, {
       LARK_DSH_BRIDGE_HOME: root,
-      LARK_BRIDGE_PROFILE: 'codex',
+      LARK_BRIDGE_PROFILE: 'ops',
     });
-    assert.equal(fromEnv.name, 'codex');
-    assert.equal(fromEnv.stateDir, join(root, 'profiles', 'codex'));
+    assert.equal(fromEnv.name, 'ops');
+    assert.equal(fromEnv.stateDir, join(root, 'profiles', 'ops'));
 
     const rootDir = resolveRootDir({ LARK_DSH_BRIDGE_HOME: root });
     assert.equal(rootDir, root);

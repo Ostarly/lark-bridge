@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Minimal stdio MCP server exposing lark-bridge tools to Claude Code / Codex.
+// Minimal stdio MCP server exposing lark-bridge tools to Claude Code.
 // All privileged work is authorized through the local guard server using the
 // per-run token inherited from the agent process environment.
 import { readdir, readFile, stat } from 'node:fs/promises';

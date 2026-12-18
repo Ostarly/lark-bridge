@@ -146,7 +146,7 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
     ...(ctx.attachments?.length
       ? [
           '<attachments>',
-          '用户随消息发送了以下附件，已下载到本机；图片可用当前 agent 的图片读取工具（DSH read_image / Claude Read / Codex view_image 若可用）查看，文件可用 read / read_file 读取：',
+          '用户随消息发送了以下附件，已下载到本机；图片可用当前 agent 的图片读取工具（DSH read_image / Claude Read）查看，文件可用 read / read_file 读取：',
           ...ctx.attachments.map(
             (item) =>
               `- ${item.type || 'file'}：${item.path}（${item.name || '附件'}，${formatBytes(item.size)}）`,

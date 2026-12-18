@@ -8,7 +8,6 @@ import { ApprovalManager } from './approvals.js';
 import { createBridge } from './bridge.js';
 import { expandHome, loadConfig } from './config.js';
 import { resolveAgentRuntime } from './agent-runtime.js';
-import { fetchCodexModelPricing } from './codex.js';
 import { startGuardServer } from './guard-server.js';
 import { InstanceLock } from './lock.js';
 import { cleanupOldMedia } from './media.js';
@@ -104,13 +103,6 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
         model: agent.dsh.model,
         log,
       });
-    } else if (agent.type === 'codex') {
-      pricing = await fetchCodexModelPricing({
-        codexHome: agent.ownerHome,
-        provider: agent.codexProvider,
-        model: agent.model,
-        log,
-      });
     } else if (agent.type === 'claude') {
       // Claude CLI 的 total_cost_usd 会按 Anthropic/Opus 档兜底；改用 Magpie 网关单价。
       // 模型名可能带上下文后缀（如 nag-lumosolo/deepseek-flash[1m]），查价时去掉。
@@ -122,10 +114,8 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
         log,
       });
     }
-    if (agent.type === 'dsh' || agent.type === 'codex' || agent.type === 'claude') {
-      if (pricing) log.info('模型单价已加载', { model: agent.modelLabel, ...pricing });
-      else log.warn('未获取到模型单价，卡片将显示暂不可用', { model: agent.modelLabel });
-    }
+    if (pricing) log.info('模型单价已加载', { model: agent.modelLabel, ...pricing });
+    else log.warn('未获取到模型单价，卡片将显示暂不可用', { model: agent.modelLabel });
 
     const store = new SessionStore(join(stateDir, 'sessions.json'));
     const access = new AccessStore(join(stateDir, 'access.json'));

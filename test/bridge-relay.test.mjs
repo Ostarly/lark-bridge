@@ -339,14 +339,14 @@ test('/linear：本人命令在当前 Project 创建 Todo 任务，不启动 age
       senderName: '本人',
       senderType: 'user',
       senderIsBot: false,
-      content: '/linear "验证 Codex profile" owner/访客/授权/会话/费用',
+      content: '/linear "验证发布计划" owner/访客/授权/会话/费用',
       resources: [],
       mentions: [],
       mentionedBot: false,
     });
     await channel.waitForSends(1);
     assert.equal(fakeLinear.createdIssues.length, 1);
-    assert.equal(fakeLinear.createdIssues[0].title, '验证 Codex profile');
+    assert.equal(fakeLinear.createdIssues[0].title, '验证发布计划');
     assert.match(fakeLinear.createdIssues[0].description, /owner\/访客\/授权\/会话\/费用/);
     assert.match(fakeLinear.createdIssues[0].description, /\/linear 手动添加/);
     assert.match(channel.sent[0].input.markdown, /已创建 Linear 任务/);
@@ -378,14 +378,14 @@ test('/linear：本人命令在当前 Project 创建 Todo 任务，不启动 age
       senderName: '本人',
       senderType: 'user',
       senderIsBot: false,
-      content: '/linear 验证 Codex profile | owner / 访客 / 授权 / 会话 / 费用',
+      content: '/linear 验证发布计划 | owner / 访客 / 授权 / 会话 / 费用',
       resources: [],
       mentions: [],
       mentionedBot: false,
     });
     await channel.waitForSends(3);
     assert.equal(fakeLinear.createdIssues.length, 8);
-    assert.equal(fakeLinear.createdIssues[2].title, '验证 Codex profile');
+    assert.equal(fakeLinear.createdIssues[2].title, '验证发布计划');
     assert.deepEqual(
       fakeLinear.createdIssues.slice(3).map((item) => item.title),
       ['owner', '访客', '授权', '会话', '费用'],

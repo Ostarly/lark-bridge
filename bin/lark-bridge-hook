@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { isAbsolute, resolve } from 'node:path';
-// PreToolUse hook shared by Claude Code and Codex guest runs.
+// PreToolUse hook shared by Claude Code guest runs.
 // It fails closed: only explicit read/web/MCP-bridge tools are considered.
 const AUTO_ALLOW = new Set([
   'WebSearch',

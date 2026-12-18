@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
 /**
- * 启动一个按 JSONL 输出事件的 agent 子进程（Claude Code / Codex）。
+ * 启动一个按 JSONL 输出事件的 agent 子进程（Claude Code）。
  * 返回 { pid, done, stop }；done 在进程退出时 resolve，不 reject。
  */
 export function runJsonlProcess({
