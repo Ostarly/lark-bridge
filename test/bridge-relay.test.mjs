@@ -499,6 +499,52 @@ test('bot2 处理协作请求：独立会话、协作卡片、@ 回请求方 bot
   }
 });
 
+for (const stop of [false, true]) {
+  test(`附件准备期间：${stop ? '停止并取消准备中的任务' : '同会话保序，其他会话并行'}`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lb-order-'));
+    const channel = new FakeChannel({ openId: 'ou_b1', name: 'bot1', bots: [] });
+    const linear = makeFakeLinear(null);
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    channel.downloadResourceToFile = async (_, key, type, path) => {
+      await gate;
+      writeFileSync(path, 'a');
+      return { bytesWritten: 1 };
+    };
+    const bridge = createBridge({ config: baseConfig('cli_bot1', []), channel,
+      dsh: makeFakeDsh(dir), store: new SessionStore(join(dir, 'sessions.json')),
+      approvals: new ApprovalManager({ channel, getOwnerId: () => 'ou_owner' }),
+      stateDir: dir, rootDir: dir, linear: linear.service });
+    try {
+      await bridge.init();
+      const send = (content, chatId = 'oc_a', resources = []) => channel.handlers.message({
+        messageId: `om_${content}`, chatId, chatType: 'p2p', senderId: 'ou_owner',
+        senderType: 'user', content, resources, mentions: [],
+      });
+      send('first', 'oc_a', [{ type: 'file', fileKey: 'k', fileName: 'a.txt' }]);
+      send('second');
+      send('other', 'oc_b');
+      await channel.waitForStreams(1);
+      if (stop) {
+        send('/stop');
+        await channel.waitForSends(1);
+      }
+      release();
+      send('last');
+      await channel.waitForStreams(stop ? 2 : 4);
+      const ran = linear.handles.filter(h => h.startedCount).map(h => h.details.title);
+      assert.deepEqual(ran.sort(), stop ? ['last', 'other'] : ['first', 'last', 'other', 'second']);
+      assert.deepEqual(channel.streams.length, stop ? 2 : 4);
+      assert.equal(linear.handles.filter(h => h.cancelReason).length, 0);
+      assert.equal(linear.handles.length, stop ? 2 : 4);
+    } finally {
+      release();
+      bridge.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test('bridge + agent runtime：Claude 标签/费用、guest 沙盒目录与角色透传', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lb-agent-bridge-'));
   const work = join(dir, 'work');
