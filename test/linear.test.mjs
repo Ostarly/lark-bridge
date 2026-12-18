@@ -15,7 +15,7 @@ const STATES = [
   { id: 'st_cancel', name: 'Canceled', type: 'canceled' },
 ];
 
-function startMock({ rejectParent = false, failCreate = false } = {}) {
+function startMock({ rejectParent = false, failCreate = false, loseFirstCreateResponse = false } = {}) {
   const state = {
     issues: {},
     calls: [],
@@ -23,6 +23,7 @@ function startMock({ rejectParent = false, failCreate = false } = {}) {
     lastCreateInput: null,
     rejectParent,
     failCreate,
+    loseFirstCreateResponse,
   };
   const findState = (id) => STATES.find((item) => item.id === id) || null;
   const server = createServer((req, res) => {
@@ -93,7 +94,7 @@ function startMock({ rejectParent = false, failCreate = false } = {}) {
           return;
         }
         state.idSeq += 1;
-        const id = `issue_${state.idSeq}`;
+        const id = input.id || `issue_${state.idSeq}`;
         const issue = {
           id,
           identifier: `AI-${state.idSeq}`,
@@ -107,6 +108,11 @@ function startMock({ rejectParent = false, failCreate = false } = {}) {
         };
         state.issues[id] = issue;
         state.lastCreateInput = input;
+        if (state.loseFirstCreateResponse) {
+          state.loseFirstCreateResponse = false;
+          done(null, [{ message: 'response lost after create' }]);
+          return;
+        }
         done({ issueCreate: { success: true, issue } });
         return;
       }
@@ -301,7 +307,7 @@ test('Linear 排队取消与重启对账', async () => {
   }
 });
 
-test('Linear 父任务 parentId 失败时降级为仅描述引用', async () => {
+test('Linear 父任务 parentId 失败时不创建孤立子任务', async () => {
   const testEnv = await setup({ rejectParent: true });
   try {
     const handle = testEnv.service.createRunHandle({
@@ -311,11 +317,29 @@ test('Linear 父任务 parentId 失败时降级为仅描述引用', async () => 
       kind: 'peer',
     });
     await handle.idle();
+    assert.equal(handle.issueRef(), null);
+    const creates = testEnv.state.calls.filter((call) => call.query.includes('LinearIssueCreate'));
+    assert.equal(creates.length, 1);
+    assert.equal(creates[0].variables.input.parentId, 'issue_parent');
+    assert.equal(testEnv.service.pendingCount(), 0);
+  } finally {
+    await testEnv.cleanup();
+  }
+});
+
+test('Linear 创建响应丢失时按客户端 UUID 回查，不重复建单', async () => {
+  const testEnv = await setup({ loseFirstCreateResponse: true });
+  try {
+    const handle = testEnv.service.createRunHandle({ title: '响应丢失', description: '描述' });
+    await handle.idle();
     assert.ok(handle.issueRef());
     const creates = testEnv.state.calls.filter((call) => call.query.includes('LinearIssueCreate'));
-    assert.equal(creates.length, 2);
-    assert.equal(creates[0].variables.input.parentId, 'issue_parent');
-    assert.equal(creates[1].variables.input.parentId, undefined);
+    assert.equal(creates.length, 1);
+    assert.match(
+      creates[0].variables.input.id,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
+    assert.equal(Object.keys(testEnv.state.issues).length, 1);
   } finally {
     await testEnv.cleanup();
   }
