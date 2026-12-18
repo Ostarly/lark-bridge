@@ -322,8 +322,27 @@ export function createBridge({
     return out;
   }
 
-  function buildModelCard({ scope, currentModel }) {
+  function buildModelCard({ scope, currentModel, settled = false }) {
     const current = currentModel || runtime.modelLabel;
+    if (settled) {
+      return {
+        schema: '2.0',
+        header: {
+          template: 'green',
+          icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
+          title: { tag: 'plain_text', content: '✅ 模型已切换' },
+        },
+        config: { streaming_mode: false, summary: { content: `已切换到 ${current}` } },
+        body: {
+          elements: [
+            {
+              tag: 'markdown',
+              content: `已切换到 \`${current}\`，下一条消息生效。\n需要再切换时发送 \`/model\`。`,
+            },
+          ],
+        },
+      };
+    }
     const elements = [
       {
         tag: 'markdown',
@@ -985,13 +1004,16 @@ export function createBridge({
             const choice = modelChoices().find((item) => item.model === model);
             if (!choice) return { toast: { type: 'error', content: '未知模型' } };
             store.patch(scope, { model });
-            try {
-              await channel.updateCard(evt.messageId, buildModelCard({ scope, currentModel: model }));
-            } catch (err) {
+            const doneCard = buildModelCard({ scope, currentModel: model, settled: true });
+            // 不 await：回调响应必须尽快回给飞书，否则客户端按钮会卡在加载态。
+            void channel.updateCard(evt.messageId, doneCard).catch((err) => {
               log.warn('更新模型卡片失败', { error: errorMessage(err) });
-            }
+            });
             log.info('切换模型', { scope, model });
-            return { toast: { type: 'success', content: `已切换到 ${choice.label}` } };
+            return {
+              toast: { type: 'success', content: `已切换到 ${choice.label}` },
+              card: { type: 'raw', data: doneCard },
+            };
           }
           if (value.cmd !== 'lark_dsh_approval') return;
           const res = approvals.decide(
