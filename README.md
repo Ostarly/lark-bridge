@@ -190,7 +190,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 | `/revoke group`（仅本人） | 关闭当前群的访客只读使用 |
 | `/approve <编号> [round]`（仅本人） | 允许访客的一次访问 / 本轮同类允许（与授权卡按钮等价） |
 | `/deny <编号> [round]`（仅本人） | 拒绝本次 / 本轮拒绝（本轮后续不再弹授权卡） |
-| `/linear <标题> <任务内容>`（仅本人） | 在当前 bot 的 Linear Project 建一个 Todo 任务，不执行 agent；标题含空格时用引号，或用 `标题 | 内容` 写法 |
+| `/linear <标题> <任务内容>`（仅本人） | 在当前 bot 的 Linear Project 建一个 Todo 任务，不执行 agent；标题含空格时用引号或用 `标题 \| 内容` 写法；任务内容用换行、`;` 或空格包围的 `/` 分隔时会自动创建子任务 |
 
 ## 群聊访客只读
 
