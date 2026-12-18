@@ -6,9 +6,15 @@
 ## 目录结构
 
 ```
+bin/lark-bridge  可执行 CLI：run / service install|start|stop|status|logs|uninstall
 src/
-  main.js        入口：读配置、建飞书 channel、启动/退出
-  config.js      配置加载与校验（~/.lark-dsh-bridge/config.json）
+  main.js        入口：读配置、建飞书 channel、单实例锁、启动/退出
+  profiles.js    多 profile 解析（default=根目录；其它=profiles/<name>）
+  lock.js        bridge.lock 单实例锁
+  service.js     macOS launchd plist 生成与服务管理
+  timeouts.js    空闲/整轮超时配置与判定
+  active-runs.js 运行中任务记录（重启清理/旧卡片标记）
+  config.js      配置加载与校验（~/.lark-dsh-bridge/config.json 或 profiles/<name>/config.json）
   bridge.js      消息接入、owner/guest 角色、命令、队列、卡片渲染驱动
   routing.js     群聊话题回复（replyInThread）、scope 与停止权限计算
   pricing.js     从 Magpie 网关 /v1/models 读取模型单价并计算费用
@@ -26,17 +32,20 @@ test/            node:test 单测（不访问飞书、不调真实模型）
 ```
 
 状态/密钥目录：`~/.lark-dsh-bridge/`（权限 600，绝不入 Git）
-- `config.json`   appId / appSecret / owner / workspace / 权限模式
+- 默认 profile 直接使用根目录；其它 bot 使用 `profiles/<name>/`，各有完整的 config/sessions/access/logs/dsh-home。
+- `config.json`   appId / appSecret / owner / workspace / 权限模式 / timeouts
 - `sessions.json` 各会话 scope 的 sessionId 与 cwd
 - `access.json`   已开启访客只读的群列表
-- `logs/`         按天日志
+- `logs/`         按天日志 + launchd stdout/stderr
 - `dsh-home/`     DSH_HOME（软链 `~/.dsh/settings.yaml`、`~/.dsh/.env`；生成 headless profile patch 并安装 guard 插件）
+- `bridge.lock` / `active-runs.json` 单实例锁与运行中任务记录
 
 ## 运行
 
 ```bash
 npm install
-node src/main.js
+node bin/lark-bridge run [--profile <name>]
+node bin/lark-bridge service install [--profile <name>]   # 见 README；安装前停掉手动桥
 npm test
 ```
 

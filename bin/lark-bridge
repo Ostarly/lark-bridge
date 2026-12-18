@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+import { accessSync, constants, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadConfig } from '../src/config.js';
+import { startBridge } from '../src/main.js';
+import { resolveProfile } from '../src/profiles.js';
+import {
+  defaultPathEnv,
+  installService,
+  logsService,
+  plistPath,
+  serviceLabel,
+  startService,
+  statusService,
+  stopService,
+  uninstallService,
+} from '../src/service.js';
+
+const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+
+/** launchd 里优先用 PATH 上的稳定 node（如 /opt/homebrew/bin/node），避免 Homebrew Cellar 版本号路径失效。 */
+function resolveNodePath() {
+  const candidates = [
+    process.env.LARK_BRIDGE_NODE,
+    ...(process.env.PATH || '').split(':').map((dir) => (dir ? join(dir, 'node') : '')),
+    process.execPath,
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // 试下一个
+    }
+  }
+  return process.execPath;
+}
+
+function usage() {
+  return [
+    `lark-bridge ${PKG.version} — 飞书 ↔ DSH 桥`,
+    '',
+    '用法：',
+    '  lark-bridge run [--profile <name>]',
+    '  lark-bridge service install [--profile <name>] [--dry-run]',
+    '  lark-bridge service start|stop|status|uninstall [--profile <name>]',
+    '  lark-bridge service logs [--profile <name>] [--lines <N>]',
+    '',
+    '说明：',
+    '  default profile 使用 ~/.lark-dsh-bridge/；其它 profile 使用 ~/.lark-dsh-bridge/profiles/<name>/。',
+    '  service 命令仅支持 macOS（LaunchAgent，开机自启 + 崩溃自动拉起）。',
+    '  install 前请先停掉正在手动运行的桥，避免同一飞书应用双长连接。',
+  ].join('\n');
+}
+
+function parseArgs(argv) {
+  const rest = [];
+  let profile;
+  let dryRun = false;
+  let lines;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--profile') {
+      profile = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--profile=')) {
+      profile = arg.slice('--profile='.length);
+      continue;
+    }
+    if (arg === '--dry-run') {
+      dryRun = true;
+      continue;
+    }
+    if (arg === '--lines' || arg === '-n') {
+      lines = Number.parseInt(argv[++i] ?? '', 10);
+      continue;
+    }
+    if (arg.startsWith('--lines=')) {
+      lines = Number.parseInt(arg.slice('--lines='.length), 10);
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { rest, profile, dryRun, lines };
+}
+
+async function runCommand(flags) {
+  const p = resolveProfile(flags.profile);
+  await startBridge({ profile: p.name, stateDir: p.stateDir });
+}
+
+function serviceCommand(flags) {
+  const [sub, ...extra] = flags.rest;
+  if (!sub || sub === 'help' || sub === '--help') {
+    console.log(usage());
+    return;
+  }
+  if (extra.length > 0) throw new Error(`service ${sub} 不支持参数：${extra.join(' ')}`);
+  const p = resolveProfile(flags.profile);
+
+  if (sub === 'install') {
+    // 校验配置存在且可解析；文件缺失时直接报错，避免安装一个起不来的服务。
+    loadConfig(p.stateDir);
+    const nodePath = resolveNodePath();
+    const pathEnv = defaultPathEnv({ nodePath, repoDir: REPO_DIR });
+    const res = installService({
+      profile: p.name,
+      stateDir: p.stateDir,
+      rootDir: p.rootDir,
+      repoDir: REPO_DIR,
+      nodePath,
+      pathEnv,
+      dryRun: flags.dryRun,
+    });
+    if (flags.dryRun) {
+      console.log(`# plist: ${res.plistPath}\n# label: ${res.label}\n${res.content}`);
+      return;
+    }
+    console.log(`✅ 已安装并启动 ${res.label}（${res.plistPath}）`);
+    console.log(`日志：${p.stateDir}/logs/launchd.out.log、launchd.err.log`);
+    return;
+  }
+
+  if (sub === 'start') {
+    const res = startService({ profile: p.name });
+    console.log(`✅ 已启动 ${res.label}`);
+    return;
+  }
+  if (sub === 'stop') {
+    const res = stopService({ profile: p.name });
+    console.log(res.stopped ? `✅ 已停止 ${res.label}` : `未停止：${res.output || '服务可能未运行'}`);
+    return;
+  }
+  if (sub === 'uninstall') {
+    const res = uninstallService({ profile: p.name });
+    console.log(`✅ 已卸载 ${res.label}（plist ${res.removed ? '已删除' : '不存在'}：${res.plistPath}）`);
+    return;
+  }
+  if (sub === 'status') {
+    const res = statusService({ profile: p.name });
+    console.log(res.output || `${res.label}：未加载`);
+    if (!res.running) console.log(`（未运行；服务标签 ${serviceLabel(p.name)}，plist ${plistPath(p.name)}）`);
+    return;
+  }
+  if (sub === 'logs') {
+    const res = logsService({
+      profile: p.name,
+      stateDir: p.stateDir,
+      lines: Number.isFinite(flags.lines) && flags.lines > 0 ? flags.lines : 80,
+    });
+    console.log(`# ${res.label} stdout: ${res.outPath}\n${res.out}`);
+    if (res.err) console.log(`# stderr: ${res.errPath}\n${res.err}`);
+    return;
+  }
+  throw new Error(`未知 service 子命令：${sub}`);
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const flags = parseArgs(argv);
+  const [cmd] = flags.rest;
+
+  if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
+    console.log(usage());
+    return;
+  }
+  if (cmd === '--version' || cmd === '-v') {
+    console.log(PKG.version);
+    return;
+  }
+  if (cmd === 'run') {
+    await runCommand(flags);
+    return;
+  }
+  if (cmd === 'service') {
+    serviceCommand({ ...flags, rest: flags.rest.slice(1) });
+    return;
+  }
+  throw new Error(`未知命令：${cmd}\n\n${usage()}`);
+}
+
+main().catch((err) => {
+  console.error(`错误：${err?.message || String(err)}`);
+  process.exit(1);
+});

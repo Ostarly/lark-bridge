@@ -4,9 +4,11 @@ import {
   CARD_TEXT_LIMIT,
   applyDshEvent,
   applyExit,
+  applyTimeout,
   createRunState,
   formatDuration,
   renderCard,
+  renderStaleCard,
   summaryText,
 } from '../src/card.js';
 
@@ -257,4 +259,53 @@ test('工具汇总按顺序列出且无工具时不出折叠栏', () => {
   applyDshEvent(textOnly, { type: 'text', text: 'hello' });
   const textCard = renderCard(textOnly);
   assert.equal(textCard.body.elements.some((e) => e.tag === 'collapsible_panel'), false);
+});
+
+test('超时后顶部橙色+已超时，后续 error/非零退出不覆盖', () => {
+  const state = createRunState();
+  applyDshEvent(state, { type: 'thinking', text: '先看看' });
+  assert.equal(
+    applyTimeout(state, { kind: 'idle', text: '空闲超时（30 分钟无输出）' }),
+    true,
+  );
+  // 超时后到达的事件/退出码不应覆盖终态
+  applyDshEvent(state, { type: 'error', message: 'flush on a closed handle' });
+  applyDshEvent(state, {
+    type: 'final',
+    sessionId: 's',
+    reason: { kind: 'completed' },
+    text: 'late',
+  });
+  applyExit(state, { code: 1, signal: null, stderrTail: 'dsh: error' }, { timeoutKind: 'idle' });
+  assert.equal(state.terminal, 'timeout');
+  assert.equal(state.error, null);
+  const card = renderCard(state);
+  assert.equal(card.header.template, 'orange');
+  assert.equal(card.header.icon.token, 'time_outlined');
+  assert.equal(card.header.title.content, 'DSH · 已超时');
+  assert.ok(JSON.stringify(card).includes('空闲超时（30 分钟无输出）'));
+  assert.equal(card.config.streaming_mode, false);
+  assert.equal(card.body.elements.some((e) => e.tag === 'button'), false);
+  assert.equal(summaryText(state), '已超时');
+});
+
+test('已完成状态不会被 applyTimeout 覆盖', () => {
+  const state = createRunState();
+  applyDshEvent(state, {
+    type: 'final',
+    sessionId: 's',
+    reason: { kind: 'completed' },
+    text: 'ok',
+  });
+  assert.equal(applyTimeout(state, { kind: 'maxTurn' }), false);
+  assert.equal(state.terminal, 'done');
+  assert.equal(state.timeoutKind, null);
+});
+
+test('renderStaleCard：桥重启遗留卡片', () => {
+  const card = renderStaleCard({ label: 'DSH', reason: '桥重启，任务已中止' });
+  assert.equal(card.schema, '2.0');
+  assert.equal(card.header.title.content, 'DSH · 任务已中止');
+  assert.equal(card.config.streaming_mode, false);
+  assert.ok(JSON.stringify(card).includes('桥重启，任务已中止'));
 });
