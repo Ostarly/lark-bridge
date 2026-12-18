@@ -54,6 +54,29 @@ export function loadConfig(stateDir) {
       Number.isFinite(approvalTimeoutMs) && approvalTimeoutMs > 0 ? approvalTimeoutMs : 120_000,
   };
 
+  const attachmentsRaw = raw.attachments && typeof raw.attachments === 'object' ? raw.attachments : {};
+  const nonNegative = (value, fallback) => {
+    if (value === undefined || value === null || value === '') return fallback;
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  const positiveInt = (value, fallback) => {
+    if (value === undefined || value === null || value === '') return fallback;
+    const n = Number(value);
+    return Number.isInteger(n) && n > 0 ? n : fallback;
+  };
+  const attachments = {
+    maxInboundMb: nonNegative(attachmentsRaw.maxInboundMb, 50),
+    maxOutboundMb: nonNegative(attachmentsRaw.maxOutboundMb, 50),
+    maxTotalMb: nonNegative(attachmentsRaw.maxTotalMb, 100),
+    maxPerMessage: positiveInt(attachmentsRaw.maxPerMessage, 10),
+    ttlDays: nonNegative(attachmentsRaw.ttlDays, 7),
+  };
+  const notifyRaw = raw.notify && typeof raw.notify === 'object' ? raw.notify : {};
+  const groupOnFinish = ['all', 'success', 'off'].includes(notifyRaw.groupOnFinish)
+    ? notifyRaw.groupOnFinish
+    : 'all';
+
   return {
     path: configPath,
     appId,
@@ -67,6 +90,8 @@ export function loadConfig(stateDir) {
         : undefined,
     larkCli: typeof raw.larkCli === 'string' && raw.larkCli ? raw.larkCli : undefined,
     guest,
+    attachments,
+    notify: { groupOnFinish },
     dsh: raw.dsh && typeof raw.dsh === 'object' ? raw.dsh : {},
     timeouts: normalizeTimeouts(raw.timeouts),
   };

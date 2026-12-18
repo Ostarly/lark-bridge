@@ -92,7 +92,19 @@ export function prepareDshHome(dsh) {
  * 返回 { pid, done, stop }；done 在进程退出时 resolve，不会 reject。
  */
 export function runDshTask(dsh, opts) {
-  const { task, cwd, sessionId, permissionMode, approvalPolicy, guard, onEvent, onStderr, log } = opts;
+  const {
+    task,
+    cwd,
+    sessionId,
+    permissionMode,
+    approvalPolicy,
+    guard,
+    runEnv,
+    pathPrepend,
+    onEvent,
+    onStderr,
+    log,
+  } = opts;
   const args = ['--profile', 'headless', '--json'];
   if (sessionId) args.push('--session-id', sessionId);
   if (permissionMode) args.push('--permission-mode', permissionMode);
@@ -103,11 +115,17 @@ export function runDshTask(dsh, opts) {
   delete env.LARK_DSH_GUARD_ROLE;
   delete env.LARK_DSH_GUARD_URL;
   delete env.LARK_DSH_GUARD_TOKEN;
+  delete env.LARK_BRIDGE_RUN_URL;
+  delete env.LARK_BRIDGE_RUN_TOKEN;
+  delete env.LARK_BRIDGE_BIN;
+  delete env.LARK_BRIDGE_PROFILE;
   if (guard) {
     env.LARK_DSH_GUARD_ROLE = guard.role;
     env.LARK_DSH_GUARD_URL = guard.url;
     env.LARK_DSH_GUARD_TOKEN = guard.token;
   }
+  if (runEnv && typeof runEnv === 'object') Object.assign(env, runEnv);
+  if (pathPrepend) env.PATH = env.PATH ? `${pathPrepend}:${env.PATH}` : pathPrepend;
 
   const child = spawn(
     dsh.executable,

@@ -16,5 +16,15 @@
   "timeouts": {
     "idleMinutes": 30,
     "maxTurnMinutes": 240
+  },
+  "attachments": {
+    "maxInboundMb": 50,
+    "maxOutboundMb": 50,
+    "maxTotalMb": 100,
+    "maxPerMessage": 10,
+    "ttlDays": 7
+  },
+  "notify": {
+    "groupOnFinish": "all"
   }
 }

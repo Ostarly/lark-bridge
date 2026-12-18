@@ -38,7 +38,15 @@ cat > ~/.lark-dsh-bridge/config.json <<'EOF'
   "timeouts": {
     "idleMinutes": 30,
     "maxTurnMinutes": 240
-  }
+  },
+  "attachments": {
+    "maxInboundMb": 50,
+    "maxOutboundMb": 50,
+    "maxTotalMb": 100,
+    "maxPerMessage": 10,
+    "ttlDays": 7
+  },
+  "notify": { "groupOnFinish": "all" }
 }
 EOF
 chmod 600 ~/.lark-dsh-bridge/config.json
@@ -52,6 +60,8 @@ chmod 600 ~/.lark-dsh-bridge/config.json
 - `dsh-home` 自动创建在 `~/.lark-dsh-bridge/dsh-home/`，软链 `~/.dsh/settings.yaml`、`~/.dsh/.env`，
   并生成 headless profile 的模型 patch。
 - 可选 `timeouts`：`idleMinutes`（无 agent 输出多久算卡住，默认 30）与 `maxTurnMinutes`（整轮上限，默认 240）；`0` 关闭对应超时。触发后卡片显示“已超时”，并继续处理排队消息；等待本人授权时暂停空闲计时。
+- 可选 `attachments`：入站/出站单文件上限（默认 50MB）、入站单消息总量上限（默认 100MB）、单消息最多附件数（默认 10）、附件保留天数（默认 7）。
+- 可选 `notify.groupOnFinish`：`all`（默认，done/error/timeout/interrupted 都通知）、`success`（仅成功）、`off`。
 - **多 bot / profile**：默认 profile 使用 `~/.lark-dsh-bridge/`；其它 bot 使用 `~/.lark-dsh-bridge/profiles/<name>/`（独立 config、会话、群访客开关、日志、dsh-home）。启动时用 `--profile <name>`（或环境变量 `LARK_BRIDGE_PROFILE`）选择；`default` 保持现有状态目录不动。
 
 ## 运行
@@ -110,7 +120,12 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
   ```
   未授权时「共享文档免授权」和「搜索本人消息」会失败（本地文件读取授权不受影响）。
 
-## 卡片说明
+## 附件与完成通知
+
+- **接收附件**：本人或群访客发来的图片/文件会下载到 profile 的 `media/<scope>/<messageId>/`，并在任务的 `<attachments>` 里给出本机绝对路径；DSH 可用 `read_image`/`read` 查看。默认单文件 50MB、单消息 10 个、总量 100MB，超限/失败只在 prompt 里说明并给用户一句提示，不阻塞任务。
+- **访客附件**：访客可以发自己的材料；本次 run 的附件读取自动放行，其它本地文件仍要本人授权。访客不能主动发文件。
+- **主动发文件/图片**：本人任务里，DSH 可调用 `send_attachment` 工具（图片/文件绝对路径 + 可选说明），或在 shell 执行 `lark-bridge send --image <路径> --file <路径> [--caption "说明"]`；文件发到当前聊天，群聊中发在当前话题。单次最多 10 个，单文件 50MB。其它 agent 的 CLI 支持在后续多 agent 阶段加入。
+- **完成通知**：任务在群聊结束（done/error/timeout/interrupted）后，会向当前话题发一条 text 消息，并**固定 @ 触发这条任务的人**（本人任务 @ 本人，访客任务 @ 访客）；私聊不发额外通知，斜杠命令不触发。可用 `notify.groupOnFinish` 调整。
 
 卡片使用飞书 Card 2.0：
 
@@ -147,4 +162,5 @@ npm test
 | `~/.lark-dsh-bridge/dsh-home/` | 桥专用 DSH_HOME（session 持久化在这里） |
 | `~/.lark-dsh-bridge/bridge.lock` | 单实例锁（运行中） |
 | `~/.lark-dsh-bridge/active-runs.json` | 运行中任务记录（重启清理用） |
+| `~/.lark-dsh-bridge/media/` | 入站附件下载目录（按 TTL 清理） |
 | `~/.lark-dsh-bridge/profiles/<name>/` | 其它 bot profile 的状态目录，结构同上 |
