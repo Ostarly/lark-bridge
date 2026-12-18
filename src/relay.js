@@ -3,20 +3,42 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { dirname } from 'node:path';
 
 const MARKER_RE = /\u27E6lb-relay:v1:([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\u27E7/g;
-// 用不可见的 Unicode tag 字符承载签名，聊天界面不展示；同时保留旧的可见 marker 解析兼容。
+// 用不可见的零宽字符承载签名（飞书移动端会把 Unicode tag 字符渲染成乱码方块）。
+// 8 个零宽字符构成 3-bit 编码表，每个 token 字符（ASCII）编码为 3 个零宽字符。
+const ZW_ALPHABET = ['​', '‌', '‍', '⁠', '⁡', '⁢', '⁣', '⁤'];
+const ZW_SET = new Set(ZW_ALPHABET);
+// 旧版 Unicode tag 编码：保留解码，兼容升级过渡期里还在路上的消息。
 const HIDDEN_SENTINEL = String.fromCodePoint(0xE0001);
 const TAG_BASE = 0xE0000;
 const TAG_MIN = 0xE0020;
 const TAG_MAX = 0xE007E;
 
 function encodeHiddenRelayToken(token) {
-  let out = HIDDEN_SENTINEL;
+  let out = '';
   for (const ch of String(token)) {
     const cp = ch.codePointAt(0);
     if (cp < 0x20 || cp > 0x7e) throw new Error('relay token 含非 ASCII 字符');
-    out += String.fromCodePoint(TAG_BASE + cp);
+    out += ZW_ALPHABET[(cp >> 6) & 7] + ZW_ALPHABET[(cp >> 3) & 7] + ZW_ALPHABET[cp & 7];
   }
   return out;
+}
+
+function decodeZeroWidthRelayToken(source) {
+  const trimmed = source.replace(/\s+$/u, '');
+  let index = trimmed.length;
+  while (index > 0 && ZW_SET.has(trimmed[index - 1])) index -= 1;
+  const encoded = trimmed.slice(index);
+  if (!encoded || encoded.length % 3 !== 0) return null;
+  let token = '';
+  for (let i = 0; i < encoded.length; i += 3) {
+    const cp =
+      (ZW_ALPHABET.indexOf(encoded[i]) << 6) |
+      (ZW_ALPHABET.indexOf(encoded[i + 1]) << 3) |
+      ZW_ALPHABET.indexOf(encoded[i + 2]);
+    if (cp < 0x20 || cp > 0x7e) return null;
+    token += String.fromCharCode(cp);
+  }
+  return { token, index };
 }
 
 function decodeHiddenRelayToken(source) {
@@ -94,7 +116,7 @@ export function makeRelayMessage(secret, meta, body) {
 /** 解析并验签：返回 { meta, body } 或 null。body 是去除 marker 并做接收端归一化后的正文。 */
 export function parseRelayMessage(secret, text) {
   const source = String(text ?? '');
-  const hidden = decodeHiddenRelayToken(source);
+  const hidden = decodeZeroWidthRelayToken(source) || decodeHiddenRelayToken(source);
   if (hidden) {
     const meta = verifyRelayMeta(secret, hidden.token);
     if (!meta) return null;

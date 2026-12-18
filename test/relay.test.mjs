@@ -31,7 +31,10 @@ test('relay：正文归一化、签名与验签', () => {
   const made = makeRelayMessage(SECRET, BASE_META, body);
   assert.ok(made.text.endsWith(made.marker));
   assert.ok(!made.text.includes('⟦lb-relay:v1:'));
-  assert.ok([...made.text].some((ch) => ch.codePointAt(0) === 0xe0001));
+  assert.ok([...made.text].some((ch) => ch.codePointAt(0) === 0x200b));
+  assert.ok(
+    ![...made.text].some((ch) => ch.codePointAt(0) >= 0xe0000 && ch.codePointAt(0) <= 0xe007f),
+  );
 
   const parsed = parseRelayMessage(SECRET, `${made.text}  `);
   assert.equal(parsed.meta.type, 'request');
@@ -58,6 +61,12 @@ test('relay：正文归一化、签名与验签', () => {
   const fullMeta = { ...BASE_META, bodyHash: hashRelayBody(body) };
   const visible = `${body}\n\n⟦lb-relay:v1:${signRelayMeta(SECRET, fullMeta)}⟧`;
   assert.equal(parseRelayMessage(SECRET, visible).body, normalizeRelayBody(body));
+
+  // 旧的 Unicode tag marker 仍可解析（升级过渡期）
+  const legacyMarker = `${String.fromCodePoint(0xe0001)}${[...signRelayMeta(SECRET, fullMeta)]
+    .map((ch) => String.fromCodePoint(0xe0000 + ch.codePointAt(0)))
+    .join('')}`;
+  assert.equal(parseRelayMessage(SECRET, `${body} ${legacyMarker}`).body, normalizeRelayBody(body));
 });
 
 test('relay：validateRelayRequest 形状/过期/链/深度/来源校验', () => {
