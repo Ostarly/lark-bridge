@@ -38,12 +38,31 @@ function helpMd(label = 'DSH') {
     '- `/revoke group`：关闭本群访客只读使用',
     '- `/approve <编号> [round]`：允许一次 / 本轮允许（授权卡按钮之外的后备方式）',
     '- `/deny <编号> [round]`：拒绝本次 / 本轮拒绝（授权卡按钮之外的后备方式）',
+    '- `/linear <标题> <任务内容>`：在当前 bot 的 Linear Project 建一个 Todo 任务（不执行 agent；标题含空格时用引号，或写成 `标题 | 内容`）',
     '',
     `直接发消息即可与 ${label} 对话；群聊里需要 @我；授权卡发到本人私聊。`,
   ].join('\n');
 }
 
-const OWNER_COMMANDS = new Set(['cd', 'allow', 'revoke', 'approve', 'deny']);
+const OWNER_COMMANDS = new Set(['cd', 'allow', 'revoke', 'approve', 'deny', 'linear']);
+
+function parseLinearTaskArg(arg) {
+  const source = String(arg ?? '').trim();
+  if (!source) return { title: '', content: '' };
+  const pipe = source.indexOf('|');
+  if (pipe !== -1) {
+    return { title: source.slice(0, pipe).trim(), content: source.slice(pipe + 1).trim() };
+  }
+  if (source[0] === '"' || source[0] === "'") {
+    const quote = source[0];
+    const end = source.indexOf(quote, 1);
+    if (end > 1) {
+      return { title: source.slice(1, end).trim(), content: source.slice(end + 1).trim() };
+    }
+  }
+  const match = /^(\S+)\s*([\s\S]*)$/.exec(source);
+  return { title: match?.[1] ?? source, content: (match?.[2] ?? '').trim() };
+}
 
 const FORBIDDEN_DIRS = new Set([
   '/',
@@ -1122,6 +1141,47 @@ export function createBridge({
           access.disableGroup(ctx.chatId);
           log.info('关闭群访客只读', { chatId: ctx.chatId });
           await reply(ctx, '✅ 已关闭本群访客只读访问：本群重新仅本人可触发。');
+        }
+        return true;
+      }
+      case 'linear': {
+        if (!linearService) {
+          await reply(ctx, '❌ 当前 bot 未启用 Linear，先在 profile 配置 linear 并重启桥。');
+          return true;
+        }
+        const { title: rawTitle, content } = parseLinearTaskArg(arg);
+        const title = rawTitle.slice(0, 255);
+        if (!title) {
+          await reply(
+            ctx,
+            '用法：`/linear <标题> <任务内容>`（标题含空格时用引号，或写成 `标题 | 内容`）',
+          );
+          return true;
+        }
+        const requesterName =
+          ctx.displaySenderName || ctx.msg.senderName || (ctx.isOwner ? '本人' : '访客');
+        const description = [
+          `**来源**：飞书${ctx.msg.chatType === 'group' ? '群聊' : '私聊'}（/linear 手动添加）`,
+          `**触发人**：${requesterName}`,
+          `**Bot**：${channel.botIdentity?.name || profile || 'bot'}（profile ${profile || 'default'}）`,
+          `**创建时间**：${new Date().toISOString()}`,
+          '',
+          '**任务内容**',
+          content || title,
+        ].join('\n');
+        try {
+          const issue = await linearService.createIssue({ title, description });
+          log.info('Linear 手动任务已创建', {
+            issue: issue.identifier || issue.id,
+            profile: profile || 'default',
+          });
+          await reply(
+            ctx,
+            `✅ 已创建 Linear 任务：${issue.identifier || issue.id}（${linearService.project?.name || '当前 Project'}）\n${issue.url || ''}`,
+          );
+        } catch (err) {
+          log.warn('创建 Linear 手动任务失败', { error: errorMessage(err) });
+          await reply(ctx, `❌ 创建 Linear 任务失败：${errorMessage(err)}`);
         }
         return true;
       }
