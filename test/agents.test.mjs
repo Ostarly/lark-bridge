@@ -51,6 +51,13 @@ test('Claude profile：guest 使用干净配置/hook，owner 保留用户配置'
     mkdirSync(configDir);
     writeFileSync(join(dir, 'user-claude', 'settings.json'), JSON.stringify({
       model: 'fake-claude-model',
+      modelPicker: {
+        options: [
+          { label: 'Fake Model', model: 'fake-claude-model', description: '默认' },
+          { model: 'other-model' },
+          { label: '坏条目', model: '' },
+        ],
+      },
       env: { ANTHROPIC_AUTH_TOKEN: 'test-token', ANTHROPIC_BASE_URL: 'http://127.0.0.1:1' },
     }));
     const executable = makeScript(dir, 'fake-claude', `
@@ -81,6 +88,11 @@ test('Claude profile：guest 使用干净配置/hook，owner 保留用户配置'
       stateDir,
     });
     assert.equal(agent.model, 'fake-claude-model');
+    assert.equal(agent.supportsModelSwitch, true);
+    assert.deepEqual(agent.listModels(), [
+      { model: 'fake-claude-model', label: 'Fake Model' },
+      { model: 'other-model', label: 'other-model' },
+    ]);
     assert.ok(agent.guestCwd.endsWith('guest-cwd'));
     const guestSettings = JSON.parse(readFileSync(join(stateDir, 'claude-guest', 'settings.json'), 'utf8'));
     assert.ok(guestSettings.hooks.PreToolUse[0].hooks[0].command.includes('lark-bridge-hook'));
@@ -118,6 +130,7 @@ test('Claude profile：guest 使用干净配置/hook，owner 保留用户配置'
       task: 'hello owner',
       cwd: join(dir, 'work'),
       role: 'owner',
+      model: 'other-model',
       guard: { role: 'owner', url: 'http://127.0.0.1:9', token: 'ot' },
       runEnv: { LARK_BRIDGE_CWD: '/tmp/work', CAPTURE_FILE: ownerCapture },
       onEvent: () => {},
@@ -127,6 +140,7 @@ test('Claude profile：guest 使用干净配置/hook，owner 保留用户配置'
     const owner = JSON.parse(readFileSync(ownerCapture, 'utf8'));
     assert.ok(owner.argv.includes('bypassPermissions'));
     assert.ok(!owner.argv.includes('--strict-mcp-config'));
+    assert.equal(owner.argv[owner.argv.indexOf('--model') + 1], 'other-model');
     assert.equal(owner.env.CLAUDE_CONFIG_DIR, configDir);
   } finally {
     rmSync(dir, { recursive: true, force: true });

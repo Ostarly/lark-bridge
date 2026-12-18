@@ -146,6 +146,16 @@ export function prepareClaudeAgent({ config, stateDir }) {
   }
   const configuredModel = config.claude?.model;
   const model = configuredModel || userSettings.model || 'default';
+  const pickerOptions = Array.isArray(userSettings?.modelPicker?.options)
+    ? userSettings.modelPicker.options
+    : [];
+  const modelChoices = pickerOptions
+    .filter((item) => item && typeof item.model === 'string' && item.model.trim())
+    .map((item) => ({
+      model: item.model.trim(),
+      label:
+        typeof item.label === 'string' && item.label.trim() ? item.label.trim() : item.model.trim(),
+    }));
   const executable = findExecutable({
     configured: config.claude?.executable,
     name: 'claude',
@@ -188,7 +198,19 @@ export function prepareClaudeAgent({ config, stateDir }) {
   };
 
   function runTask(opts) {
-    const { task, cwd, sessionId, role, guard, runEnv, pathPrepend, onEvent, onStderr, log } = opts;
+    const {
+      task,
+      cwd,
+      sessionId,
+      role,
+      guard,
+      runEnv,
+      pathPrepend,
+      onEvent,
+      onStderr,
+      log,
+      model: modelOverride,
+    } = opts;
     const guest = role === 'guest';
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     if (guest) {
@@ -197,7 +219,8 @@ export function prepareClaudeAgent({ config, stateDir }) {
       args.push('--permission-mode', 'bypassPermissions');
     }
     args.push('--mcp-config', JSON.stringify(mcpConfig));
-    if (configuredModel) args.push('--model', configuredModel);
+    const activeModel = modelOverride || configuredModel;
+    if (activeModel) args.push('--model', activeModel);
     if (sessionId) args.push('--resume', sessionId);
 
     const env = { ...process.env };
@@ -241,6 +264,8 @@ export function prepareClaudeAgent({ config, stateDir }) {
     provider: 'claude',
     model,
     modelLabel: model,
+    supportsModelSwitch: true,
+    listModels: () => modelChoices,
     ownerPermissionLabel: 'bypassPermissions（本人全量）',
     guestCwd,
     cmdHint: executable,
