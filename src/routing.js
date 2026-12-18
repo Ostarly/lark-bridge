@@ -20,6 +20,20 @@ export function buildSendOpts(msg) {
   };
 }
 
+/** 另一个 bot 发来的协作请求：每条（群 + 话题 + 请求方 bot）独立会话。 */
+export function buildPeerScope(msg) {
+  const base =
+    msg.chatType === 'group'
+      ? `${msg.chatId}:${msg.rootId || msg.threadId || msg.messageId}`
+      : msg.chatId;
+  return `${base}:peer:${msg.senderId}`;
+}
+
+/** 飞书 sender_type 文档为 user/bot；兼容 SDK 的历史取值 app。 */
+export function isBotSender(msg) {
+  return Boolean(msg?.senderIsBot) || msg?.senderType === 'bot' || msg?.senderType === 'app';
+}
+
 /** 停止按钮权限：本人任何时候都可以停；访客任务允许发起该任务的访客停。 */
 export function canStopRun(run, operatorOpenId, ownerOpenId) {
   if (!operatorOpenId) return false;

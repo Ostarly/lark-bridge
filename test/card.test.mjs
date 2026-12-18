@@ -309,3 +309,17 @@ test('renderStaleCard：桥重启遗留卡片', () => {
   assert.equal(card.config.streaming_mode, false);
   assert.ok(JSON.stringify(card).includes('桥重启，任务已中止'));
 });
+
+test('协作卡片：协作标签与等待 bot 状态', () => {
+  const state = createRunState({ peer: true, stopId: 'stop-peer' });
+  let card = renderCard(state);
+  assert.ok(card.header.text_tag_list.some((tag) => tag.text.content === '协作'));
+  state.peerPending = ['bot2', 'bot3'];
+  card = renderCard(state);
+  assert.equal(card.header.title.content, 'DSH · 等待 bot 协作');
+  assert.equal(card.header.template, 'blue');
+  assert.ok(JSON.stringify(card).includes('等待 bot 协作：bot2、bot3'));
+  assert.equal(summaryText(state), '等待 bot 协作');
+  state.peerPending = null;
+  assert.equal(renderCard(state).header.title.content, 'DSH · 正在启动');
+});

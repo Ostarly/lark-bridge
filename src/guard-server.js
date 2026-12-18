@@ -216,6 +216,38 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
         return;
       }
 
+      if (pathname === '/relay/ask') {
+        if (run.role !== 'owner') {
+          sendJson(res, 200, { ok: false, error: '仅本人发起的任务可以请求 bot 协作' });
+          return;
+        }
+        if (typeof run.relayAsk !== 'function') {
+          sendJson(res, 200, { ok: false, error: '当前运行不支持 bot 协作' });
+          return;
+        }
+        const asks = Array.isArray(body.asks) ? body.asks : [];
+        const result = await run.relayAsk(asks, body.timeoutSec);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === '/peers') {
+        if (run.role !== 'owner') {
+          sendJson(res, 200, { ok: false, error: '仅本人发起的任务可以查看可协作 bot' });
+          return;
+        }
+        if (typeof run.listPeers !== 'function') {
+          sendJson(res, 200, { ok: false, error: '当前运行不支持 bot 协作' });
+          return;
+        }
+        const peers = await run.listPeers();
+        const list = Array.isArray(peers)
+          ? peers.map((item) => ({ name: item.name, openId: item.openId }))
+          : [];
+        sendJson(res, 200, { ok: true, peers: list });
+        return;
+      }
+
       if (pathname === '/guard') {
         const tool = typeof body.tool === 'string' ? body.tool : '';
         if (run.role !== 'guest') {
@@ -331,6 +363,10 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
       }
     }
   });
+
+  // /relay/ask 可能等待数分钟；本地 run token 鉴权的短连接服务器不设 requestTimeout。
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);

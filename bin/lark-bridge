@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { accessSync, constants, readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +50,8 @@ function usage() {
     '  lark-bridge service start|stop|status|uninstall [--profile <name>]',
     '  lark-bridge service logs [--profile <name>] [--lines <N>]',
     '  lark-bridge send --image <path>... --file <path>... [--caption <text>]   # agent 运行内',
+    '  lark-bridge relay ask --to <bot> --message <text> [--to ... --message ...] [--timeout <sec>] [--json]',
+    '  lark-bridge peers',
     '',
     '说明：',
     '  default profile 使用 ~/.lark-dsh-bridge/；其它 profile 使用 ~/.lark-dsh-bridge/profiles/<name>/。',
@@ -63,8 +66,12 @@ function parseArgs(argv) {
   let dryRun = false;
   let lines;
   let caption = '';
+  let timeoutSec;
+  let asJson = false;
   const images = [];
   const files = [];
+  const to = [];
+  const messages = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--profile') {
@@ -110,9 +117,136 @@ function parseArgs(argv) {
       caption = arg.slice('--caption='.length);
       continue;
     }
+    if (arg === '--to') {
+      const value = argv[++i];
+      if (!value) throw new Error('--to 需要 bot 名称');
+      to.push(value);
+      continue;
+    }
+    if (arg.startsWith('--to=')) {
+      const value = arg.slice('--to='.length);
+      if (!value) throw new Error('--to 需要 bot 名称');
+      to.push(value);
+      continue;
+    }
+    if (arg === '--message' || arg === '-m') {
+      const value = argv[++i];
+      if (value === undefined) throw new Error('--message 需要文本');
+      messages.push(value);
+      continue;
+    }
+    if (arg.startsWith('--message=')) {
+      messages.push(arg.slice('--message='.length));
+      continue;
+    }
+    if (arg === '--timeout') {
+      timeoutSec = Number.parseInt(argv[++i] ?? '', 10);
+      continue;
+    }
+    if (arg.startsWith('--timeout=')) {
+      timeoutSec = Number.parseInt(arg.slice('--timeout='.length), 10);
+      continue;
+    }
+    if (arg === '--json') {
+      asJson = true;
+      continue;
+    }
     rest.push(arg);
   }
-  return { rest, profile, dryRun, lines, images, files, caption };
+  return { rest, profile, dryRun, lines, images, files, caption, to, messages, timeoutSec, asJson };
+}
+
+function postLongJson(path, payload) {
+  const base = process.env.LARK_BRIDGE_RUN_URL;
+  const token = process.env.LARK_BRIDGE_RUN_TOKEN;
+  if (!base || !token) {
+    return Promise.reject(
+      new Error('该命令只能在 agent 运行内使用（缺少 LARK_BRIDGE_RUN_URL / LARK_BRIDGE_RUN_TOKEN）'),
+    );
+  }
+  const url = new URL(base);
+  if (url.protocol !== 'http:') {
+    return Promise.reject(new Error('run API 仅支持本机 http'));
+  }
+  const body = JSON.stringify({ token, ...payload });
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: url.hostname,
+        port: url.port || 80,
+        path,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+        },
+      },
+      (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          data += chunk;
+        });
+        res.on('end', () => {
+          try {
+            const parsed = data ? JSON.parse(data) : {};
+            if (res.statusCode && res.statusCode >= 400) {
+              reject(new Error(parsed.error || `HTTP ${res.statusCode}`));
+            } else {
+              resolve(parsed);
+            }
+          } catch (err) {
+            reject(err);
+          }
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+async function relayCommand(flags) {
+  const sub = flags.rest[1];
+  if (!sub || sub === 'help' || sub === '--help') {
+    console.log(usage());
+    return;
+  }
+  if (sub !== 'ask') throw new Error(`未知 relay 子命令：${sub}`);
+  if (flags.to.length === 0 || flags.to.length !== flags.messages.length) {
+    throw new Error('用法：lark-bridge relay ask --to <bot> --message <text> [--to ... --message ...]');
+  }
+  const asks = flags.to.map((peer, index) => ({ peer, message: flags.messages[index] }));
+  const res = await postLongJson('/relay/ask', {
+    asks,
+    ...(Number.isFinite(flags.timeoutSec) && flags.timeoutSec > 0 ? { timeoutSec: flags.timeoutSec } : {}),
+  });
+  if (flags.asJson) {
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    const results = Array.isArray(res.results) ? res.results : [];
+    if (results.length === 0) console.log(res.error || '没有返回结果');
+    for (const item of results) {
+      console.log(
+        item.ok
+          ? `【${item.peer}】\n${item.answer || '（没有返回内容）'}`
+          : `【${item.peer}】失败：${item.error || '未知错误'}`,
+      );
+    }
+  }
+  if (!res.ok) process.exitCode = 1;
+}
+
+async function peersCommand(flags) {
+  const res = await postLongJson('/peers', {});
+  if (flags.asJson) {
+    console.log(JSON.stringify(res, null, 2));
+  } else if (!res.ok) {
+    throw new Error(res.error || '获取可协作 bot 失败');
+  } else {
+    const names = (Array.isArray(res.peers) ? res.peers : []).map((item) => item.name).filter(Boolean);
+    console.log(names.length > 0 ? names.join('\n') : '本群没有可协作的 bot。');
+  }
 }
 
 async function sendCommand(flags) {
@@ -247,6 +381,14 @@ async function main() {
   }
   if (cmd === 'send') {
     await sendCommand(flags);
+    return;
+  }
+  if (cmd === 'relay') {
+    await relayCommand(flags);
+    return;
+  }
+  if (cmd === 'peers') {
+    await peersCommand(flags);
     return;
   }
   throw new Error(`未知命令：${cmd}\n\n${usage()}`);

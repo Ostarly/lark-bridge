@@ -12,6 +12,7 @@
   - **机器人**能力
   - **事件订阅**方式「长连接」，订阅 `im.message.receive_v1`
   - 权限：`im:message`（接收消息）、`im:message:send_as_bot`（以应用身份发消息）
+  - 多 bot 协作还需要：`im:message.group_at_msg.include_bot:readonly`（接收其它 bot @ 本 bot 的消息）和 `im:chat:read`（列出群内 bot）；发布版本后生效
   - 想自动识别 owner 再加「获取应用信息」权限；加不了就在 config 里填 `ownerOpenId`
   - 应用版本已发布
 
@@ -46,7 +47,14 @@ cat > ~/.lark-dsh-bridge/config.json <<'EOF'
     "maxPerMessage": 10,
     "ttlDays": 7
   },
-  "notify": { "groupOnFinish": "all" }
+  "notify": { "groupOnFinish": "all" },
+  "relay": {
+    "enabled": true,
+    "timeoutMs": 300000,
+    "maxDepth": 2,
+    "maxResponseChars": 12000,
+    "maxTaskChars": 1500
+  }
 }
 EOF
 chmod 600 ~/.lark-dsh-bridge/config.json
@@ -62,6 +70,7 @@ chmod 600 ~/.lark-dsh-bridge/config.json
 - 可选 `timeouts`：`idleMinutes`（无 agent 输出多久算卡住，默认 30）与 `maxTurnMinutes`（整轮上限，默认 240）；`0` 关闭对应超时。触发后卡片显示“已超时”，并继续处理排队消息；等待本人授权时暂停空闲计时。
 - 可选 `attachments`：入站/出站单文件上限（默认 50MB）、入站单消息总量上限（默认 100MB）、单消息最多附件数（默认 10）、附件保留天数（默认 7）。
 - 可选 `notify.groupOnFinish`：`all`（默认，done/error/timeout/interrupted 都通知）、`success`（仅成功）、`off`。
+- `relay`：bot 间协作（见下文）。默认开启；`peers` 可选（bot 名称白名单或 `["*"]`），不填时自动使用本机 `relay-peers/` 注册表里其它桥 bot 的名称。`secretFile` 可选，默认 `<根目录>/relay.secret`（多机部署时复制同一个 secret）。
 - **多 bot / profile**：默认 profile 使用 `~/.lark-dsh-bridge/`；其它 bot 使用 `~/.lark-dsh-bridge/profiles/<name>/`（独立 config、会话、群访客开关、日志、dsh-home）。启动时用 `--profile <name>`（或环境变量 `LARK_BRIDGE_PROFILE`）选择；`default` 保持现有状态目录不动。
 
 ## 运行
@@ -163,4 +172,6 @@ npm test
 | `~/.lark-dsh-bridge/bridge.lock` | 单实例锁（运行中） |
 | `~/.lark-dsh-bridge/active-runs.json` | 运行中任务记录（重启清理用） |
 | `~/.lark-dsh-bridge/media/` | 入站附件下载目录（按 TTL 清理） |
+| `~/.lark-dsh-bridge/relay.secret` | bot 间协作共享密钥（600，自动生成） |
+| `~/.lark-dsh-bridge/relay-peers/` | 本机各桥 profile 注册的 bot 名称（用于自动发现） |
 | `~/.lark-dsh-bridge/profiles/<name>/` | 其它 bot profile 的状态目录，结构同上 |

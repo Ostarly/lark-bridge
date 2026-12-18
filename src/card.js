@@ -6,15 +6,17 @@ const TOOL_RESULT_SUMMARY_LIMIT = 300;
 
 export const CARD_TEXT_LIMIT = 12000;
 
-export function createRunState({ cwd, model, subtitle, guest = false, pricing, stopId } = {}) {
+export function createRunState({ cwd, model, subtitle, guest = false, peer = false, pricing, stopId } = {}) {
   return {
     cwd,
     model,
     subtitle,
     guest,
+    peer,
     pricing,
     stopId,
     approvalPending: null,
+    peerPending: null, // 等待其它 bot 回复时的名字列表
     sessionId: undefined,
     phase: 'starting', // starting | thinking | tool_running | generating
     thinking: [],
@@ -250,6 +252,9 @@ function statusOf(state) {
   if (state.approvalPending) {
     return { text: '等待本人授权', template: 'orange', icon: 'time_outlined', iconColor: 'orange', tagColor: 'orange' };
   }
+  if (state.peerPending) {
+    return { text: '等待 bot 协作', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
+  }
   if (state.phase === 'tool_running') {
     return { text: '正在调用工具', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
   }
@@ -281,6 +286,15 @@ function cardHeader(state) {
               tag: 'text_tag',
               text: { tag: 'plain_text', content: '访客只读' },
               color: 'orange',
+            },
+          ]
+        : []),
+      ...(state.peer
+        ? [
+            {
+              tag: 'text_tag',
+              text: { tag: 'plain_text', content: '协作' },
+              color: 'blue',
             },
           ]
         : []),
@@ -396,6 +410,7 @@ function placeholder(state) {
   if (state.terminal === 'timeout') return `⏱ ${state.timeoutText || '已超时'}`;
   if (state.terminal === 'interrupted') return '_⏹ 任务已中止_';
   if (state.stopping) return '⏹ 正在停止…';
+  if (state.peerPending) return '🤝 等待其他 bot 回复…';
   if (state.phase === 'tool_running') return '🧰 正在调用工具…';
   if (state.phase === 'generating') return '✍️ 正在生成…';
   if (state.phase === 'thinking') return '🧠 正在思考…';
@@ -432,6 +447,9 @@ export function renderCard(state) {
         }`,
       ),
     );
+  }
+  if (running && state.peerPending?.length) {
+    body.push(note(`🤝 等待 bot 协作：${truncate(state.peerPending.join('、'), 200)}`));
   }
 
   const hasText = state.blocks.some((b) => b.kind === 'text' && b.content.trim());

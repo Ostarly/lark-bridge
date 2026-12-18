@@ -5,13 +5,14 @@ import { AccessStore } from './access.js';
 import { ActiveRunStore } from './active-runs.js';
 import { ApprovalManager } from './approvals.js';
 import { createBridge } from './bridge.js';
-import { loadConfig } from './config.js';
+import { expandHome, loadConfig } from './config.js';
 import { prepareDshHome, resolveDsh } from './dsh.js';
 import { startGuardServer } from './guard-server.js';
 import { InstanceLock } from './lock.js';
 import { cleanupOldMedia } from './media.js';
 import { errorMessage, initLog, log } from './log.js';
 import { fetchModelPricing } from './pricing.js';
+import { ensureRelaySecret } from './relay.js';
 import { resolveProfile } from './profiles.js';
 import { SessionStore } from './sessions.js';
 
@@ -59,6 +60,17 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
     initLog(join(stateDir, 'logs'));
     const cleanedMedia = cleanupOldMedia(join(stateDir, 'media'), config.attachments.ttlDays);
     if (cleanedMedia > 0) log.info('清理过期附件目录', { count: cleanedMedia });
+    let relaySecret = null;
+    if (config.relay?.enabled) {
+      const secretFile = config.relay.secretFile
+        ? expandHome(config.relay.secretFile)
+        : join(profileInfo.rootDir, 'relay.secret');
+      try {
+        relaySecret = ensureRelaySecret(secretFile, { log });
+      } catch (err) {
+        log.warn('初始化 bot 协作密钥失败，协作功能已禁用', { error: errorMessage(err) });
+      }
+    }
     const dsh = resolveDsh(config, stateDir);
     prepareDshHome(dsh);
 
@@ -71,6 +83,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       permissionMode: config.permissionMode,
       model: `${dsh.provider}/${dsh.model}`,
       timeouts: config.timeouts,
+      relay: Boolean(relaySecret),
     });
 
     const pricing = await fetchModelPricing({
@@ -98,6 +111,13 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
         dmMode: 'open',
         requireMention: true,
         respondToMentionAll: false,
+        botLoopGuard: {
+          enabled: true,
+          windowMs: 60_000,
+          maxBotMentions: 30,
+          scope: 'chat+sender',
+          onTrip: 'reject',
+        },
       },
       safety: { chatQueue: { enabled: false } },
       resolveSenderNames: true,
@@ -126,6 +146,8 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       timeouts: config.timeouts,
       profile: profileInfo.name,
       stateDir,
+      relaySecret: relaySecret ?? null,
+      rootDir: profileInfo.rootDir,
     });
     await bridge.init();
     if (process.env.LARK_DSH_DEBUG === '1') {
@@ -151,6 +173,12 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       profile: profileInfo.name,
       bot: channel.botIdentity?.name ?? '未知',
     });
+
+    try {
+      await bridge.registerRelayPeer?.();
+    } catch (err) {
+      log.warn('注册 relay peer 失败', { error: errorMessage(err) });
+    }
 
     try {
       await bridge.recoverActiveRuns(staleRuns);

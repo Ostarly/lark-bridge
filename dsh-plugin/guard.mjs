@@ -1,4 +1,5 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { request as httpRequest } from 'node:http';
 
 export const name = 'lark-dsh-guard';
 export const inject = ['tools'];
@@ -15,6 +16,55 @@ const APPROVAL_TOOLS = new Set(['read', 'read_image', 'glob', 'grep']);
 
 function role() {
   return process.env.LARK_DSH_GUARD_ROLE;
+}
+
+function postLong(path, payload, signal) {
+  const base = process.env.LARK_DSH_GUARD_URL;
+  const token = process.env.LARK_DSH_GUARD_TOKEN;
+  if (!base || !token) return Promise.reject(new Error('guard 未配置'));
+  const url = new URL(base);
+  const body = JSON.stringify({ token, ...payload });
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: url.hostname,
+        port: url.port || 80,
+        path,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+        },
+      },
+      (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          data += chunk;
+        });
+        res.on('end', () => {
+          try {
+            if (res.statusCode && res.statusCode >= 400) {
+              reject(new Error(`guard HTTP ${res.statusCode}`));
+            } else {
+              resolve(data ? JSON.parse(data) : {});
+            }
+          } catch (err) {
+            reject(err);
+          }
+        });
+      },
+    );
+    req.on('error', reject);
+    if (signal) {
+      if (signal.aborted) {
+        req.destroy(new Error('aborted'));
+        return;
+      }
+      signal.addEventListener('abort', () => req.destroy(new Error('aborted')), { once: true });
+    }
+    req.end(body);
+  });
 }
 
 async function post(path, payload, signal) {
@@ -126,6 +176,76 @@ export function apply(ctx) {
           return `已发送 ${count} 项${extra}`;
         } catch (err) {
           return `发送失败：${err.message}`;
+        }
+      },
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'list_peers',
+      description:
+        '列出本群可协作的其它 bot 名称（仅本人发起的任务可用）。需要其它 bot 验证或分担工作时，先用它确认名字，再调用 ask_peer。',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value) }],
+      },
+      async execute(_args, exec) {
+        try {
+          const r = await post('/peers', {}, exec.signal);
+          if (!r.ok) return `获取可协作 bot 失败：${r.error || '未知错误'}`;
+          const names = (Array.isArray(r.peers) ? r.peers : [])
+            .map((item) => item?.name)
+            .filter(Boolean);
+          return names.length ? names.join('\n') : '本群没有可协作的 bot。';
+        } catch (err) {
+          return `获取可协作 bot 失败：${err.message}`;
+        }
+      },
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'ask_peer',
+      description:
+        '向一个或多个其它 bot 请求协作并等待回答（仅本人发起的任务可用）。asks 为 { peer, message } 列表，可并行分发多个任务；peer 必须来自 list_peers / 群内可协作 bot 列表，message 简洁（约 1500 字以内）。',
+      parameters: {
+        asks: {
+          type: 'array',
+          required: true,
+          description: '要请求的协作任务列表',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              peer: { type: 'string', required: true, description: '目标 bot 名称' },
+              message: { type: 'string', required: true, description: '要对方验证或处理的任务' },
+            },
+          },
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value) }],
+      },
+      async execute(args, exec) {
+        try {
+          const r = await postLong('/relay/ask', { asks: args.asks }, exec.signal);
+          const list = Array.isArray(r.results) ? r.results : [];
+          if (list.length > 0) {
+            return list
+              .map((item) =>
+                item.ok
+                  ? `【${item.peer}】\n${item.answer || '（没有返回内容）'}`
+                  : `【${item.peer}】失败：${item.error || '未知错误'}`,
+              )
+              .join('\n\n');
+          }
+          return `协作请求失败：${r.error || '未知错误'}`;
+        } catch (err) {
+          return `协作请求失败：${err.message}`;
         }
       },
     }),

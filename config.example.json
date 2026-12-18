@@ -26,5 +26,12 @@
   },
   "notify": {
     "groupOnFinish": "all"
+  },
+  "relay": {
+    "enabled": true,
+    "timeoutMs": 300000,
+    "maxDepth": 2,
+    "maxResponseChars": 12000,
+    "maxTaskChars": 1500
   }
 }

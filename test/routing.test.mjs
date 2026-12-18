@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildScope, buildSendOpts, canStopRun } from '../src/routing.js';
+import { buildPeerScope, buildScope, buildSendOpts, canStopRun, isBotSender } from '../src/routing.js';
 
 test('私聊：不开启话题回复，scope 为 chatId', () => {
   const msg = { chatId: 'oc_dm', chatType: 'p2p', messageId: 'om_dm1', senderId: 'ou_owner' };
@@ -64,4 +64,21 @@ test('停止按钮权限：本人或任务发起人', () => {
   assert.equal(canStopRun(guestRun, 'ou_owner', 'ou_owner'), true);
   assert.equal(canStopRun(guestRun, 'ou_other', 'ou_owner'), false);
   assert.equal(canStopRun(guestRun, '', 'ou_owner'), false);
+});
+
+test('bot 协作 scope 与 bot sender 识别', () => {
+  const msg = {
+    chatType: 'group',
+    chatId: 'oc_1',
+    rootId: 'om_root',
+    threadId: 'omt_1',
+    messageId: 'om_2',
+    senderId: 'ou_bot2',
+  };
+  assert.equal(buildPeerScope(msg), 'oc_1:om_root:peer:ou_bot2');
+  assert.equal(buildPeerScope({ ...msg, rootId: undefined }), 'oc_1:omt_1:peer:ou_bot2');
+  assert.equal(isBotSender({ senderIsBot: true }), true);
+  assert.equal(isBotSender({ senderType: 'bot' }), true);
+  assert.equal(isBotSender({ senderType: 'app' }), true);
+  assert.equal(isBotSender({ senderType: 'user', senderIsBot: false }), false);
 });

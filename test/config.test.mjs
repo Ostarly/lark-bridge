@@ -95,3 +95,55 @@ test('loadConfig：attachments / notify 默认值与显式值', () => {
     if (prevSecret !== undefined) process.env.LARK_DSH_APP_SECRET = prevSecret;
   }
 });
+
+test('loadConfig：relay 默认值与显式值', () => {
+  const prevConfig = process.env.LARK_DSH_BRIDGE_CONFIG;
+  const prevApp = process.env.LARK_DSH_APP_ID;
+  const prevSecret = process.env.LARK_DSH_APP_SECRET;
+  delete process.env.LARK_DSH_BRIDGE_CONFIG;
+  delete process.env.LARK_DSH_APP_ID;
+  delete process.env.LARK_DSH_APP_SECRET;
+  const dirs = [];
+  try {
+    let dir = withConfig({});
+    dirs.push(dir);
+    let cfg = loadConfig(dir);
+    assert.deepEqual(cfg.relay, {
+      enabled: true,
+      secretFile: undefined,
+      peers: undefined,
+      timeoutMs: 300000,
+      maxDepth: 2,
+      maxResponseChars: 12000,
+      maxTaskChars: 1500,
+    });
+
+    dir = withConfig({
+      relay: {
+        enabled: false,
+        secretFile: '~/relay.secret',
+        peers: [' bot2 ', 'bot2', '*', 'bot3'],
+        timeoutMs: 60000,
+        maxDepth: 3,
+        maxResponseChars: 5000,
+        maxTaskChars: 1200,
+      },
+    });
+    dirs.push(dir);
+    cfg = loadConfig(dir);
+    assert.deepEqual(cfg.relay, {
+      enabled: false,
+      secretFile: '~/relay.secret',
+      peers: ['bot2', '*', 'bot3'],
+      timeoutMs: 60000,
+      maxDepth: 3,
+      maxResponseChars: 5000,
+      maxTaskChars: 1200,
+    });
+  } finally {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+    if (prevConfig !== undefined) process.env.LARK_DSH_BRIDGE_CONFIG = prevConfig;
+    if (prevApp !== undefined) process.env.LARK_DSH_APP_ID = prevApp;
+    if (prevSecret !== undefined) process.env.LARK_DSH_APP_SECRET = prevSecret;
+  }
+});

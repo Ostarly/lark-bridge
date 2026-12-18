@@ -77,6 +77,33 @@ export function loadConfig(stateDir) {
     ? notifyRaw.groupOnFinish
     : 'all';
 
+  const relayRaw = raw.relay && typeof raw.relay === 'object' ? raw.relay : {};
+  const positiveNumber = (value, fallback) => {
+    if (value === undefined || value === null || value === '') return fallback;
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
+  const relay = {
+    enabled: relayRaw.enabled !== false,
+    secretFile:
+      typeof relayRaw.secretFile === 'string' && relayRaw.secretFile.trim()
+        ? relayRaw.secretFile.trim()
+        : undefined,
+    peers: Array.isArray(relayRaw.peers)
+      ? [
+          ...new Set(
+            relayRaw.peers
+              .map((item) => (typeof item === 'string' ? item.trim() : ''))
+              .filter(Boolean),
+          ),
+        ]
+      : undefined,
+    timeoutMs: positiveNumber(relayRaw.timeoutMs, 300_000),
+    maxDepth: positiveInt(relayRaw.maxDepth, 2),
+    maxResponseChars: positiveInt(relayRaw.maxResponseChars, 12_000),
+    maxTaskChars: positiveInt(relayRaw.maxTaskChars, 1_500),
+  };
+
   return {
     path: configPath,
     appId,
@@ -92,6 +119,7 @@ export function loadConfig(stateDir) {
     guest,
     attachments,
     notify: { groupOnFinish },
+    relay,
     dsh: raw.dsh && typeof raw.dsh === 'object' ? raw.dsh : {},
     timeouts: normalizeTimeouts(raw.timeouts),
   };
