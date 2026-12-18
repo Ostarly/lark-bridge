@@ -112,9 +112,8 @@ export function createClaudeTranslator() {
     if (evt.type === 'result') {
       if (evt.session_id) out.push({ type: 'session', sessionId: evt.session_id });
       out.push({ type: 'status', phase: 'step_end', usage: usageFrom(evt) });
-      if (Number.isFinite(Number(evt.total_cost_usd))) {
-        out.push({ type: 'cost', usd: Number(evt.total_cost_usd) });
-      }
+      // Claude Code 的 total_cost_usd 对非 Anthropic 模型会按 Opus 档兜底计价；
+      // 费用统一改用 Magpie /v1/models 单价 × token usage（与 DSH 同一口径）。
       if (evt.is_error) {
         out.push({
           type: 'final',

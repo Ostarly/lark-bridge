@@ -116,7 +116,7 @@ node bin/lark-bridge run --profile claude
 - 本人：使用用户的 `~/.claude` 配置与 skills/plugins，`--permission-mode bypassPermissions`；通过桥 MCP 额外获得 `send_attachment` / `list_peers` / `ask_peer` / `feishu_*` / `read_file` 等工具。
 - 访客：`CLAUDE_CONFIG_DIR` 指向 profile 下的干净 `claude-guest/`（不含用户 skills/plugins/CLAUDE.md），settings 仅包含我们的 PreToolUse hook；工具白名单为 `Read,Glob,Grep,WebSearch,WebFetch,TodoWrite,Skill`，Bash/Write/Edit 等不存在且会被 hook 拒绝。访客进程跑在 `guest-cwd/`，读取本人目录须用绝对路径并经过授权。
 - 访客认证：桥会读取 `~/.claude/settings.json` 的 `env`（如 `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL`）传给访客进程。若你的 Claude 只把登录态放在 Keychain、没有任何 env，访客 Claude 可能无法认证，需要改用 env token 方式。
-- 会话用 `--resume <sessionId>` 恢复；Claude 的 stream-json 带逐 token 文本增量，卡片正文实时流式；费用使用 Claude 返回的 `total_cost_usd`。
+- 会话用 `--resume <sessionId>` 恢复；Claude 的 stream-json 带逐 token 文本增量，卡片正文实时流式；费用由桥用 Magpie `/v1/models` 单价 × token usage 计算（与 DSH 同口径，不采用 Claude Code 对非 Anthropic 模型按 Opus 档兜底的 `total_cost_usd`）。
 - 钩子超时 300s、MCP 工具超时 600s，足够等待本人授权和 P4 `ask_peer`。
 
 **Codex profile**
@@ -147,6 +147,22 @@ Claude/Codex owner 和访客都由同一个 stdio MCP server 提供工具：
 - 只读：`read_file`、`glob`、`grep`、`feishu_read_doc`、`feishu_search_messages`。
 - 仅本人：`send_attachment`、`list_peers`、`ask_peer`。
 - 访客的本地文件读取、飞书文档、飞书消息都会调用同一个 guard 授权链路；DSH 继续使用原来的 guard 插件 + 同名工具。
+
+## Bot 间协作（P4）
+
+默认开启。本机多个桥 profile 共用 `relay.secret` 和 `relay-peers/`，同一群里的 bot 可以通过 `list_peers` / `ask_peer`（Claude/Codex 走桥 MCP）互相派任务，请求和回复以 @ 对方 bot 的文本消息在同一个话题里完成。
+
+- **飞书前置**：两个应用都需要发布 `im:message.group_at_msg.include_bot:readonly`（接收其它 bot @ 本 bot 的消息）和 `im:chat:read`（列群内 bot）；目标 bot 所在群还需要本人 `@目标bot /allow group`。发起方本人任务不需要本群开启。
+- **签名**：请求/回复正文末尾附 HMAC 签名和元数据（发送方、token、过期时间、协作链、正文 hash）。签名用不可见的 Unicode tag 字符编码，聊天界面不显示，也不会进入 agent prompt 或卡片；接收端验签后剥离。旧的可见签名仍可解析，但新消息统一发隐藏格式——**参与协作的 bot 需要升级到同一版本**。
+- **调用方式**：本人可在 DSH 的工具里使用 bridge 插件，在 Claude/Codex 里使用桥 MCP，或 shell 运行 `lark-bridge relay ask --to <bot 名> --message "..."`；`lark-bridge relay peers` 查看可协作列表。Claude/Codex 优先用 MCP 工具，Bash 工具有 120 秒超时。
+- **方向与权限**：两边 bot 都在同一群且都有 `include_bot` 后，双向都可协作；但每次都要以目标 bot 所在群已 `/allow group` 为前提。`/revoke group` 可关闭访客使用。
+- 协作请求是本人会话的延伸，不会递归超过两层；每个协作任务的卡片会带「协作」标签。
+
+## Linear 连接器（P5）
+
+在 profile 的 `config.json` 配置 `linear`（`team` / `project`，或对应 ID），API key 放在 `~/.lark-dsh-bridge/linear.secret`（600）或环境变量 `LINEAR_API_KEY`，不写进仓库。每个 bot 使用自己的 Project；本人任务创建 issue，协作子任务挂在父 issue 下，Linear 只单向同步、不把评论写回飞书。
+
+`lark-bridge linear discover` 可列出可用的 team/project；`lark-bridge linear test` 测连通性。未终态 issue 存在 `linear-pending.json`，桥重启后会对账；卡片和写入 Linear 的 footer 费用同样来自 Magpie / provider 单价。
 
 ## 常驻运行（macOS launchd）
 
@@ -205,7 +221,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 - **副标题**：仅群聊展示（当前群名称）；私聊不展示。
 - **正文**：流式展示当前 agent 的回复内容（DSH 按提交的消息块，Claude 逐 token 增量，Codex 按 agent 消息刷新）。
 - **底部折叠栏**：`本轮执行详情 · N 步`，汇总本轮全部工具调用（状态图标 + 工具名 + 输入摘要 + 结果摘要）。
-- **费用**：底部显示 `💰 本次费用：$x.xxxxxx`（USD）。DSH 用 step usage（未缓存输入 / 输出 / 缓存读 / 缓存写 token）累加乘以 Magpie 网关 `/v1/models` 的模型单价；Claude 用 CLI 返回的 `total_cost_usd`；Codex 用 `turn.completed` 的 token usage 乘以用户 provider 网关 `/models` 的模型单价。取不到时显示“暂不可用”或不显示。
+- **费用**：底部显示 `💰 本次费用：$x.xxxxxx`（USD）。DSH 用 step usage（未缓存输入 / 输出 / 缓存读 / 缓存写 token）累加乘以 Magpie 网关 `/v1/models` 的模型单价；Claude 用 `result` 的 token usage 乘以 Magpie 网关 `/v1/models` 的模型单价（查价时去掉 `[1m]` 这类上下文后缀，忽略 Claude Code 的 `total_cost_usd`）；Codex 用 `turn.completed` 的 token usage 乘以用户 provider 网关 `/models` 的模型单价。取不到时显示“暂不可用”或不显示。
 - **停止按钮**：运行中卡片最底部有「停止」按钮；点击后终止当前任务（同时清空该会话排队消息），卡片同步变为“任务已中止”（进程退出前显示“正在停止”，关停时的错误事件不会显示为出错）。只有本人或任务发起人（访客）可以点击。
 
 刷新时机：DSH 的 headless `--json` 事件（步骤/思考/工具/文本/最终）；Claude 的 stream-json（含部分文本增量）；Codex 的 `exec --json`（thread/turn/item 事件）。DSH/Codex 的自动化协议只在消息块完成时暴露文本，所以不是逐字打字机；Claude 有逐 token 文本增量。

@@ -1,3 +1,4 @@
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createLarkChannel } from '@larksuite/channel';
@@ -110,8 +111,18 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
         model: agent.model,
         log,
       });
+    } else if (agent.type === 'claude') {
+      // Claude CLI 的 total_cost_usd 会按 Anthropic/Opus 档兜底；改用 Magpie 网关单价。
+      // 模型名可能带上下文后缀（如 nag-lumosolo/deepseek-flash[1m]），查价时去掉。
+      const pricingModel = String(agent.model).replace(/\[[^\]]+\]$/, '');
+      pricing = await fetchModelPricing({
+        dshHome: join(homedir(), '.dsh'),
+        provider: config.dsh?.provider || 'magpie',
+        model: pricingModel,
+        log,
+      });
     }
-    if (agent.type === 'dsh' || agent.type === 'codex') {
+    if (agent.type === 'dsh' || agent.type === 'codex' || agent.type === 'claude') {
       if (pricing) log.info('模型单价已加载', { model: agent.modelLabel, ...pricing });
       else log.warn('未获取到模型单价，卡片将显示暂不可用', { model: agent.modelLabel });
     }
@@ -162,7 +173,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       access,
       approvals,
       guardUrl: guard.url,
-      pricing: agent.type === 'dsh' || agent.type === 'codex' ? (pricing ?? null) : undefined,
+      pricing: pricing ?? null,
       activeRuns,
       timeouts: config.timeouts,
       profile: profileInfo.name,

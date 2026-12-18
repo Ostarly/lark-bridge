@@ -205,7 +205,7 @@ test('bot1 发起协作：真实 Guard API → 请求消息 → 收到 bot2 回�
   try {
     channel.onOutbound = async ({ input, opts }) => {
       const text = input?.text;
-      if (typeof text !== 'string' || !text.includes('⟦lb-relay:v1:')) return;
+      if (typeof text !== 'string') return;
       if (!opts?.mentions?.some((item) => item.openId === 'ou_b2')) return;
       const parsed = parseRelayMessage(SECRET, text);
       if (!parsed || parsed.meta.type !== 'request') return;
@@ -262,7 +262,9 @@ test('bot1 发起协作：真实 Guard API → 请求消息 → 收到 bot2 回�
     await channel.waitForStreams(1);
     await channel.waitForSends(2);
 
-    const requestSend = channel.sent.find((item) => item.input?.text?.includes('⟦lb-relay:v1:'));
+    const requestSend = channel.sent.find(
+      (item) => parseRelayMessage(SECRET, item.input?.text ?? '')?.meta.type === 'request',
+    );
     assert.ok(requestSend);
     assert.deepEqual(requestSend.opts.mentions, [{ openId: 'ou_b2', name: 'bot2' }]);
     const parsed = parseRelayMessage(SECRET, requestSend.input.text);
@@ -359,7 +361,9 @@ test('bot2 处理协作请求：独立会话、协作卡片、@ 回请求方 bot
     await channel.waitForSends(1);
     // 等 sendRelayReply 在 stream 结束后发出。
     await new Promise((resolve) => setTimeout(resolve, 50));
-    const replySend = channel.sent.find((item) => item.input?.text?.includes('⟦lb-relay:v1:'));
+    const replySend = channel.sent.find(
+      (item) => parseRelayMessage(SECRET, item.input?.text ?? '')?.meta.type === 'reply',
+    );
     assert.ok(replySend, '应发出协作回复');
     assert.equal(replySend.opts.replyTo, 'om_peer');
     assert.equal(replySend.opts.replyInThread, true);
@@ -422,7 +426,7 @@ test('bridge + agent runtime：Claude 标签/费用、guest 沙盒目录与角�
       opts.onEvent({ type: 'session', sessionId: `sess-${calls.length}` });
       opts.onEvent({ type: 'status', phase: 'turn_start' });
       opts.onEvent({ type: 'text', text: 'hello' });
-      opts.onEvent({ type: 'cost', usd: 0.0123 });
+      opts.onEvent({ type: 'status', phase: 'step_end', usage: { inputTokens: 1000, outputTokens: 500 } });
       opts.onEvent({
         type: 'final',
         sessionId: `sess-${calls.length}`,
@@ -440,7 +444,7 @@ test('bridge + agent runtime：Claude 标签/费用、guest 沙盒目录与角�
     access,
     approvals,
     guardUrl: 'http://127.0.0.1:1',
-    pricing: undefined,
+    pricing: { currency: 'USD', prompt: 1e-6, completion: 2e-6, cacheRead: 0, cacheWrite: 1e-6 },
     rootDir: dir,
     stateDir: dir,
     timeouts: config.timeouts,
@@ -470,7 +474,7 @@ test('bridge + agent runtime：Claude 标签/费用、guest 沙盒目录与角�
     assert.equal(calls[0].guard.role, 'owner');
     const ownerCard = JSON.stringify(channel.cards.at(-1).card);
     assert.ok(ownerCard.includes('Claude · 已完成'));
-    assert.ok(ownerCard.includes('$0.012300'));
+    assert.ok(ownerCard.includes('$0.002000'));
 
     channel.handlers.message({
       messageId: 'om_guest',

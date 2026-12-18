@@ -33,7 +33,7 @@ test('Claude stream-json 事件翻译：session/partial text/tool/usage/cost/fin
   assert.equal(textEvents[0].append, true);
   assert.ok(events.some((e) => e.type === 'tool_call' && e.callId === 'c1' && e.tool === 'Read'));
   assert.ok(events.some((e) => e.type === 'tool_result' && e.callId === 'c1' && e.result.includes('A')));
-  assert.ok(events.some((e) => e.type === 'cost' && e.usd === 0.0012));
+  assert.equal(events.some((e) => e.type === 'cost'), false);
   const usage = events.find((e) => e.type === 'status' && e.phase === 'step_end').usage;
   assert.deepEqual(usage, { inputTokens: 10, outputTokens: 3, cacheReadTokens: 2, cacheWriteTokens: 1, reasoningTokens: 0 });
   const final = events.find((e) => e.type === 'final');

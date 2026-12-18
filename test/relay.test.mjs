@@ -6,9 +6,11 @@ import test from 'node:test';
 import {
   chunkRelayBody,
   ensureRelaySecret,
+  hashRelayBody,
   makeRelayMessage,
   normalizeRelayBody,
   parseRelayMessage,
+  signRelayMeta,
   validateRelayRequest,
 } from '../src/relay.js';
 
@@ -28,7 +30,8 @@ test('relay：正文归一化、签名与验签', () => {
   const body = '帮我看  a   b\t\tc\n\n第二行';
   const made = makeRelayMessage(SECRET, BASE_META, body);
   assert.ok(made.text.endsWith(made.marker));
-  assert.ok(made.text.includes('\n\n⟦lb-relay:v1:'));
+  assert.ok(!made.text.includes('⟦lb-relay:v1:'));
+  assert.ok([...made.text].some((ch) => ch.codePointAt(0) === 0xe0001));
 
   const parsed = parseRelayMessage(SECRET, `${made.text}  `);
   assert.equal(parsed.meta.type, 'request');
@@ -46,6 +49,15 @@ test('relay：正文归一化、签名与验签', () => {
   assert.equal(parseRelayMessage(SECRET, `${made.marker}\nbody`), null);
   // 没有 marker
   assert.equal(parseRelayMessage(SECRET, 'hello'), null);
+
+  // 模拟接收端 SDK 的空格折叠/trim 后仍能验签
+  const sdkNormalized = made.text.replace(/[ \t]{2,}/g, ' ').trim();
+  assert.equal(parseRelayMessage(SECRET, sdkNormalized).meta.token, BASE_META.token);
+
+  // 旧的可见 marker 仍可解析（升级过渡期）
+  const fullMeta = { ...BASE_META, bodyHash: hashRelayBody(body) };
+  const visible = `${body}\n\n⟦lb-relay:v1:${signRelayMeta(SECRET, fullMeta)}⟧`;
+  assert.equal(parseRelayMessage(SECRET, visible).body, normalizeRelayBody(body));
 });
 
 test('relay：validateRelayRequest 形状/过期/链/深度/来源校验', () => {
