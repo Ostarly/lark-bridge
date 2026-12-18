@@ -161,6 +161,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 |---|---|
 | `/new` | 清空当前会话上下文（工作目录不变） |
 | `/status` | 查看会话、目录、角色、运行状态 |
+| `/model`（仅本人） | 发一张模型选择卡片，点按钮切换当前会话的模型（仅 Claude profile，选项来自 `~/.claude/settings.json` 的 `modelPicker.options`；只对当前会话生效，`/status` 可看到当前模型） |
 | `/stop` | 停止当前 scope 正在运行的任务，并清空排队消息 |
 | `/help` | 帮助 |
 | `/cd <路径>`（仅本人） | 切换工作目录并重置会话 |

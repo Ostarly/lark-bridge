@@ -39,12 +39,13 @@ function helpMd(label = 'DSH') {
     '- `/approve <编号> [round]`：允许一次 / 本轮允许（授权卡按钮之外的后备方式）',
     '- `/deny <编号> [round]`：拒绝本次 / 本轮拒绝（授权卡按钮之外的后备方式）',
     '- `/linear <标题> <任务内容>`：在当前 bot 的 Linear Project 建一个 Todo 任务（不执行 agent；标题含空格时用引号或写成 `标题 | 内容`；内容换行、`;` 或 ` / ` 分隔时会自动建子任务）',
+    '- `/model`：发一张模型选择卡片，点按钮切换当前会话使用的模型',
     '',
     `直接发消息即可与 ${label} 对话；群聊里需要 @我；授权卡发到本人私聊。`,
   ].join('\n');
 }
 
-const OWNER_COMMANDS = new Set(['cd', 'allow', 'revoke', 'approve', 'deny', 'linear']);
+const OWNER_COMMANDS = new Set(['cd', 'allow', 'revoke', 'approve', 'deny', 'linear', 'model']);
 
 function splitLinearSubtasks(content) {
   const source = String(content ?? '').trim();
@@ -310,6 +311,46 @@ export function createBridge({
 
   async function reply(ctx, markdown) {
     await channel.send(ctx.chatId, { markdown }, ctx.sendOpts);
+  }
+
+  function modelChoices() {
+    const list = typeof runtime.listModels === 'function' ? runtime.listModels() : [];
+    const out = list.map((item) => ({ model: item.model, label: item.label || item.model }));
+    if (runtime.modelLabel && runtime.modelLabel !== 'default' && !out.some((item) => item.model === runtime.modelLabel)) {
+      out.unshift({ model: runtime.modelLabel, label: runtime.modelLabel });
+    }
+    return out;
+  }
+
+  function buildModelCard({ scope, currentModel }) {
+    const current = currentModel || runtime.modelLabel;
+    const elements = [
+      {
+        tag: 'markdown',
+        content: `**当前模型**：\`${current}\`\n点下面按钮切换，只对当前会话生效。`,
+      },
+    ];
+    for (const item of modelChoices()) {
+      const active = item.model === current;
+      elements.push({
+        tag: 'button',
+        text: { tag: 'plain_text', content: `${active ? '✓ ' : ''}${item.label}` },
+        type: active ? 'primary' : 'default',
+        behaviors: [
+          { type: 'callback', value: { cmd: 'lark_dsh_model', model: item.model, scope } },
+        ],
+      });
+    }
+    return {
+      schema: '2.0',
+      header: {
+        template: 'blue',
+        icon: { tag: 'standard_icon', token: 'time_outlined', color: 'blue' },
+        title: { tag: 'plain_text', content: '🧠 切换模型' },
+      },
+      config: { streaming_mode: false, summary: { content: '切换模型' } },
+      body: { elements },
+    };
   }
 
   function stopActiveRun(active) {
@@ -932,6 +973,26 @@ export function createBridge({
             log.info('卡片按钮请求停止', { scope: run.scope, role: run.role });
             return { toast: { type: 'success', content: '正在停止…' } };
           }
+          if (value.cmd === 'lark_dsh_model') {
+            if (evt.operator?.openId !== ownerId) {
+              return { toast: { type: 'error', content: '只有本人可以切换模型' } };
+            }
+            const model = String(value.model || '');
+            const scope = String(value.scope || '');
+            if (scope !== evt.chatId && !scope.startsWith(`${evt.chatId}:`)) {
+              return { toast: { type: 'error', content: '会话不匹配，请重新发 /model' } };
+            }
+            const choice = modelChoices().find((item) => item.model === model);
+            if (!choice) return { toast: { type: 'error', content: '未知模型' } };
+            store.patch(scope, { model });
+            try {
+              await channel.updateCard(evt.messageId, buildModelCard({ scope, currentModel: model }));
+            } catch (err) {
+              log.warn('更新模型卡片失败', { error: errorMessage(err) });
+            }
+            log.info('切换模型', { scope, model });
+            return { toast: { type: 'success', content: `已切换到 ${choice.label}` } };
+          }
           if (value.cmd !== 'lark_dsh_approval') return;
           const res = approvals.decide(
             String(value.id || ''),
@@ -1046,7 +1107,7 @@ export function createBridge({
           `- 会话：${sessionMatches ? `\`${saved.sessionId}\`` : '新会话（下一条消息创建）'}`,
           `- 工作目录：\`${cwd}\``,
           `- Agent：\`${runtime.label}\``,
-          `- 模型：\`${runtime.modelLabel}\``,
+          `- 模型：\`${saved.model || runtime.modelLabel}\`${saved.model ? `（默认 \`${runtime.modelLabel}\`）` : ''}`,
           `- 权限：\`${ctx.isOwner ? runtime.ownerPermissionLabel || config.permissionMode : 'read-only'}\``,
           `- 超时：空闲 ${timeoutCfg.idleMinutes} 分钟 / 整轮 ${timeoutCfg.maxTurnMinutes} 分钟（0 = 关闭）`,
         ];
@@ -1056,6 +1117,20 @@ export function createBridge({
         lines.push(`- 运行中：${st.active || st.prepQueue.length > 0 ? '是' : '否'}`);
         lines.push(`- 排队消息：${st.queue.length + st.prepQueue.length}`);
         await reply(ctx, lines.join('\n'));
+        return true;
+      }
+      case 'model': {
+        if (!runtime.supportsModelSwitch) {
+          await reply(ctx, `当前 agent（${runtime.label}）不支持在会话里切换模型。`);
+          return true;
+        }
+        if (modelChoices().length === 0) {
+          await reply(ctx, '没有找到可选的模型列表（检查 Claude 设置里的 modelPicker）。');
+          return true;
+        }
+        const saved = store.get(ctx.scope) ?? {};
+        const card = buildModelCard({ scope: ctx.scope, currentModel: saved.model || runtime.modelLabel });
+        await channel.send(ctx.chatId, { card }, ctx.sendOpts);
         return true;
       }
       case 'new':
@@ -1374,11 +1449,12 @@ export function createBridge({
     const resumeSession =
       saved.sessionId && (saved.agentType || 'dsh') === runtime.type ? saved.sessionId : undefined;
     const agentCwd = ctx.guest && runtime.guestCwd ? runtime.guestCwd : cwd;
+    const scopeModel = ctx.isOwner && typeof saved.model === 'string' && saved.model ? saved.model : undefined;
     const subtitle = await subtitleFor(ctx);
     const stopId = randomBytes(8).toString('hex');
     const state = createRunState({
       cwd,
-      model: runtime.modelLabel,
+      model: scopeModel || runtime.modelLabel,
       subtitle,
       guest: ctx.guest,
       peer: Boolean(ctx.peer),
@@ -1512,6 +1588,7 @@ export function createBridge({
                   cwd: agentCwd,
                   sessionId: resumeSession,
                   role: runCtx.role,
+                  model: scopeModel,
                   permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
                   approvalPolicy: ctx.isOwner ? undefined : 'never',
                   guard: { role: runCtx.role, url: guardUrl, token },
