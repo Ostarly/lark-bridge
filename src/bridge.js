@@ -37,7 +37,7 @@ function helpMd(label = 'DSH') {
     '- `/allow group`：开启本群访客只读使用',
     '- `/revoke group`：关闭本群访客只读使用',
     '- `/approve <编号> [round]`：允许一次 / 本轮允许（授权卡按钮之外的后备方式）',
-    '- `/deny <编号>`：拒绝',
+    '- `/deny <编号> [round]`：拒绝本次 / 本轮拒绝（授权卡按钮之外的后备方式）',
     '',
     `直接发消息即可与 ${label} 对话；群聊里需要 @我；授权卡发到本人私聊。`,
   ].join('\n');
@@ -1131,11 +1131,18 @@ export function createBridge({
         if (parts.length === 0) {
           await reply(
             ctx,
-            `用法：\`/${cmd} <编号>${cmd === 'approve' ? ' [round]' : ''}\`（编号见私聊授权卡）`,
+            `用法：\`/${cmd} <编号> [round]\`（编号见私聊授权卡）`,
           );
           return true;
         }
-        const decision = cmd === 'deny' ? 'deny' : parts[1] === 'round' ? 'round' : 'once';
+        const decision =
+          cmd === 'deny'
+            ? parts[1] === 'round'
+              ? 'deny-round'
+              : 'deny'
+            : parts[1] === 'round'
+              ? 'round'
+              : 'once';
         const res = approvals.decide(parts[0], decision, ctx.senderId);
         await reply(ctx, res.ok ? `✅ ${res.message}` : `❌ ${res.message}`);
         return true;

@@ -282,3 +282,39 @@ test('guard server：访客工具白名单、逐次授权、本轮放行、文�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ApprovalManager：拒绝本次 / 本轮拒绝；本轮拒绝后不再弹卡', async () => {
+  const channel = new FakeChannel();
+  const approvals = new ApprovalManager({ channel, getOwnerId: () => 'ou_owner', timeoutMs: 2000 });
+  const run = guestRun();
+  approvals.registerRun('guest-token', run);
+
+  const p1 = approvals.request({ token: 'guest-token', kind: 'tool', title: '读取本地文件' });
+  const msg1 = await channel.nextSend();
+  const buttons = msg1.input.card.body.elements
+    .filter((el) => el.tag === 'button')
+    .map((el) => el.text.content);
+  assert.deepEqual(buttons, ['允许本次', '本轮都允许', '拒绝本次', '本轮拒绝']);
+
+  // 另一个并发请求，随后用“本轮拒绝”一次性拒绝全部。
+  const p2 = approvals.request({ token: 'guest-token', kind: 'doc', title: '读取飞书文档' });
+  const msg2 = await channel.nextSend();
+  assert.ok(approvalIdFromCard(msg2.input.card));
+  const id1 = approvalIdFromCard(msg1.input.card);
+  const res = approvals.decide(id1, 'deny-round', 'ou_owner');
+  assert.equal(res.ok, true);
+  assert.equal(res.message, '已拒绝本轮');
+  assert.equal(await p1, 'deny');
+  assert.equal(await p2, 'deny');
+  assert.equal(run.roundDenied, true);
+  assert.equal(run.roundAllowed.has('tool'), false);
+  assert.equal(channel.updated.length, 2);
+
+  // 本轮后续不会再生成授权卡。
+  const sentBefore = channel.sent.length;
+  assert.equal(
+    await approvals.request({ token: 'guest-token', kind: 'messages', title: '搜索本人飞书消息' }),
+    'deny',
+  );
+  assert.equal(channel.sent.length, sentBefore);
+});

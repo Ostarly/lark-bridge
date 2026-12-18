@@ -172,8 +172,8 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 | `/cd <路径>`（仅本人） | 切换工作目录并重置会话 |
 | `/allow group`（仅本人） | 开启当前群的访客只读使用 |
 | `/revoke group`（仅本人） | 关闭当前群的访客只读使用 |
-| `/approve <编号> [round]`（仅本人） | 允许访客的一次访问 / 本轮允许（与授权卡按钮等价） |
-| `/deny <编号>`（仅本人） | 拒绝访客的访问请求 |
+| `/approve <编号> [round]`（仅本人） | 允许访客的一次访问 / 本轮同类允许（与授权卡按钮等价） |
+| `/deny <编号> [round]`（仅本人） | 拒绝本次 / 本轮拒绝（本轮后续不再弹授权卡） |
 
 ## 群聊访客只读
 
@@ -181,7 +181,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 
 - **本人**：全量读写，与私聊一致。
 - **访客**：只读；DSH 以 `read-only` 沙箱运行，Claude 用干净配置+PreToolUse hook，Codex 用干净 CODEX_HOME+hook+read-only sandbox；三者都禁止 Bash/shell 与写/改/执行类工具。
-- **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image`，或 Codex 的桥 MCP `read_file` / `glob` / `grep` 时，桥会向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号>`、`/deny <编号>`。本轮放行按类型独立生效（读文件 / 读文档 / 搜消息互不连带）。
+- **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image`，或 Codex 的桥 MCP `read_file` / `glob` / `grep` 时，桥会向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝本次 / 本轮拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号> [round]`、`/deny <编号> [round]`。本轮放行按类型独立生效（读文件 / 读文档 / 搜消息互不连带）；**本轮拒绝**会拒绝本轮后续所有数据访问请求，不再生成授权卡，并让其它挂起的授权卡失效。
 - **飞书文档**：访客通过 `feishu_read_doc` 工具（DSH 插件或桥 MCP）读取。若文档协作者包含该群，或链接分享为组织内可读/公开可读，则自动放行；否则向本人发起授权。判断用本机 `lark-cli` 的本人 user 身份查询。
 - **飞书消息**：访客通过 `feishu_search_messages` 工具（DSH 插件或桥 MCP）搜索本人消息，需本人授权（同样支持本轮放行）。
 - **会话隔离**：访客会话按「群 + 话题 + 用户」独立，不与本人共用上下文；卡片顶部带「访客只读」标签，等待授权时状态变为「等待本人授权」。
