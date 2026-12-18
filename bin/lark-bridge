@@ -48,6 +48,7 @@ function usage() {
     '  lark-bridge service install [--profile <name>] [--dry-run]',
     '  lark-bridge service start|stop|status|uninstall [--profile <name>]',
     '  lark-bridge service logs [--profile <name>] [--lines <N>]',
+    '  lark-bridge send --image <path>... --file <path>... [--caption <text>]   # agent 运行内',
     '',
     '说明：',
     '  default profile 使用 ~/.lark-dsh-bridge/；其它 profile 使用 ~/.lark-dsh-bridge/profiles/<name>/。',
@@ -61,6 +62,9 @@ function parseArgs(argv) {
   let profile;
   let dryRun = false;
   let lines;
+  let caption = '';
+  const images = [];
+  const files = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--profile') {
@@ -83,9 +87,70 @@ function parseArgs(argv) {
       lines = Number.parseInt(arg.slice('--lines='.length), 10);
       continue;
     }
+    if (arg === '--image' || arg === '--file') {
+      const value = argv[++i];
+      if (!value) throw new Error(`${arg} 需要路径`);
+      if (arg === '--image') images.push(value);
+      else files.push(value);
+      continue;
+    }
+    if (arg.startsWith('--image=') || arg.startsWith('--file=')) {
+      const [name, ...restParts] = arg.split('=');
+      const value = restParts.join('=');
+      if (!value) throw new Error(`${name} 需要路径`);
+      if (name === '--image') images.push(value);
+      else files.push(value);
+      continue;
+    }
+    if (arg === '--caption') {
+      caption = argv[++i] ?? '';
+      continue;
+    }
+    if (arg.startsWith('--caption=')) {
+      caption = arg.slice('--caption='.length);
+      continue;
+    }
     rest.push(arg);
   }
-  return { rest, profile, dryRun, lines };
+  return { rest, profile, dryRun, lines, images, files, caption };
+}
+
+async function sendCommand(flags) {
+  const base = process.env.LARK_BRIDGE_RUN_URL;
+  const token = process.env.LARK_BRIDGE_RUN_TOKEN;
+  if (!base || !token) {
+    throw new Error('send 只能在 agent 运行内使用（缺少 LARK_BRIDGE_RUN_URL / LARK_BRIDGE_RUN_TOKEN）');
+  }
+  if (flags.images.length + flags.files.length === 0 && !flags.caption) {
+    throw new Error('用法：lark-bridge send --image <path>... --file <path>... [--caption <text>]');
+  }
+  const res = await fetch(`${base}/attachment`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      token,
+      images: flags.images,
+      files: flags.files,
+      caption: flags.caption || '',
+    }),
+  });
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    data = { ok: false, error: `HTTP ${res.status}` };
+  }
+  if (!res.ok || !data.ok) {
+    const detail =
+      data.error ||
+      (Array.isArray(data.errors) && data.errors.length > 0 ? data.errors.join('；') : '') ||
+      `HTTP ${res.status}`;
+    const extra =
+      Array.isArray(data.sent) && data.sent.length > 0 ? `；已发送 ${data.sent.length} 项` : '';
+    throw new Error(`发送失败：${detail}${extra}`);
+  }
+  const count = Array.isArray(data.sent) ? data.sent.length : 0;
+  console.log(`已发送 ${count} 项`);
 }
 
 async function runCommand(flags) {
@@ -178,6 +243,10 @@ async function main() {
   }
   if (cmd === 'service') {
     serviceCommand({ ...flags, rest: flags.rest.slice(1) });
+    return;
+  }
+  if (cmd === 'send') {
+    await sendCommand(flags);
     return;
   }
   throw new Error(`未知命令：${cmd}\n\n${usage()}`);

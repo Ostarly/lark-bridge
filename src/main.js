@@ -9,6 +9,7 @@ import { loadConfig } from './config.js';
 import { prepareDshHome, resolveDsh } from './dsh.js';
 import { startGuardServer } from './guard-server.js';
 import { InstanceLock } from './lock.js';
+import { cleanupOldMedia } from './media.js';
 import { errorMessage, initLog, log } from './log.js';
 import { fetchModelPricing } from './pricing.js';
 import { resolveProfile } from './profiles.js';
@@ -56,6 +57,8 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
   let bridge;
   try {
     initLog(join(stateDir, 'logs'));
+    const cleanedMedia = cleanupOldMedia(join(stateDir, 'media'), config.attachments.ttlDays);
+    if (cleanedMedia > 0) log.info('清理过期附件目录', { count: cleanedMedia });
     const dsh = resolveDsh(config, stateDir);
     prepareDshHome(dsh);
 
@@ -109,7 +112,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       getOwnerId: () => bridge?.getOwnerId() ?? config.ownerOpenId,
       timeoutMs: config.guest?.approvalTimeoutMs,
     });
-    guard = await startGuardServer({ approvals, config, log });
+    guard = await startGuardServer({ approvals, config, log, channel });
     bridge = createBridge({
       config,
       channel,
@@ -122,6 +125,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       activeRuns,
       timeouts: config.timeouts,
       profile: profileInfo.name,
+      stateDir,
     });
     await bridge.init();
     if (process.env.LARK_DSH_DEBUG === '1') {

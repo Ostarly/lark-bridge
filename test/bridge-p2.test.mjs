@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildTaskPrompt,
+  groupFinishText,
+  sendGroupFinishNotification,
+  shouldNotifyGroup,
+} from '../src/bridge.js';
+
+test('buildTaskPrompt：附件路径与本人 CLI 工具说明；访客不带 CLI 说明', () => {
+  const owner = {
+    guest: false,
+    isOwner: true,
+    scope: 'oc_1:om_1',
+    msg: { senderName: '张三', content: '看一下这张图' },
+    attachments: [{ type: 'image', name: 'photo.png', path: '/tmp/a/1-photo.png', size: 2048 }],
+  };
+  const prompt = buildTaskPrompt(owner, { cwd: '/tmp/work' });
+  assert.ok(prompt.includes('<attachments>'));
+  assert.ok(prompt.includes('/tmp/a/1-photo.png'));
+  assert.ok(prompt.includes('photo.png'));
+  assert.ok(prompt.includes('read_image'));
+  assert.ok(prompt.includes('<bridge_tools>'));
+  assert.ok(prompt.includes('send_attachment'));
+  assert.ok(prompt.includes('lark-bridge send'));
+
+  const guest = {
+    guest: true,
+    isOwner: false,
+    scope: 'oc_1:om_1:guest:ou_g',
+    msg: { senderName: '访客', content: '看看' },
+    attachments: [{ type: 'file', name: 'doc.pdf', path: '/tmp/a/1-doc.pdf', size: 100 }],
+  };
+  const gp = buildTaskPrompt(guest, { cwd: '/tmp/work' });
+  assert.ok(gp.includes('<attachments>'));
+  assert.ok(gp.includes('访客只读'));
+  assert.ok(!gp.includes('<bridge_tools>'));
+  assert.ok(!gp.includes('send_attachment'));
+});
+
+test('群完成通知：状态文案、开关与 @ 触发人', async () => {
+  assert.equal(groupFinishText({ terminal: 'done' }), '✅ 这轮跑完了');
+  assert.ok(groupFinishText({ terminal: 'error' }).includes('出错'));
+  assert.ok(groupFinishText({ terminal: 'timeout' }).includes('超时'));
+  assert.ok(groupFinishText({ terminal: 'interrupted' }).includes('中止'));
+
+  assert.equal(shouldNotifyGroup({}, { terminal: 'done' }), true);
+  assert.equal(shouldNotifyGroup({ notify: { groupOnFinish: 'off' } }, { terminal: 'done' }), false);
+  assert.equal(shouldNotifyGroup({ notify: { groupOnFinish: 'success' } }, { terminal: 'done' }), true);
+  assert.equal(shouldNotifyGroup({ notify: { groupOnFinish: 'success' } }, { terminal: 'error' }), false);
+  assert.equal(shouldNotifyGroup({ notify: { groupOnFinish: 'all' } }, { terminal: null }), false);
+
+  const sent = [];
+  const channel = {
+    send(...args) {
+      sent.push(args);
+      return Promise.resolve({ messageId: 'm1' });
+    },
+  };
+  const ctx = {
+    chatId: 'oc_1',
+    senderId: 'ou_guest',
+    senderName: '访客小李',
+    sendOpts: { replyTo: 'om_trigger', replyInThread: true },
+  };
+  await sendGroupFinishNotification({ channel, ctx, state: { terminal: 'done' } });
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0][0], 'oc_1');
+  assert.deepEqual(sent[0][1], { text: '✅ 这轮跑完了' });
+  assert.deepEqual(sent[0][2], {
+    replyTo: 'om_trigger',
+    replyInThread: true,
+    mentions: [{ openId: 'ou_guest', name: '访客小李' }],
+  });
+});

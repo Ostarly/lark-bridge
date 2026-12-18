@@ -85,6 +85,52 @@ export function apply(ctx) {
     }),
   );
 
+  ctx.tools.register(
+    defineTool({
+      name: 'send_attachment',
+      description:
+        '把本机图片/文件发送到当前飞书聊天（群聊会发在当前话题）。传入本机已存在的绝对路径；支持多张图片/多个文件，可带一段说明。',
+      parameters: {
+        images: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '要发送的图片绝对路径列表',
+        },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '要发送的文件绝对路径列表',
+        },
+        caption: { type: 'string', description: '可选说明文字（先于附件发送）' },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value) }],
+      },
+      async execute(args, exec) {
+        try {
+          const r = await post(
+            '/attachment',
+            { images: args.images ?? [], files: args.files ?? [], caption: args.caption ?? '' },
+            exec.signal,
+          );
+          if (!r.ok) {
+            const errors = Array.isArray(r.errors) && r.errors.length > 0 ? `（${r.errors.join('；')}）` : '';
+            return `发送失败：${r.error || '未知错误'}${errors}`;
+          }
+          const count = Array.isArray(r.sent) ? r.sent.length : 0;
+          const extra =
+            Array.isArray(r.errors) && r.errors.length > 0
+              ? `；部分项失败：${r.errors.join('；')}`
+              : '';
+          return `已发送 ${count} 项${extra}`;
+        } catch (err) {
+          return `发送失败：${err.message}`;
+        }
+      },
+    }),
+  );
+
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (role() !== 'guest') return next();
     if (exec.signal?.aborted) return { kind: 'cancel' };

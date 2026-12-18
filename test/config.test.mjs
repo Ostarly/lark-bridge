@@ -46,3 +46,52 @@ test('loadConfig：timeouts 默认值、显式值与非法值', () => {
     if (prevSecret !== undefined) process.env.LARK_DSH_APP_SECRET = prevSecret;
   }
 });
+
+test('loadConfig：attachments / notify 默认值与显式值', () => {
+  const prevConfig = process.env.LARK_DSH_BRIDGE_CONFIG;
+  const prevApp = process.env.LARK_DSH_APP_ID;
+  const prevSecret = process.env.LARK_DSH_APP_SECRET;
+  delete process.env.LARK_DSH_BRIDGE_CONFIG;
+  delete process.env.LARK_DSH_APP_ID;
+  delete process.env.LARK_DSH_APP_SECRET;
+  const dirs = [];
+  try {
+    let dir = withConfig({});
+    dirs.push(dir);
+    let cfg = loadConfig(dir);
+    assert.deepEqual(cfg.attachments, {
+      maxInboundMb: 50,
+      maxOutboundMb: 50,
+      maxTotalMb: 100,
+      maxPerMessage: 10,
+      ttlDays: 7,
+    });
+    assert.equal(cfg.notify.groupOnFinish, 'all');
+
+    dir = withConfig({
+      attachments: { maxInboundMb: 20, maxOutboundMb: 30, maxTotalMb: 40, maxPerMessage: 5, ttlDays: 2 },
+      notify: { groupOnFinish: 'success' },
+    });
+    dirs.push(dir);
+    cfg = loadConfig(dir);
+    assert.deepEqual(cfg.attachments, {
+      maxInboundMb: 20,
+      maxOutboundMb: 30,
+      maxTotalMb: 40,
+      maxPerMessage: 5,
+      ttlDays: 2,
+    });
+    assert.equal(cfg.notify.groupOnFinish, 'success');
+
+    dir = withConfig({ attachments: { maxPerMessage: 0 }, notify: { groupOnFinish: 'bogus' } });
+    dirs.push(dir);
+    cfg = loadConfig(dir);
+    assert.equal(cfg.attachments.maxPerMessage, 10);
+    assert.equal(cfg.notify.groupOnFinish, 'all');
+  } finally {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+    if (prevConfig !== undefined) process.env.LARK_DSH_BRIDGE_CONFIG = prevConfig;
+    if (prevApp !== undefined) process.env.LARK_DSH_APP_ID = prevApp;
+    if (prevSecret !== undefined) process.env.LARK_DSH_APP_SECRET = prevSecret;
+  }
+});

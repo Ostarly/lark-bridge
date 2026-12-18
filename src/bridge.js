@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isDirectory } from './config.js';
 import { log, errorMessage } from './log.js';
 import { runDshTask } from './dsh.js';
@@ -16,6 +17,10 @@ import {
   renderStaleCard,
 } from './card.js';
 import { checkTimeout, normalizeTimeouts, timeoutMs, timeoutText } from './timeouts.js';
+import { downloadInboundAttachments, formatBytes } from './media.js';
+
+const BRIDGE_BIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'bin');
+const BRIDGE_CLI = join(BRIDGE_BIN_DIR, 'lark-bridge');
 
 const HELP_MD = [
   '**飞书 ↔ DSH 命令**',
@@ -64,7 +69,7 @@ function maskId(id) {
   return id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id;
 }
 
-function buildTaskPrompt(ctx, { cwd }) {
+export function buildTaskPrompt(ctx, { cwd }) {
   const now = new Date().toLocaleString('zh-CN', {
     timeZone: 'Asia/Shanghai',
     hour12: false,
@@ -85,8 +90,57 @@ function buildTaskPrompt(ctx, { cwd }) {
     `时间：${now}`,
     '</bridge_context>',
     '',
+    ...(ctx.attachments?.length
+      ? [
+          '<attachments>',
+          '用户随消息发送了以下附件，已下载到本机；图片可用 read_image 查看，文件可用 read 读取：',
+          ...ctx.attachments.map(
+            (item) =>
+              `- ${item.type || 'file'}：${item.path}（${item.name || '附件'}，${formatBytes(item.size)}）`,
+          ),
+          '</attachments>',
+          '',
+        ]
+      : []),
+    ...(ctx.isOwner
+      ? [
+          '<bridge_tools>',
+          '如需把生成的图片/文件发回当前聊天（群聊会发在当前话题），调用 send_attachment 工具（若可用），或在 shell 运行：',
+          `  ${BRIDGE_CLI} send --image <绝对路径> --file <绝对路径> [--caption "说明"]`,
+          '多个文件重复 --image/--file；路径必须为本机已存在文件。',
+          '</bridge_tools>',
+          '',
+        ]
+      : []),
     (ctx.msg.content ?? '').trim(),
   ].join('\n');
+}
+
+export function groupFinishText(state) {
+  if (state.terminal === 'done') return '✅ 这轮跑完了';
+  if (state.terminal === 'error') return '⚠️ 这轮出错了，详情见卡片';
+  if (state.terminal === 'timeout') return '⏱ 这轮超时了，详情见卡片';
+  if (state.terminal === 'interrupted') return '⏹ 这轮已中止';
+  return '这轮结束了';
+}
+
+export function shouldNotifyGroup(config, state) {
+  if (!state.terminal) return false;
+  const mode = config.notify?.groupOnFinish ?? 'all';
+  if (mode === 'off') return false;
+  if (mode === 'success') return state.terminal === 'done';
+  return true;
+}
+
+export async function sendGroupFinishNotification({ channel, ctx, state }) {
+  await channel.send(
+    ctx.chatId,
+    { text: groupFinishText(state) },
+    {
+      ...ctx.sendOpts,
+      mentions: [{ openId: ctx.senderId, name: ctx.senderName ?? '' }],
+    },
+  );
 }
 
 function killStaleAgentProcess(run) {
@@ -139,8 +193,10 @@ export function createBridge({
   activeRuns,
   timeouts,
   profile,
+  stateDir,
 }) {
   const scopeStates = new Map();
+  const mediaRootDir = stateDir ? join(stateDir, 'media') : null;
   const chatNameCache = new Map();
   const stopRuns = new Map();
   const timeoutCfg = normalizeTimeouts(timeouts ?? config.timeouts);
@@ -301,18 +357,53 @@ export function createBridge({
 
       if (text.startsWith('/') && (await handleCommand(ctx, text))) return;
 
-      if (!text) {
+      let attachments = { dir: null, files: [], errors: [] };
+      if (msg.resources?.length > 0) {
+        if (mediaRootDir) {
+          try {
+            attachments = await downloadInboundAttachments({
+              channel,
+              msg,
+              scope,
+              mediaRoot: mediaRootDir,
+              limits: config.attachments,
+              log,
+            });
+          } catch (err) {
+            log.warn('附件下载异常', { scope, error: errorMessage(err) });
+            attachments.errors.push(`附件处理失败：${errorMessage(err)}`);
+          }
+        } else {
+          attachments.errors.push('未配置附件目录');
+        }
+      }
+      ctx.attachments = attachments.files;
+      ctx.attachmentDir = attachments.dir;
+      ctx.attachmentErrors = attachments.errors;
+
+      if (!text && attachments.files.length === 0) {
         if (msg.resources?.length > 0) {
-          await reply(ctx, '第一版只处理文本消息，图片/文件附件暂不支持。');
+          await reply(
+            ctx,
+            `⚠️ 附件处理失败：${attachments.errors.join('；') || '没有可读取的附件'}`,
+          );
         } else {
           await reply(ctx, '在的～直接说你要做什么，或者发 `/help` 看命令。');
         }
         return;
       }
+      if (attachments.errors.length > 0) {
+        try {
+          await reply(ctx, `⚠️ 部分附件未处理：${attachments.errors.slice(0, 3).join('；')}`);
+        } catch {
+          // 提示失败不影响任务入队。
+        }
+      }
 
       log.info(isOwner ? '开始处理消息' : '开始处理访客消息', {
         scope,
         textLen: text.length,
+        resources: attachments.files.length,
         sender: maskId(msg.senderId),
       });
       enqueue(ctx);
@@ -523,6 +614,10 @@ export function createBridge({
       threadId: ctx.msg.threadId,
       guest: { openId: ctx.senderId, name: ctx.senderName || '' },
       groupName: subtitle,
+      cwd,
+      sendOpts: ctx.sendOpts,
+      attachments: ctx.attachments ?? [],
+      attachmentDir: ctx.attachmentDir ?? null,
       requestText: (ctx.msg.content ?? '').trim().slice(0, 1000),
       roundAllowed: new Set(),
       updateCard: null,
@@ -591,6 +686,13 @@ export function createBridge({
                   permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
                   approvalPolicy: ctx.isOwner ? undefined : 'never',
                   guard: { role: runCtx.role, url: guardUrl, token },
+                  runEnv: {
+                    LARK_BRIDGE_RUN_URL: guardUrl,
+                    LARK_BRIDGE_RUN_TOKEN: token,
+                    LARK_BRIDGE_BIN: BRIDGE_CLI,
+                    LARK_BRIDGE_PROFILE: profile ?? 'default',
+                  },
+                  pathPrepend: BRIDGE_BIN_DIR,
                   onEvent: (evt) => {
                     lastActivityAt = Date.now();
                     applyDshEvent(state, evt);
@@ -678,6 +780,18 @@ export function createBridge({
         await channel.send(ctx.chatId, { markdown: followUp }, ctx.sendOpts);
       } catch (err) {
         log.warn('发送完整回复失败', { error: errorMessage(err) });
+      }
+    }
+
+    if (
+      ctx.msg.chatType === 'group' &&
+      !ctx.peer &&
+      shouldNotifyGroup(config, state)
+    ) {
+      try {
+        await sendGroupFinishNotification({ channel, ctx, state });
+      } catch (err) {
+        log.warn('发送群完成通知失败', { scope: ctx.scope, error: errorMessage(err) });
       }
     }
   }
