@@ -369,6 +369,29 @@ test('/linear：本人命令在当前 Project 创建 Todo 任务，不启动 age
     assert.equal(fakeLinear.createdIssues.length, 2);
     assert.equal(fakeLinear.createdIssues[1].title, '标题');
     assert.match(fakeLinear.createdIssues[1].description, /\*\*任务内容\*\*\n内容/);
+
+    channel.handlers.message({
+      messageId: 'om_linear_3',
+      chatId: 'oc_dm',
+      chatType: 'p2p',
+      senderId: 'ou_owner',
+      senderName: '本人',
+      senderType: 'user',
+      senderIsBot: false,
+      content: '/linear 验证 Codex profile | owner / 访客 / 授权 / 会话 / 费用',
+      resources: [],
+      mentions: [],
+      mentionedBot: false,
+    });
+    await channel.waitForSends(3);
+    assert.equal(fakeLinear.createdIssues.length, 8);
+    assert.equal(fakeLinear.createdIssues[2].title, '验证 Codex profile');
+    assert.deepEqual(
+      fakeLinear.createdIssues.slice(3).map((item) => item.title),
+      ['owner', '访客', '授权', '会话', '费用'],
+    );
+    assert.ok(fakeLinear.createdIssues.slice(3).every((item) => item.parentIssue?.id === 'issue_manual_3'));
+    assert.match(channel.sent[2].input.markdown, /子任务：AI-M4、AI-M5、AI-M6、AI-M7、AI-M8/);
   } finally {
     bridge.shutdown();
     await guard.close();

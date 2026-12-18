@@ -38,13 +38,27 @@ function helpMd(label = 'DSH') {
     '- `/revoke group`：关闭本群访客只读使用',
     '- `/approve <编号> [round]`：允许一次 / 本轮允许（授权卡按钮之外的后备方式）',
     '- `/deny <编号> [round]`：拒绝本次 / 本轮拒绝（授权卡按钮之外的后备方式）',
-    '- `/linear <标题> <任务内容>`：在当前 bot 的 Linear Project 建一个 Todo 任务（不执行 agent；标题含空格时用引号，或写成 `标题 | 内容`）',
+    '- `/linear <标题> <任务内容>`：在当前 bot 的 Linear Project 建一个 Todo 任务（不执行 agent；标题含空格时用引号或写成 `标题 | 内容`；内容换行、`;` 或 ` / ` 分隔时会自动建子任务）',
     '',
     `直接发消息即可与 ${label} 对话；群聊里需要 @我；授权卡发到本人私聊。`,
   ].join('\n');
 }
 
 const OWNER_COMMANDS = new Set(['cd', 'allow', 'revoke', 'approve', 'deny', 'linear']);
+
+function splitLinearSubtasks(content) {
+  const source = String(content ?? '').trim();
+  if (!source) return [];
+  return source
+    .split(/\r?\n|[;；]|[ \t]+\/[ \t]+/u)
+    .map((item) =>
+      item
+        .trim()
+        .replace(/^[-*•]\s+/, '')
+        .replace(/^\d+[.)、]\s+/, ''),
+    )
+    .filter(Boolean);
+}
 
 function parseLinearTaskArg(arg) {
   const source = String(arg ?? '').trim();
@@ -1154,7 +1168,7 @@ export function createBridge({
         if (!title) {
           await reply(
             ctx,
-            '用法：`/linear <标题> <任务内容>`（标题含空格时用引号，或写成 `标题 | 内容`）',
+            '用法：`/linear <标题> <任务内容>`（标题含空格时用引号或写成 `标题 | 内容`；内容可按换行、`;` 或 ` / ` 拆成子任务）',
           );
           return true;
         }
@@ -1175,10 +1189,49 @@ export function createBridge({
             issue: issue.identifier || issue.id,
             profile: profile || 'default',
           });
-          await reply(
-            ctx,
-            `✅ 已创建 Linear 任务：${issue.identifier || issue.id}（${linearService.project?.name || '当前 Project'}）\n${issue.url || ''}`,
-          );
+          const subtaskTitles = splitLinearSubtasks(content);
+          const children = [];
+          const failed = [];
+          if (subtaskTitles.length > 1) {
+            for (const subtaskTitle of subtaskTitles) {
+              try {
+                const child = await linearService.createIssue({
+                  title: subtaskTitle.slice(0, 255),
+                  description: [
+                    `**主任务**：${issue.identifier || issue.id}（${title}）`,
+                    ...(issue.url ? [`**主任务链接**：${issue.url}`] : []),
+                    `**子任务**：${subtaskTitle}`,
+                  ].join('\n'),
+                  parentIssue: { id: issue.id, identifier: issue.identifier, url: issue.url },
+                });
+                children.push(child);
+                log.info('Linear 子任务已创建', {
+                  issue: child.identifier || child.id,
+                  parent: issue.identifier || issue.id,
+                });
+              } catch (err) {
+                failed.push(subtaskTitle);
+                log.warn('创建 Linear 子任务失败', {
+                  parent: issue.identifier || issue.id,
+                  title: subtaskTitle,
+                  error: errorMessage(err),
+                });
+              }
+            }
+          }
+          const lines = [
+            `✅ 已创建 Linear 任务：${issue.identifier || issue.id}（${linearService.project?.name || '当前 Project'}）`,
+            issue.url || '',
+          ];
+          if (children.length > 0) {
+            lines.push(
+              `子任务：${children.map((child) => child.identifier || child.id).join('、')}`,
+            );
+          }
+          if (failed.length > 0) {
+            lines.push(`⚠️ 部分子任务创建失败：${failed.join('、')}`);
+          }
+          await reply(ctx, lines.filter(Boolean).join('\n'));
         } catch (err) {
           log.warn('创建 Linear 手动任务失败', { error: errorMessage(err) });
           await reply(ctx, `❌ 创建 Linear 任务失败：${errorMessage(err)}`);
