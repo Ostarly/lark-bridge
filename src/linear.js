@@ -387,6 +387,11 @@ export async function initLinear({ config, rootDir, stateDir, log, fetchImpl = f
 
   const pendingFile = join(stateDir ?? rootDir ?? '.', 'linear-pending.json');
   let pending = readPendingFile(pendingFile);
+  const inflight = new Set();
+  const track = (promise) => {
+    inflight.add(promise);
+    promise.finally(() => inflight.delete(promise));
+  };
   const service = {
     enabled: true,
     log,
@@ -398,6 +403,12 @@ export async function initLinear({ config, rootDir, stateDir, log, fetchImpl = f
     viewer: resolved.viewer,
     resultExcerptChars: linear.resultExcerptChars || 1500,
     pendingFile,
+    track,
+    async flush() {
+      while (inflight.size > 0) {
+        await Promise.allSettled([...inflight]);
+      }
+    },
     pendingCount: () => Object.keys(pending.issues).length,
     addPending(issue, title) {
       if (!issue?.id) return;
@@ -445,7 +456,7 @@ export async function initLinear({ config, rootDir, stateDir, log, fetchImpl = f
       return new LinearRunHandle(service, details);
     },
     async reconcilePending() {
-      const entries = Object.values(pending.issues);
+      const entries = Object.values(pending.issues).map((entry) => ({ ...entry }));
       if (entries.length === 0) return { total: 0, reconciled: 0 };
       log?.info?.('Linear 对账开始', { count: entries.length });
       let reconciled = 0;
@@ -458,26 +469,43 @@ export async function initLinear({ config, rootDir, stateDir, log, fetchImpl = f
           }
           const type = issue.state?.type;
           if (type === 'completed' || type === 'canceled') {
+            // 人工或远端已经是终态：保留远端状态和描述，只移除本地待写回记录。
             service.removePending(entry.issueId);
             continue;
           }
-          const now = Date.now();
-          const createdMs = Date.parse(issue.createdAt || '') || now;
-          const endMs = Math.max(now, createdMs);
-          const footer = [
-            RESULT_START,
-            '---',
-            '**执行结果**：已取消（桥重启，任务已中止）',
-            `**创建时间**：${issue.createdAt || '—'}`,
-            `**取消时间**：${new Date(endMs).toISOString()}`,
-            `**总耗时**：${formatDuration(Math.max(0, endMs - createdMs))}（含排队）`,
-            '**执行耗时**：—',
-            '**结果摘要**：桥重启，任务未完成',
-            RESULT_END,
-          ].join('\n');
+          const localTerminal =
+            entry.terminal === 'done' || entry.terminal === 'canceled' ? entry.terminal : null;
+          let footer;
+          let stateId;
+          if (localTerminal) {
+            stateId = resolved.states[localTerminal]?.id;
+            footer = typeof entry.footer === 'string' ? entry.footer : null;
+            if (!footer) {
+              log?.warn?.('Linear 终态记录缺少 footer，仅补状态', {
+                issue: entry.identifier || entry.issueId,
+                terminal: localTerminal,
+              });
+            }
+          } else {
+            stateId = resolved.states.canceled?.id;
+            const now = Date.now();
+            const createdMs = Date.parse(issue.createdAt || '') || now;
+            const endMs = Math.max(now, createdMs);
+            footer = [
+              RESULT_START,
+              '---',
+              '**执行结果**：已取消（桥重启，任务已中止）',
+              `**创建时间**：${issue.createdAt || '—'}`,
+              `**取消时间**：${new Date(endMs).toISOString()}`,
+              `**总耗时**：${formatDuration(Math.max(0, endMs - createdMs))}（含排队）`,
+              '**执行耗时**：—',
+              '**结果摘要**：桥重启，任务未完成',
+              RESULT_END,
+            ].join('\n');
+          }
           const input = {};
-          if (resolved.states.canceled?.id) input.stateId = resolved.states.canceled.id;
-          input.description = replaceResultSection(issue.description || '', footer);
+          if (stateId) input.stateId = stateId;
+          if (footer) input.description = replaceResultSection(issue.description || '', footer);
           await client.updateIssue(entry.issueId, input);
           service.removePending(entry.issueId);
           reconciled += 1;
@@ -543,6 +571,7 @@ class LinearRunHandle {
           error: messageOf(err),
         });
       });
+    this.service.track?.(this.chain);
     return this.chain;
   }
 
@@ -574,6 +603,7 @@ class LinearRunHandle {
     });
     this.issue = issue;
     this.service.addPending(issue, this.title);
+    if (this.terminal) this._persistTerminal();
     this.service.log?.info?.('Linear issue 已创建', {
       issue: issue.identifier,
       url: issue.url,
@@ -587,6 +617,15 @@ class LinearRunHandle {
     const issue = await this.service.updateIssue(issueId, { stateId });
     this.issue = { ...this.issue, ...issue };
     this.service.updatePending(issueId, { state: role });
+  }
+
+  _persistTerminal() {
+    if (!this.issue || !this.terminalState) return;
+    this.service.updatePending(this.issue.id, {
+      terminal: this.terminalState,
+      footer: this._buildFooter(this.issue, null),
+      finishedAt: this.finishedAt ?? Date.now(),
+    });
   }
 
   started() {
@@ -609,6 +648,7 @@ class LinearRunHandle {
       else if (state?.terminal === 'interrupted') this.reason = '任务已中止';
       else this.reason = '运行失败';
     }
+    this._persistTerminal();
     this.enqueue(() => this._finish(), 'finished');
   }
 
@@ -619,6 +659,7 @@ class LinearRunHandle {
     this.reason = reason || '排队中被停止';
     this.finishedAt = Date.now();
     this.runState = null;
+    this._persistTerminal();
     this.enqueue(() => this._finish(), 'cancel');
   }
 
@@ -672,15 +713,17 @@ class LinearRunHandle {
 
   async _finish() {
     if (!this.issue) return;
+    this._persistTerminal();
     const issueId = this.issue.id;
     let current = null;
     try {
       current = await this.service.getIssue(issueId);
     } catch (err) {
-      this.service.log?.warn?.('获取 Linear issue 当前描述失败，跳过描述更新', {
+      this.service.log?.warn?.('获取 Linear issue 当前描述失败，保留待下次补写', {
         issue: this.issue.identifier,
         error: messageOf(err),
       });
+      return;
     }
     const footer = this._buildFooter(this.issue, current);
     const input = {};

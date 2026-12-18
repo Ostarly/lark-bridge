@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -24,6 +24,7 @@ function startMock({ rejectParent = false, failCreate = false, loseFirstCreateRe
     rejectParent,
     failCreate,
     loseFirstCreateResponse,
+    failUpdate: false,
   };
   const findState = (id) => STATES.find((item) => item.id === id) || null;
   const server = createServer((req, res) => {
@@ -121,6 +122,10 @@ function startMock({ rejectParent = false, failCreate = false, loseFirstCreateRe
         return;
       }
       if (query.includes('LinearIssueUpdate')) {
+        if (state.failUpdate) {
+          done(null, [{ message: 'update failed' }]);
+          return;
+        }
         const issue = state.issues[payload.variables?.id];
         if (!issue) {
           done(null, [{ message: 'not found' }]);
@@ -354,6 +359,97 @@ test('Linear 创建失败只记日志，不抛到任务层', async () => {
     await handle.idle();
     assert.equal(handle.issueRef(), null);
     assert.equal(testEnv.service.pendingCount(), 0);
+  } finally {
+    await testEnv.cleanup();
+  }
+});
+
+test('Linear 已完成但同步失败：重启后补写 Done，不误取消', async () => {
+  const testEnv = await setup();
+  try {
+    const { service, state, config, dir } = testEnv;
+    const handle = service.createRunHandle({ title: '已完成任务', description: '描述' });
+    await handle.idle();
+    const issueId = handle.issueRef().id;
+    state.failUpdate = true;
+    handle.finished({
+      terminal: 'done',
+      startedAt: Date.now() - 500,
+      finishedAt: Date.now(),
+      finalText: 'P5 OK',
+      blocks: [],
+    });
+    await handle.idle();
+    assert.equal(state.issues[issueId].state.id, 'st_todo');
+    assert.equal(service.pendingCount(), 1);
+    const pending = JSON.parse(readFileSync(join(dir, 'linear-pending.json'), 'utf8'));
+    assert.equal(pending.issues[issueId].terminal, 'done');
+    assert.ok(pending.issues[issueId].footer.includes('P5 OK'));
+
+    state.failUpdate = false;
+    const restarted = await createLinearService({
+      config,
+      rootDir: dir,
+      stateDir: dir,
+      log: SILENT,
+      fetchImpl: fetch,
+    });
+    const result = await restarted.reconcilePending();
+    assert.equal(result.total, 1);
+    assert.equal(result.reconciled, 1);
+    assert.equal(state.issues[issueId].state.id, 'st_done');
+    const description = state.issues[issueId].description;
+    assert.ok(description.includes('P5 OK'));
+    assert.equal((description.match(/lark-bridge:result:start/g) || []).length, 1);
+    assert.equal(restarted.pendingCount(), 0);
+    assert.equal((await restarted.reconcilePending()).total, 0);
+  } finally {
+    await testEnv.cleanup();
+  }
+});
+
+test('Linear 重启对账保留远端的 Completed 状态和描述', async () => {
+  const testEnv = await setup();
+  try {
+    const { service, state, config, dir } = testEnv;
+    const handle = service.createRunHandle({ title: '人工任务', description: '描述' });
+    await handle.idle();
+    const issueId = handle.issueRef().id;
+    state.issues[issueId].state = STATES.find((item) => item.id === 'st_done');
+    state.issues[issueId].completedAt = new Date().toISOString();
+    state.issues[issueId].description = '人工标记完成，不覆盖';
+    const restarted = await createLinearService({
+      config,
+      rootDir: dir,
+      stateDir: dir,
+      log: SILENT,
+      fetchImpl: fetch,
+    });
+    const result = await restarted.reconcilePending();
+    assert.equal(result.reconciled, 0);
+    assert.equal(state.issues[issueId].state.id, 'st_done');
+    assert.equal(state.issues[issueId].description, '人工标记完成，不覆盖');
+    assert.equal(restarted.pendingCount(), 0);
+  } finally {
+    await testEnv.cleanup();
+  }
+});
+
+test('Linear 重启对账快照不会取消对账开始后才加入的任务', async () => {
+  const testEnv = await setup();
+  try {
+    const { service, state } = testEnv;
+    const old = service.createRunHandle({ title: '旧任务', description: '描述' });
+    await old.idle();
+    const oldId = old.issueRef().id;
+    const reconciliation = service.reconcilePending();
+    const fresh = service.createRunHandle({ title: '新任务', description: '描述' });
+    await fresh.idle();
+    await reconciliation;
+    const freshId = fresh.issueRef().id;
+    assert.equal(state.issues[oldId].state.id, 'st_cancel');
+    assert.notEqual(state.issues[freshId].state.id, 'st_cancel');
+    assert.equal(service.pendingCount(), 1);
   } finally {
     await testEnv.cleanup();
   }
