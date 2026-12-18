@@ -3,6 +3,35 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { dirname } from 'node:path';
 
 const MARKER_RE = /\u27E6lb-relay:v1:([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\u27E7/g;
+// 用不可见的 Unicode tag 字符承载签名，聊天界面不展示；同时保留旧的可见 marker 解析兼容。
+const HIDDEN_SENTINEL = String.fromCodePoint(0xE0001);
+const TAG_BASE = 0xE0000;
+const TAG_MIN = 0xE0020;
+const TAG_MAX = 0xE007E;
+
+function encodeHiddenRelayToken(token) {
+  let out = HIDDEN_SENTINEL;
+  for (const ch of String(token)) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x20 || cp > 0x7e) throw new Error('relay token 含非 ASCII 字符');
+    out += String.fromCodePoint(TAG_BASE + cp);
+  }
+  return out;
+}
+
+function decodeHiddenRelayToken(source) {
+  const index = source.lastIndexOf(HIDDEN_SENTINEL);
+  if (index === -1) return null;
+  const tail = source.slice(index + HIDDEN_SENTINEL.length).replace(/\s+$/u, '');
+  if (!tail) return null;
+  let token = '';
+  for (const ch of tail) {
+    const cp = ch.codePointAt(0);
+    if (cp < TAG_MIN || cp > TAG_MAX) return null;
+    token += String.fromCodePoint(cp - TAG_BASE);
+  }
+  return { token, index };
+}
 
 /**
  * 接收端 SDK 会把消息正文里的连续空格/制表符折叠并 trim；签名前用同一规则归一化正文，
@@ -54,17 +83,27 @@ export function verifyRelayMeta(secret, token) {
   }
 }
 
-/** 生成“正文 + 末尾签名 marker”的飞书 text 消息。 */
+/** 生成“正文 + 末尾不可见签名 marker”的飞书 text 消息。 */
 export function makeRelayMessage(secret, meta, body) {
   const fullMeta = { ...meta, bodyHash: hashRelayBody(body) };
   const token = signRelayMeta(secret, fullMeta);
-  const marker = `\u27E6lb-relay:v1:${token}\u27E7`;
-  return { text: `${body}\n\n${marker}`, marker, meta: fullMeta };
+  const marker = encodeHiddenRelayToken(token);
+  return { text: `${body} ${marker}`, marker, meta: fullMeta };
 }
 
 /** 解析并验签：返回 { meta, body } 或 null。body 是去除 marker 并做接收端归一化后的正文。 */
 export function parseRelayMessage(secret, text) {
   const source = String(text ?? '');
+  const hidden = decodeHiddenRelayToken(source);
+  if (hidden) {
+    const meta = verifyRelayMeta(secret, hidden.token);
+    if (!meta) return null;
+    const rawBody = source.slice(0, hidden.index);
+    if (meta.bodyHash !== hashRelayBody(rawBody)) return null;
+    return { meta, body: normalizeRelayBody(rawBody) };
+  }
+
+  // 兼容旧版可见 marker（升级过渡期/已有消息）。
   let last = null;
   MARKER_RE.lastIndex = 0;
   let match;

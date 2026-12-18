@@ -324,14 +324,19 @@ test('协作卡片：协作标签与等待 bot 状态', () => {
   assert.equal(renderCard(state).header.title.content, 'DSH · 正在启动');
 });
 
-test('多 agent 卡片：agent 标签与 CLI 报告费用', () => {
-  const state = createRunState({ agentLabel: 'Claude', stopId: 'stop-claude' });
+test('多 agent 卡片：agent 标签与 Magpie 费用', () => {
+  const pricing = { currency: 'USD', prompt: 1e-6, completion: 2e-6, cacheRead: 0, cacheWrite: 1e-6 };
+  const state = createRunState({ agentLabel: 'Claude', stopId: 'stop-claude', pricing });
   let card = renderCard(state);
   assert.equal(card.header.title.content, 'Claude · 正在启动');
   assert.ok(JSON.stringify(card).includes('正在启动 Claude'));
-  applyDshEvent(state, { type: 'cost', usd: 0.012345 });
+  applyDshEvent(state, {
+    type: 'status',
+    phase: 'step_end',
+    usage: { inputTokens: 1000, outputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  });
   card = renderCard(state);
-  assert.ok(JSON.stringify(card).includes('本次费用：$0.012345'));
+  assert.ok(JSON.stringify(card).includes('本次费用：$0.002000'));
 
   const peer = createRunState({ agentLabel: 'Codex' });
   applyExit(peer, { code: 2, stderrTail: 'boom' }, { label: 'Codex' });

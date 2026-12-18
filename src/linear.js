@@ -603,9 +603,7 @@ class LinearRunHandle {
       `**总耗时**：${formatDuration(totalMs)}（含排队）`,
       `**执行耗时**：${execMs === null ? '—' : formatDuration(execMs)}`,
     ];
-    if (Number.isFinite(Number(state?.reportedCostUsd))) {
-      lines.push(`**费用**：${formatUsd(Number(state.reportedCostUsd))}`);
-    } else if (state?.pricing !== undefined) {
+    if (state?.pricing !== undefined) {
       if (state.pricing === null) lines.push('**费用**：暂不可用（未取到模型单价）');
       else lines.push(`**费用**：${formatUsd(computeCost(state.usageTotals, state.pricing))}`);
     }

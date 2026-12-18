@@ -24,7 +24,6 @@ export function createRunState({
     guest,
     peer,
     pricing,
-    reportedCostUsd: undefined,
     stopId,
     approvalPending: null,
     peerPending: null, // 等待其它 bot 回复时的名字列表
@@ -158,11 +157,6 @@ export function applyDshEvent(state, evt) {
         markTerminal(state, 'error');
       }
       return;
-    case 'cost': {
-      const usd = Number(evt.usd);
-      if (Number.isFinite(usd) && usd >= 0) state.reportedCostUsd = usd;
-      return;
-    }
     default:
       return;
   }
@@ -490,9 +484,7 @@ export function renderCard(state) {
   }
 
   body.push(...toolsSummaryPanel(state));
-  if (state.reportedCostUsd !== undefined && state.reportedCostUsd !== null) {
-    body.push(note(`💰 本次费用：${formatUsd(state.reportedCostUsd)}`));
-  } else if (state.pricing !== undefined) {
+  if (state.pricing !== undefined) {
     if (state.pricing === null) {
       body.push(note('💰 本次费用：暂不可用（未取到模型单价）'));
     } else {
