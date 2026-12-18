@@ -295,7 +295,14 @@ export function createBridge({
   const getScope = (scope) => {
     let st = scopeStates.get(scope);
     if (!st) {
-      st = { scope, queue: [], running: false, active: null };
+      st = {
+        scope,
+        queue: [],
+        running: false,
+        active: null,
+        prepQueue: [],
+        prepChain: Promise.resolve(),
+      };
       scopeStates.set(scope, st);
     }
     return st;
@@ -992,71 +999,22 @@ export function createBridge({
         senderName: msg.senderName,
       };
       const text = (msg.content ?? '').trim();
+      ctx.text = text;
 
       if (text.startsWith('/') && (await handleCommand(ctx, text))) return;
 
-      let attachments = { dir: null, files: [], errors: [] };
-      if (msg.resources?.length > 0) {
-        if (mediaRootDir) {
-          try {
-            attachments = await downloadInboundAttachments({
-              channel,
-              msg,
-              scope,
-              mediaRoot: mediaRootDir,
-              limits: config.attachments,
-              log,
-            });
-          } catch (err) {
-            log.warn('附件下载异常', { scope, error: errorMessage(err) });
-            attachments.errors.push(`附件处理失败：${errorMessage(err)}`);
-          }
-        } else {
-          attachments.errors.push('未配置附件目录');
-        }
-      }
-      ctx.attachments = attachments.files;
-      ctx.attachmentDir = attachments.dir;
-      ctx.attachmentErrors = attachments.errors;
-
-      if (!text && attachments.files.length === 0) {
-        if (msg.resources?.length > 0) {
-          await reply(
-            ctx,
-            `⚠️ 附件处理失败：${attachments.errors.join('；') || '没有可读取的附件'}`,
-          );
-        } else {
-          await reply(ctx, '在的～直接说你要做什么，或者发 `/help` 看命令。');
-        }
+      if (!text && !(msg.resources?.length > 0)) {
+        await reply(ctx, '在的～直接说你要做什么，或者发 `/help` 看命令。');
         return;
       }
-      if (attachments.errors.length > 0) {
-        try {
-          await reply(ctx, `⚠️ 部分附件未处理：${attachments.errors.slice(0, 3).join('；')}`);
-        } catch {
-          // 提示失败不影响任务入队。
-        }
-      }
 
-      if (isOwner && ctx.msg.chatType === 'group' && relayEnabled) {
-        try {
-          ctx.peers = await listPeersForChat(ctx.chatId);
-        } catch (err) {
-          log.warn('获取群内可协作 bot 失败', { chatId: ctx.chatId, error: errorMessage(err) });
-          ctx.peers = [];
-        }
-      }
-      if (isOwner && linearService) {
-        ctx.linear = createLinearHandle(ctx);
-      }
-
-      log.info(isOwner ? '开始处理消息' : '开始处理访客消息', {
+      log.info(isOwner ? '收到消息，等待准备' : '收到访客消息，等待准备', {
         scope,
         textLen: text.length,
-        resources: attachments.files.length,
+        resources: msg.resources?.length ?? 0,
         sender: maskId(msg.senderId),
       });
-      enqueue(ctx);
+      schedulePreparation(getScope(ctx.scope), ctx);
     } catch (err) {
       log.error('处理消息失败', { error: errorMessage(err) });
     }
@@ -1095,14 +1053,14 @@ export function createBridge({
         if (ctx.msg.chatType === 'group') {
           lines.push(`- 本群访客：${access.isGroupEnabled(ctx.chatId) ? '已开启' : '未开启'}`);
         }
-        lines.push(`- 运行中：${st.active ? '是' : '否'}`);
-        lines.push(`- 排队消息：${st.queue.length}`);
+        lines.push(`- 运行中：${st.active || st.prepQueue.length > 0 ? '是' : '否'}`);
+        lines.push(`- 排队消息：${st.queue.length + st.prepQueue.length}`);
         await reply(ctx, lines.join('\n'));
         return true;
       }
       case 'new':
       case 'reset': {
-        if (st.active) {
+        if (st.active || st.prepQueue.length > 0) {
           await reply(ctx, '当前有任务在运行，先发 `/stop` 再 `/new`。');
           return true;
         }
@@ -1111,7 +1069,7 @@ export function createBridge({
         return true;
       }
       case 'cd': {
-        if (st.active) {
+        if (st.active || st.prepQueue.length > 0) {
           await reply(ctx, '当前有任务在运行，先发 `/stop` 再 `/cd`。');
           return true;
         }
@@ -1261,13 +1219,15 @@ export function createBridge({
         return true;
       }
       case 'stop': {
-        if (!st.active) {
+        const hasPendingPreparation = st.prepQueue.length > 0;
+        if (!st.active && !hasPendingPreparation) {
           await reply(ctx, '当前没有运行中的任务。');
           return true;
         }
         cancelQueuedLinear(st);
         st.queue.length = 0;
-        stopActiveRun(st.active);
+        for (const preparing of st.prepQueue) preparing.cancelRequested = true;
+        if (st.active) stopActiveRun(st.active);
         log.info('用户请求停止', { scope: ctx.scope });
         await reply(ctx, '⏹ 正在停止…');
         return true;
@@ -1291,6 +1251,94 @@ export function createBridge({
       log.warn('获取群名称失败', { chatId, error: errorMessage(err) });
       return undefined;
     }
+  }
+
+  async function prepareAndEnqueue(ctx) {
+    const text = ctx.text ?? '';
+    let attachments = { dir: null, files: [], errors: [] };
+    if (ctx.msg.resources?.length > 0) {
+      if (mediaRootDir) {
+        try {
+          attachments = await downloadInboundAttachments({
+            channel,
+            msg: ctx.msg,
+            scope: ctx.scope,
+            mediaRoot: mediaRootDir,
+            limits: config.attachments,
+            log,
+          });
+        } catch (err) {
+          log.warn('附件下载异常', { scope: ctx.scope, error: errorMessage(err) });
+          attachments.errors.push(`附件处理失败：${errorMessage(err)}`);
+        }
+      } else {
+        attachments.errors.push('未配置附件目录');
+      }
+    }
+    ctx.attachments = attachments.files;
+    ctx.attachmentDir = attachments.dir;
+    ctx.attachmentErrors = attachments.errors;
+    if (ctx.cancelRequested || closed) return;
+
+    if (!text && attachments.files.length === 0) {
+      if (ctx.msg.resources?.length > 0) {
+        await reply(
+          ctx,
+          `⚠️ 附件处理失败：${attachments.errors.join('；') || '没有可读取的附件'}`,
+        );
+      } else {
+        await reply(ctx, '在的～直接说你要做什么，或者发 `/help` 看命令。');
+      }
+      return;
+    }
+    if (attachments.errors.length > 0) {
+      try {
+        await reply(ctx, `⚠️ 部分附件未处理：${attachments.errors.slice(0, 3).join('；')}`);
+      } catch {
+        // 提示失败不影响任务入队。
+      }
+    }
+
+    if (ctx.isOwner && ctx.msg.chatType === 'group' && relayEnabled) {
+      try {
+        ctx.peers = await listPeersForChat(ctx.chatId);
+      } catch (err) {
+        log.warn('获取群内可协作 bot 失败', { chatId: ctx.chatId, error: errorMessage(err) });
+        ctx.peers = [];
+      }
+    }
+    if (ctx.cancelRequested || closed) return;
+    if (ctx.isOwner && linearService) {
+      ctx.linear = createLinearHandle(ctx);
+    }
+    if (ctx.cancelRequested || closed) {
+      ctx.linear?.cancel?.('排队中被停止');
+      return;
+    }
+
+    log.info(ctx.isOwner ? '开始处理消息' : '开始处理访客消息', {
+      scope: ctx.scope,
+      textLen: text.length,
+      resources: attachments.files.length,
+      sender: maskId(ctx.senderId),
+    });
+    enqueue(ctx);
+  }
+
+  function schedulePreparation(st, ctx) {
+    ctx.cancelRequested = false;
+    st.prepQueue.push(ctx);
+    const task = async () => {
+      try {
+        if (ctx.cancelRequested || closed) return;
+        await prepareAndEnqueue(ctx);
+      } catch (err) {
+        log.error('准备消息失败', { scope: ctx.scope, error: errorMessage(err) });
+      } finally {
+        st.prepQueue = st.prepQueue.filter((item) => item !== ctx);
+      }
+    };
+    st.prepChain = st.prepChain.then(task);
   }
 
   function enqueue(ctx) {
