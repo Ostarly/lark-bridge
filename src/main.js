@@ -191,6 +191,14 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
         }
       });
     }
+    if (linear) {
+      try {
+        await linear.reconcilePending();
+      } catch (err) {
+        log.warn('Linear 对账失败', { error: errorMessage(err) });
+      }
+    }
+
     await channel.connect();
     log.info('飞书长连接已建立', {
       profile: profileInfo.name,
@@ -201,14 +209,6 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       await bridge.registerRelayPeer?.();
     } catch (err) {
       log.warn('注册 relay peer 失败', { error: errorMessage(err) });
-    }
-
-    if (linear) {
-      try {
-        await linear.reconcilePending();
-      } catch (err) {
-        log.warn('Linear 对账失败', { error: errorMessage(err) });
-      }
     }
 
     try {
@@ -232,6 +232,23 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
         await guard.close();
       } catch {
         // 尽力而为。
+      }
+      if (linear?.flush) {
+        let timedOut = false;
+        try {
+          await Promise.race([
+            linear.flush(),
+            new Promise((resolve) => {
+              setTimeout(() => {
+                timedOut = true;
+                resolve();
+              }, 5000);
+            }),
+          ]);
+        } catch (err) {
+          log.warn('等待 Linear 同步失败', { error: errorMessage(err) });
+        }
+        if (timedOut) log.warn('等待 Linear 同步超时，留待下次启动补写');
       }
       lock.release();
       process.exit(0);
