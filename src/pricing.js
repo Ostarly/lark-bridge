@@ -50,6 +50,17 @@ function toPrice(value) {
   return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
+export function parseModelPricing(entry) {
+  const p = entry?.pricing;
+  if (!p) return null;
+  const prompt = toPrice(p.prompt);
+  const completion = toPrice(p.completion);
+  if (prompt === undefined || completion === undefined) return null;
+  const cacheRead = toPrice(p.input_cache_read ?? p.cache_read) ?? 0;
+  const cacheWrite = toPrice(p.input_cache_write ?? p.cache_write) ?? prompt;
+  return { currency: 'USD', prompt, completion, cacheRead, cacheWrite };
+}
+
 /**
  * 从 Magpie 网关的 /v1/models 读取当前模型的 pricing（每 token 单价，USD 约定）。
  * 读不到返回 null，卡片会显示“暂不可用”，不影响主流程。
@@ -104,20 +115,13 @@ export async function fetchModelPricing({ dshHome, provider, model, fetchImpl = 
     }
     const data = await res.json();
     const entry = (data?.data ?? []).find((m) => m?.id === model);
-    const p = entry?.pricing;
-    if (!p) {
-      log?.warn('模型未返回单价', { model });
+    const pricing = parseModelPricing(entry);
+    if (!pricing) {
+      if (!entry?.pricing) log?.warn('模型未返回单价', { model });
+      else log?.warn('模型单价字段不完整', { model, pricingKeys: Object.keys(entry.pricing) });
       return null;
     }
-    const prompt = toPrice(p.prompt);
-    const completion = toPrice(p.completion);
-    if (prompt === undefined || completion === undefined) {
-      log?.warn('模型单价字段不完整', { model, pricingKeys: Object.keys(p) });
-      return null;
-    }
-    const cacheRead = toPrice(p.input_cache_read ?? p.cache_read) ?? 0;
-    const cacheWrite = toPrice(p.input_cache_write ?? p.cache_write) ?? prompt;
-    return { currency: 'USD', prompt, completion, cacheRead, cacheWrite };
+    return pricing;
   } catch (err) {
     log?.warn('获取模型单价异常', { error: err instanceof Error ? err.message : String(err) });
     return null;

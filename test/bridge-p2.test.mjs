@@ -73,3 +73,28 @@ test('群完成通知：状态文案、开关与 @ 触发人', async () => {
     mentions: [{ openId: 'ou_guest', name: '访客小李' }],
   });
 });
+
+test('buildTaskPrompt：peers 列表与协作上下文', () => {
+  const ctx = {
+    guest: false,
+    isOwner: true,
+    scope: 'oc_1:om_root:peer:ou_bot2',
+    msg: { senderName: 'bot2', content: '这段不应进入任务正文' },
+    displaySenderName: '本人',
+    originalRequester: { openId: 'ou_owner', name: '本人' },
+    taskText: '帮我验证 X',
+    peer: { fromBotName: 'bot1', fromAppId: 'cli_a', fromBotOpenId: 'ou_bot1', chain: ['cli_a'], token: 't' },
+    peers: [{ name: 'bot3', openId: 'ou_bot3' }],
+    attachments: [],
+  };
+  const prompt = buildTaskPrompt(ctx, { cwd: '/tmp' });
+  assert.ok(prompt.includes('<relay_context>'));
+  assert.ok(prompt.includes('来自 bot「bot1」'));
+  assert.ok(prompt.includes('帮我验证 X'));
+  assert.ok(!prompt.includes('这段不应进入任务正文'));
+  assert.ok(prompt.includes('用户：本人'));
+  assert.ok(prompt.includes('<peers>'));
+  assert.ok(prompt.includes('- bot3'));
+  assert.ok(prompt.includes('ask_peer'));
+  assert.ok(prompt.includes('lark-bridge relay ask'));
+});

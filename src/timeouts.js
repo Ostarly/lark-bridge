@@ -32,21 +32,24 @@ export function timeoutText(kind, timeouts) {
 /**
  * 轮询用纯函数：返回 'idle' | 'maxTurn' | null。
  * - 用户已发起停止、或已有超时标记时不再触发；
- * - 等待本人授权时暂停空闲计时；
- * - 整轮计时从 run 开始算总时长（授权等待也计入）。
+ * - 等待本人授权 / 等待其它 bot 协作时暂停空闲计时；
+ * - 整轮计时从 run 开始算总时长（等待也计入）。
  */
 export function checkTimeout({
   now,
   startedAt,
   lastActivityAt,
   approvalPending = false,
+  peerPending = false,
   stopping = false,
   timeoutKind = null,
   idleMs = 0,
   maxTurnMs = 0,
 }) {
   if (timeoutKind || stopping) return null;
-  if (idleMs > 0 && !approvalPending && now - lastActivityAt > idleMs) return 'idle';
+  if (idleMs > 0 && !approvalPending && !peerPending && now - lastActivityAt > idleMs) {
+    return 'idle';
+  }
   if (maxTurnMs > 0 && now - startedAt > maxTurnMs) return 'maxTurn';
   return null;
 }

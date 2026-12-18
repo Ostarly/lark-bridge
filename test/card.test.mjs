@@ -309,3 +309,46 @@ test('renderStaleCard：桥重启遗留卡片', () => {
   assert.equal(card.config.streaming_mode, false);
   assert.ok(JSON.stringify(card).includes('桥重启，任务已中止'));
 });
+
+test('协作卡片：协作标签与等待 bot 状态', () => {
+  const state = createRunState({ peer: true, stopId: 'stop-peer' });
+  let card = renderCard(state);
+  assert.ok(card.header.text_tag_list.some((tag) => tag.text.content === '协作'));
+  state.peerPending = ['bot2', 'bot3'];
+  card = renderCard(state);
+  assert.equal(card.header.title.content, 'DSH · 等待 bot 协作');
+  assert.equal(card.header.template, 'blue');
+  assert.ok(JSON.stringify(card).includes('等待 bot 协作：bot2、bot3'));
+  assert.equal(summaryText(state), '等待 bot 协作');
+  state.peerPending = null;
+  assert.equal(renderCard(state).header.title.content, 'DSH · 正在启动');
+});
+
+test('多 agent 卡片：agent 标签与 CLI 报告费用', () => {
+  const state = createRunState({ agentLabel: 'Claude', stopId: 'stop-claude' });
+  let card = renderCard(state);
+  assert.equal(card.header.title.content, 'Claude · 正在启动');
+  assert.ok(JSON.stringify(card).includes('正在启动 Claude'));
+  applyDshEvent(state, { type: 'cost', usd: 0.012345 });
+  card = renderCard(state);
+  assert.ok(JSON.stringify(card).includes('本次费用：$0.012345'));
+
+  const peer = createRunState({ agentLabel: 'Codex' });
+  applyExit(peer, { code: 2, stderrTail: 'boom' }, { label: 'Codex' });
+  assert.ok(peer.error.includes('Codex 退出码 2'));
+  const pc = renderCard(peer);
+  assert.equal(pc.header.title.content, 'Codex · 出错了');
+});
+
+test('Claude 流式增量：连续 text_delta 不插入空行，完整消息块仍分段', () => {
+  const state = createRunState({ agentLabel: 'Claude', stopId: 's' });
+  for (const ch of ['咋', '啦', '？']) {
+    applyDshEvent(state, { type: 'text', text: ch, append: true });
+  }
+  assert.equal(state.blocks.length, 1);
+  assert.equal(state.blocks[0].content, '咋啦？');
+
+  applyDshEvent(state, { type: 'text', text: '第二段' });
+  assert.equal(state.blocks.length, 1);
+  assert.equal(state.blocks[0].content, '咋啦？\n\n第二段');
+});

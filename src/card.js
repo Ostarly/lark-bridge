@@ -6,15 +6,28 @@ const TOOL_RESULT_SUMMARY_LIMIT = 300;
 
 export const CARD_TEXT_LIMIT = 12000;
 
-export function createRunState({ cwd, model, subtitle, guest = false, pricing, stopId } = {}) {
+export function createRunState({
+  cwd,
+  model,
+  subtitle,
+  guest = false,
+  peer = false,
+  pricing,
+  stopId,
+  agentLabel = 'DSH',
+} = {}) {
   return {
     cwd,
     model,
+    agentLabel,
     subtitle,
     guest,
+    peer,
     pricing,
+    reportedCostUsd: undefined,
     stopId,
     approvalPending: null,
+    peerPending: null, // 等待其它 bot 回复时的名字列表
     sessionId: undefined,
     phase: 'starting', // starting | thinking | tool_running | generating
     thinking: [],
@@ -45,10 +58,12 @@ function markTerminal(state, terminal) {
   if (!state.finishedAt) state.finishedAt = Date.now();
 }
 
-function appendTextBlock(state, text) {
+function appendTextBlock(state, text, { append = false } = {}) {
   if (typeof text !== 'string' || !text) return;
   const last = state.blocks[state.blocks.length - 1];
-  if (last && last.kind === 'text') {
+  if (append && last && last.kind === 'text') {
+    last.content += text;
+  } else if (last && last.kind === 'text') {
     last.content = last.content ? `${last.content}\n\n${text}` : text;
   } else {
     state.blocks.push({ kind: 'text', content: text });
@@ -83,7 +98,9 @@ export function applyDshEvent(state, evt) {
       return;
     case 'text':
       if (evt.text) {
-        appendTextBlock(state, evt.text);
+        // Claude 的 stream-json 会逐 token 发 text_delta；append 表示同一段文本的连续增量，
+        // 不能像完整消息块那样插入空行。
+        appendTextBlock(state, evt.text, { append: evt.append === true });
         state.phase = 'generating';
       }
       return;
@@ -122,7 +139,7 @@ export function applyDshEvent(state, evt) {
         state.error = null;
         markTerminal(state, 'interrupted');
       } else if (kind === 'error') {
-        state.error = evt.reason?.error?.message || evt.reason?.message || 'DSH 运行失败';
+        state.error = evt.reason?.error?.message || evt.reason?.message || `${state.agentLabel || 'DSH'} 运行失败`;
         markTerminal(state, 'error');
       } else if (kind === 'interrupted' || kind === 'cancelled' || kind === 'aborted') {
         markTerminal(state, 'interrupted');
@@ -137,17 +154,23 @@ export function applyDshEvent(state, evt) {
         state.error = null;
         markTerminal(state, 'interrupted');
       } else {
-        state.error = evt.message || 'DSH 运行失败';
+        state.error = evt.message || `${state.agentLabel || 'DSH'} 运行失败`;
         markTerminal(state, 'error');
       }
       return;
+    case 'cost': {
+      const usd = Number(evt.usd);
+      if (Number.isFinite(usd) && usd >= 0) state.reportedCostUsd = usd;
+      return;
+    }
     default:
       return;
   }
 }
 
 /** DSH 进程退出后补齐终止状态（例如被 /stop 杀掉或异常退出）。 */
-export function applyExit(state, exit, { stopping = false, timeoutKind = null } = {}) {
+export function applyExit(state, exit, { stopping = false, timeoutKind = null, label } = {}) {
+  const agentLabel = label || state.agentLabel || 'DSH';
   if (timeoutKind || state.terminal === 'timeout') {
     if (state.terminal !== 'done') {
       state.timeoutKind = state.timeoutKind || timeoutKind || 'idle';
@@ -168,17 +191,17 @@ export function applyExit(state, exit, { stopping = false, timeoutKind = null } 
   }
   if (!state.terminal) {
     if (exit?.spawnError) {
-      state.error = `启动 DSH 失败：${exit.spawnError}`;
+      state.error = `启动 ${agentLabel} 失败：${exit.spawnError}`;
       markTerminal(state, 'error');
     } else if (exit?.code !== 0) {
       const last = String(exit?.stderrTail || '').trim().split('\n').pop() || '';
-      state.error = `DSH 退出码 ${exit?.code ?? '未知'}${last ? `：${last.slice(0, 300)}` : ''}`;
+      state.error = `${agentLabel} 退出码 ${exit?.code ?? '未知'}${last ? `：${last.slice(0, 300)}` : ''}`;
       markTerminal(state, 'error');
     } else {
       markTerminal(state, 'done');
     }
   } else if (state.terminal === 'done' && typeof exit?.code === 'number' && exit.code !== 0) {
-    state.error = `DSH 退出码 ${exit.code}`;
+    state.error = `${agentLabel} 退出码 ${exit.code}`;
     markTerminal(state, 'error');
     state.finishedAt = Date.now();
   }
@@ -250,6 +273,9 @@ function statusOf(state) {
   if (state.approvalPending) {
     return { text: '等待本人授权', template: 'orange', icon: 'time_outlined', iconColor: 'orange', tagColor: 'orange' };
   }
+  if (state.peerPending) {
+    return { text: '等待 bot 协作', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
+  }
   if (state.phase === 'tool_running') {
     return { text: '正在调用工具', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
   }
@@ -268,7 +294,7 @@ function cardHeader(state) {
   return {
     template: s.template,
     icon: { tag: 'standard_icon', token: s.icon, color: s.iconColor },
-    title: { tag: 'plain_text', content: `DSH · ${s.text}` },
+    title: { tag: 'plain_text', content: `${state.agentLabel || 'DSH'} · ${s.text}` },
     text_tag_list: [
       {
         tag: 'text_tag',
@@ -281,6 +307,15 @@ function cardHeader(state) {
               tag: 'text_tag',
               text: { tag: 'plain_text', content: '访客只读' },
               color: 'orange',
+            },
+          ]
+        : []),
+      ...(state.peer
+        ? [
+            {
+              tag: 'text_tag',
+              text: { tag: 'plain_text', content: '协作' },
+              color: 'blue',
             },
           ]
         : []),
@@ -396,10 +431,11 @@ function placeholder(state) {
   if (state.terminal === 'timeout') return `⏱ ${state.timeoutText || '已超时'}`;
   if (state.terminal === 'interrupted') return '_⏹ 任务已中止_';
   if (state.stopping) return '⏹ 正在停止…';
+  if (state.peerPending) return '🤝 等待其他 bot 回复…';
   if (state.phase === 'tool_running') return '🧰 正在调用工具…';
   if (state.phase === 'generating') return '✍️ 正在生成…';
   if (state.phase === 'thinking') return '🧠 正在思考…';
-  return '⏳ 正在启动 DSH…';
+  return `⏳ 正在启动 ${state.agentLabel || 'DSH'}…`;
 }
 
 function lastText(state) {
@@ -433,6 +469,9 @@ export function renderCard(state) {
       ),
     );
   }
+  if (running && state.peerPending?.length) {
+    body.push(note(`🤝 等待 bot 协作：${truncate(state.peerPending.join('、'), 200)}`));
+  }
 
   const hasText = state.blocks.some((b) => b.kind === 'text' && b.content.trim());
   const hasTools = state.tools.length > 0;
@@ -451,7 +490,9 @@ export function renderCard(state) {
   }
 
   body.push(...toolsSummaryPanel(state));
-  if (state.pricing !== undefined) {
+  if (state.reportedCostUsd !== undefined && state.reportedCostUsd !== null) {
+    body.push(note(`💰 本次费用：${formatUsd(state.reportedCostUsd)}`));
+  } else if (state.pricing !== undefined) {
     if (state.pricing === null) {
       body.push(note('💰 本次费用：暂不可用（未取到模型单价）'));
     } else {
@@ -467,7 +508,7 @@ export function renderCard(state) {
       behaviors: [{ type: 'callback', value: { cmd: 'lark_dsh_stop', id: state.stopId } }],
     });
   }
-  if (body.length === 0) body.push(note('⏳ 正在启动 DSH…'));
+  if (body.length === 0) body.push(note(`⏳ 正在启动 ${state.agentLabel || 'DSH'}…`));
 
   return {
     schema: '2.0',

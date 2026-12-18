@@ -31,6 +31,7 @@ test('checkTimeout：空闲/整轮/暂停规则', () => {
   };
   assert.equal(checkTimeout(base), 'idle');
   assert.equal(checkTimeout({ ...base, approvalPending: true }), null);
+  assert.equal(checkTimeout({ ...base, peerPending: true }), null);
   assert.equal(checkTimeout({ ...base, stopping: true }), null);
   assert.equal(checkTimeout({ ...base, timeoutKind: 'idle' }), null);
   assert.equal(checkTimeout({ ...base, now: 500 }), null);

@@ -5,13 +5,16 @@ import { AccessStore } from './access.js';
 import { ActiveRunStore } from './active-runs.js';
 import { ApprovalManager } from './approvals.js';
 import { createBridge } from './bridge.js';
-import { loadConfig } from './config.js';
-import { prepareDshHome, resolveDsh } from './dsh.js';
+import { expandHome, loadConfig } from './config.js';
+import { resolveAgentRuntime } from './agent-runtime.js';
+import { fetchCodexModelPricing } from './codex.js';
 import { startGuardServer } from './guard-server.js';
 import { InstanceLock } from './lock.js';
 import { cleanupOldMedia } from './media.js';
+import { createLinearService } from './linear.js';
 import { errorMessage, initLog, log } from './log.js';
 import { fetchModelPricing } from './pricing.js';
+import { ensureRelaySecret } from './relay.js';
 import { resolveProfile } from './profiles.js';
 import { SessionStore } from './sessions.js';
 
@@ -59,8 +62,24 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
     initLog(join(stateDir, 'logs'));
     const cleanedMedia = cleanupOldMedia(join(stateDir, 'media'), config.attachments.ttlDays);
     if (cleanedMedia > 0) log.info('清理过期附件目录', { count: cleanedMedia });
-    const dsh = resolveDsh(config, stateDir);
-    prepareDshHome(dsh);
+    let relaySecret = null;
+    if (config.relay?.enabled) {
+      const secretFile = config.relay.secretFile
+        ? expandHome(config.relay.secretFile)
+        : join(profileInfo.rootDir, 'relay.secret');
+      try {
+        relaySecret = ensureRelaySecret(secretFile, { log });
+      } catch (err) {
+        log.warn('初始化 bot 协作密钥失败，协作功能已禁用', { error: errorMessage(err) });
+      }
+    }
+    const linear = await createLinearService({
+      config,
+      rootDir: profileInfo.rootDir,
+      stateDir,
+      log,
+    });
+    const agent = resolveAgentRuntime({ config, stateDir });
 
     log.info('bridge 启动', {
       profile: profileInfo.name,
@@ -69,18 +88,33 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       domain: config.domain,
       workspace: config.workspace,
       permissionMode: config.permissionMode,
-      model: `${dsh.provider}/${dsh.model}`,
+      agent: agent.type,
+      model: agent.modelLabel,
       timeouts: config.timeouts,
+      relay: Boolean(relaySecret),
+      linear: Boolean(linear),
     });
 
-    const pricing = await fetchModelPricing({
-      dshHome: dsh.home,
-      provider: dsh.provider,
-      model: dsh.model,
-      log,
-    });
-    if (pricing) log.info('模型单价已加载', { model: `${dsh.provider}/${dsh.model}`, ...pricing });
-    else log.warn('未获取到模型单价，卡片将显示暂不可用', { model: `${dsh.provider}/${dsh.model}` });
+    let pricing;
+    if (agent.type === 'dsh') {
+      pricing = await fetchModelPricing({
+        dshHome: agent.dsh.home,
+        provider: agent.dsh.provider,
+        model: agent.dsh.model,
+        log,
+      });
+    } else if (agent.type === 'codex') {
+      pricing = await fetchCodexModelPricing({
+        codexHome: agent.ownerHome,
+        provider: agent.codexProvider,
+        model: agent.model,
+        log,
+      });
+    }
+    if (agent.type === 'dsh' || agent.type === 'codex') {
+      if (pricing) log.info('模型单价已加载', { model: agent.modelLabel, ...pricing });
+      else log.warn('未获取到模型单价，卡片将显示暂不可用', { model: agent.modelLabel });
+    }
 
     const store = new SessionStore(join(stateDir, 'sessions.json'));
     const access = new AccessStore(join(stateDir, 'access.json'));
@@ -98,6 +132,13 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
         dmMode: 'open',
         requireMention: true,
         respondToMentionAll: false,
+        botLoopGuard: {
+          enabled: true,
+          windowMs: 60_000,
+          maxBotMentions: 30,
+          scope: 'chat+sender',
+          onTrip: 'reject',
+        },
       },
       safety: { chatQueue: { enabled: false } },
       resolveSenderNames: true,
@@ -116,16 +157,19 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
     bridge = createBridge({
       config,
       channel,
-      dsh,
+      agent,
       store,
       access,
       approvals,
       guardUrl: guard.url,
-      pricing: pricing ?? null,
+      pricing: agent.type === 'dsh' || agent.type === 'codex' ? (pricing ?? null) : undefined,
       activeRuns,
       timeouts: config.timeouts,
       profile: profileInfo.name,
       stateDir,
+      relaySecret: relaySecret ?? null,
+      rootDir: profileInfo.rootDir,
+      linear,
     });
     await bridge.init();
     if (process.env.LARK_DSH_DEBUG === '1') {
@@ -151,6 +195,20 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       profile: profileInfo.name,
       bot: channel.botIdentity?.name ?? '未知',
     });
+
+    try {
+      await bridge.registerRelayPeer?.();
+    } catch (err) {
+      log.warn('注册 relay peer 失败', { error: errorMessage(err) });
+    }
+
+    if (linear) {
+      try {
+        await linear.reconcilePending();
+      } catch (err) {
+        log.warn('Linear 对账失败', { error: errorMessage(err) });
+      }
+    }
 
     try {
       await bridge.recoverActiveRuns(staleRuns);

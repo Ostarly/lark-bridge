@@ -1,0 +1,471 @@
+#!/usr/bin/env node
+// Minimal stdio MCP server exposing lark-bridge tools to Claude Code / Codex.
+// All privileged work is authorized through the local guard server using the
+// per-run token inherited from the agent process environment.
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+
+const ROLE = process.env.LARK_DSH_GUARD_ROLE || '';
+const SERVER_NAME = 'lark_bridge';
+const SERVER_VERSION = '0.1.0';
+const MAX_READ_BYTES = 512 * 1024;
+const MAX_GLOB_RESULTS = 200;
+const MAX_GREP_RESULTS = 100;
+
+function expandHome(p) {
+  let value = String(p ?? '');
+  if (value === '~') value = homedir();
+  else if (value.startsWith('~/')) value = join(homedir(), value.slice(2));
+  return value;
+}
+
+function baseCwd() {
+  return process.env.LARK_BRIDGE_CWD || process.cwd();
+}
+
+function resolveToolPath(input) {
+  const raw = typeof input === 'string' && input.trim() ? input.trim() : '.';
+  const expanded = expandHome(raw);
+  return isAbsolute(expanded) ? resolve(expanded) : resolve(baseCwd(), expanded);
+}
+
+function send(obj) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+}
+
+function postJson(path, payload) {
+  const base = process.env.LARK_DSH_GUARD_URL;
+  const token = process.env.LARK_DSH_GUARD_TOKEN;
+  if (!base || !token) return Promise.reject(new Error('guard 未配置'));
+  const url = new URL(base);
+  const body = JSON.stringify({ token, ...payload });
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: url.hostname,
+        port: url.port || 80,
+        path,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+        },
+      },
+      (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          data += chunk;
+        });
+        res.on('end', () => {
+          try {
+            const parsed = data ? JSON.parse(data) : {};
+            if (res.statusCode && res.statusCode >= 400) {
+              reject(new Error(parsed.error || `guard HTTP ${res.statusCode}`));
+            } else {
+              resolve(parsed);
+            }
+          } catch (err) {
+            reject(err);
+          }
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+async function guard(tool, input) {
+  const r = await postJson('/guard', { tool, input });
+  if (r.decision === 'allow') return { ok: true };
+  return { ok: false, error: r.reason || '本人未授权本次访问' };
+}
+
+function toolDefinition({ name, description, properties, required = [] }) {
+  return {
+    name,
+    description,
+    inputSchema: {
+      type: 'object',
+      properties: properties || {},
+      ...(required.length > 0 ? { required } : {}),
+      additionalProperties: false,
+    },
+  };
+}
+
+const READ_TOOLS = [
+  toolDefinition({
+    name: 'read_file',
+    description:
+      '读取本机文本文件（需要本人授权的访客文件会被拦截；本人附件免授权）。path 可为绝对路径或相对本人工作目录。返回带行号的内容，可配合 offset/limit。',
+    properties: {
+      path: { type: 'string', description: '文件路径' },
+      offset: { type: 'number', description: '起始行（1 开始，可选）' },
+      limit: { type: 'number', description: '最多读取行数（默认 2000）' },
+    },
+    required: ['path'],
+  }),
+  toolDefinition({
+    name: 'glob',
+    description:
+      '按 glob 模式查找本机文件（如 **/*.md）；访问本人目录需授权。返回相对工作目录的路径。',
+    properties: {
+      pattern: { type: 'string', description: 'glob 模式' },
+      path: { type: 'string', description: '起始目录（可选）' },
+    },
+    required: ['pattern'],
+  }),
+  toolDefinition({
+    name: 'grep',
+    description:
+      '在本机文本文件中按正则搜索内容（访问本人目录需授权）；返回 path:line: 匹配内容。',
+    properties: {
+      pattern: { type: 'string', description: '正则表达式' },
+      path: { type: 'string', description: '起始目录（可选）' },
+    },
+    required: ['pattern'],
+  }),
+];
+
+const FEISHU_TOOLS = [
+  toolDefinition({
+    name: 'feishu_read_doc',
+    description:
+      '读取飞书/Lark 云文档内容。传入文档 URL（docx/wiki/sheets 等）。读取他人私有文档可能需要本人授权；已对本群聊开放的文档免授权。只读，不会修改文档。',
+    properties: { url: { type: 'string', description: '飞书文档 URL' } },
+    required: ['url'],
+  }),
+  toolDefinition({
+    name: 'feishu_search_messages',
+    description:
+      '以本人身份按关键词搜索飞书消息。访问本人飞书消息需要本人授权；被拒绝时会返回未授权。只读，不会发送消息。',
+    properties: {
+      query: { type: 'string', description: '搜索关键词' },
+      limit: { type: 'number', description: '返回条数（默认 10，最大 20）' },
+    },
+    required: ['query'],
+  }),
+];
+
+const OWNER_TOOLS = [
+  toolDefinition({
+    name: 'send_attachment',
+    description:
+      '把本机图片/文件发送到当前飞书聊天（群聊会发在当前话题）。传入本机已存在的绝对路径；支持多张图片/多个文件，可带一段说明。',
+    properties: {
+      images: { type: 'array', items: { type: 'string' }, description: '图片绝对路径列表' },
+      files: { type: 'array', items: { type: 'string' }, description: '文件绝对路径列表' },
+      caption: { type: 'string', description: '可选说明文字' },
+    },
+  }),
+  toolDefinition({
+    name: 'list_peers',
+    description:
+      '列出本群可协作的其它 bot 名称（仅本人发起的任务可用）。需要其它 bot 验证或分担工作时，先用它确认名字，再调用 ask_peer。',
+    properties: {},
+  }),
+  toolDefinition({
+    name: 'ask_peer',
+    description:
+      '向一个或多个其它 bot 请求协作并等待回答（仅本人发起的任务可用）。asks 为 { peer, message } 列表，可并行分发多个任务。',
+    properties: {
+      asks: {
+        type: 'array',
+        description: '协作任务列表',
+        items: {
+          type: 'object',
+          properties: {
+            peer: { type: 'string', description: '目标 bot 名称' },
+            message: { type: 'string', description: '要对方验证或处理的任务' },
+          },
+          required: ['peer', 'message'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['asks'],
+  }),
+];
+
+function listTools() {
+  return [...READ_TOOLS, ...FEISHU_TOOLS, ...(ROLE === 'owner' ? OWNER_TOOLS : [])];
+}
+
+async function readFileTool(args) {
+  const inputPath = String(args?.path ?? '');
+  if (!inputPath.trim()) throw new Error('path 不能为空');
+  const g = await guard('read', { path: inputPath });
+  if (!g.ok) return `无法读取：${g.error}`;
+  const file = resolveToolPath(inputPath);
+  const info = await stat(file);
+  if (!info.isFile()) return `无法读取：不是文件 ${file}`;
+  const buf = await readFile(file);
+  if (buf.includes(0)) return `无法读取：${file} 是二进制文件`;
+  let text = buf.toString('utf8');
+  if (text.length > MAX_READ_BYTES) {
+    text = text.slice(0, MAX_READ_BYTES);
+  }
+  const lines = text.split('\n');
+  const offset = Math.max(1, Number.parseInt(String(args?.offset ?? 1), 10) || 1);
+  const limit = Math.min(2000, Math.max(1, Number.parseInt(String(args?.limit ?? 2000), 10) || 2000));
+  const slice = lines.slice(offset - 1, offset - 1 + limit);
+  const numbered = slice.map((line, index) => `${offset + index}\t${line}`).join('\n');
+  const more = offset - 1 + slice.length < lines.length ? '\n…（内容未读完；可用 offset/limit 继续）' : '';
+  const clipped = text.length >= MAX_READ_BYTES ? '\n…（文件过大，已截断）' : '';
+  return `${numbered}${more}${clipped}`;
+}
+
+function globToRegExp(pattern) {
+  const source = String(pattern).replace(/\\/g, '/');
+  let out = '';
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '*') {
+      if (source[i + 1] === '*') {
+        if (source[i + 2] === '/') {
+          out += '(?:.*/)?';
+          i += 2;
+        } else {
+          out += '.*';
+          i += 1;
+        }
+      } else {
+        out += '[^/]*';
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+    } else {
+      out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`^${out}$`);
+}
+
+async function walkFiles(root, onFile) {
+  let visited = 0;
+  async function walk(dir, rel) {
+    if (visited > 5000) return;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      visited += 1;
+      if (visited > 5000) return;
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) await walk(fullPath, relPath);
+      else if (entry.isFile()) {
+        if ((await onFile(fullPath, relPath)) === false) return;
+      }
+    }
+  }
+  const info = await stat(root).catch(() => null);
+  if (!info) return;
+  if (info.isFile()) {
+    await onFile(root, root.split('/').pop() || root);
+  } else if (info.isDirectory()) {
+    await walk(root, '');
+  }
+}
+
+async function globTool(args) {
+  const pattern = typeof args?.pattern === 'string' ? args.pattern.trim() : '';
+  if (!pattern) throw new Error('pattern 不能为空');
+  const g = await guard('glob', { pattern, path: args?.path });
+  if (!g.ok) return `无法搜索：${g.error}`;
+  const root = resolveToolPath(args?.path);
+  const re = globToRegExp(pattern);
+  const byBasename = !pattern.includes('/');
+  const matches = [];
+  await walkFiles(root, async (_full, rel) => {
+    const subject = byBasename ? rel.split('/').pop() : rel;
+    if (re.test(subject)) {
+      matches.push(rel);
+      if (matches.length >= MAX_GLOB_RESULTS) return false;
+    }
+    return undefined;
+  });
+  if (matches.length === 0) return '（没有匹配的文件）';
+  const suffix = matches.length >= MAX_GLOB_RESULTS ? `\n…（仅显示前 ${MAX_GLOB_RESULTS} 个）` : '';
+  return `${matches.join('\n')}${suffix}`;
+}
+
+async function grepTool(args) {
+  const pattern = typeof args?.pattern === 'string' ? args.pattern : '';
+  if (!pattern) throw new Error('pattern 不能为空');
+  const g = await guard('grep', { pattern, path: args?.path });
+  if (!g.ok) return `无法搜索：${g.error}`;
+  const root = resolveToolPath(args?.path);
+  let re;
+  try {
+    re = new RegExp(pattern);
+  } catch {
+    re = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  }
+  const matches = [];
+  await walkFiles(root, async (full, rel) => {
+    if (matches.length >= MAX_GREP_RESULTS) return false;
+    let info;
+    try {
+      info = await stat(full);
+    } catch {
+      return undefined;
+    }
+    if (info.size > 1024 * 1024) return undefined;
+    let buf;
+    try {
+      buf = await readFile(full);
+    } catch {
+      return undefined;
+    }
+    if (buf.includes(0)) return undefined;
+    const lines = buf.toString('utf8').split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      if (re.test(lines[i])) {
+        matches.push(`${rel}:${i + 1}: ${lines[i].slice(0, 500)}`);
+        if (matches.length >= MAX_GREP_RESULTS) return false;
+      }
+    }
+    return undefined;
+  });
+  if (matches.length === 0) return '（没有匹配内容）';
+  const suffix = matches.length >= MAX_GREP_RESULTS ? `\n…（仅显示前 ${MAX_GREP_RESULTS} 条）` : '';
+  return `${matches.join('\n')}${suffix}`;
+}
+
+async function callTool(name, args) {
+  switch (name) {
+    case 'read_file':
+      return readFileTool(args ?? {});
+    case 'glob':
+      return globTool(args ?? {});
+    case 'grep':
+      return grepTool(args ?? {});
+    case 'feishu_read_doc': {
+      const r = await postJson('/feishu/doc', { url: args?.url });
+      if (!r.ok) return `无法读取文档：${r.error || '未知错误'}`;
+      return r.content || '（文档内容为空）';
+    }
+    case 'feishu_search_messages': {
+      const r = await postJson('/feishu/messages', { query: args?.query, limit: args?.limit });
+      if (!r.ok) return `无法搜索消息：${r.error || '未知错误'}`;
+      return r.content || '（没有找到消息）';
+    }
+    case 'send_attachment': {
+      if (ROLE !== 'owner') return '发送失败：仅本人可以发送附件';
+      const r = await postJson('/attachment', {
+        images: args?.images ?? [],
+        files: args?.files ?? [],
+        caption: args?.caption ?? '',
+      });
+      if (!r.ok) {
+        const errors = Array.isArray(r.errors) && r.errors.length > 0 ? `（${r.errors.join('；')}）` : '';
+        return `发送失败：${r.error || '未知错误'}${errors}`;
+      }
+      const count = Array.isArray(r.sent) ? r.sent.length : 0;
+      const extra =
+        Array.isArray(r.errors) && r.errors.length > 0 ? `；部分项失败：${r.errors.join('；')}` : '';
+      return `已发送 ${count} 项${extra}`;
+    }
+    case 'list_peers': {
+      if (ROLE !== 'owner') return '仅本人发起的任务可以查看可协作 bot';
+      const r = await postJson('/peers', {});
+      if (!r.ok) return `获取可协作 bot 失败：${r.error || '未知错误'}`;
+      const names = (Array.isArray(r.peers) ? r.peers : []).map((item) => item?.name).filter(Boolean);
+      return names.length ? names.join('\n') : '本群没有可协作的 bot。';
+    }
+    case 'ask_peer': {
+      if (ROLE !== 'owner') return '仅本人发起的任务可以请求 bot 协作';
+      const r = await postJson('/relay/ask', { asks: args?.asks });
+      const list = Array.isArray(r.results) ? r.results : [];
+      if (list.length > 0) {
+        return list
+          .map((item) =>
+            item.ok
+              ? `【${item.peer}】\n${item.answer || '（没有返回内容）'}`
+              : `【${item.peer}】失败：${item.error || '未知错误'}`,
+          )
+          .join('\n\n');
+      }
+      return `协作请求失败：${r.error || '未知错误'}`;
+    }
+    default:
+      throw new Error(`未知工具：${name}`);
+  }
+}
+
+async function handleMessage(msg) {
+  const { id, method, params } = msg;
+  const hasId = id !== undefined && id !== null;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: params?.protocolVersion || '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+      },
+    });
+    return;
+  }
+  if (method === 'notifications/initialized' || method === 'notifications/cancelled') return;
+  if (method === 'ping') {
+    if (hasId) send({ jsonrpc: '2.0', id, result: {} });
+    return;
+  }
+  if (method === 'tools/list') {
+    send({ jsonrpc: '2.0', id, result: { tools: listTools() } });
+    return;
+  }
+  if (method === 'tools/call') {
+    const name = params?.name;
+    try {
+      const text = await callTool(name, params?.arguments);
+      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: String(text) }] } });
+    } catch (err) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: `工具执行失败：${err.message}` }],
+          isError: true,
+        },
+      });
+    }
+    return;
+  }
+  if (hasId) {
+    send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+  }
+}
+
+let buffer = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  let idx;
+  while ((idx = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, idx).trim();
+    buffer = buffer.slice(idx + 1);
+    if (!line) continue;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    void handleMessage(msg);
+  }
+});
+process.stdin.on('end', () => {
+  // 等未完成请求自然跑完；否则事件循环退出。
+});
