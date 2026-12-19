@@ -58,8 +58,9 @@ export function loadConfig(stateDir) {
   const guest = {
     approvalTimeoutMs:
       Number.isFinite(approvalTimeoutMs) && approvalTimeoutMs > 0 ? approvalTimeoutMs : 120_000,
-    // 开启后所有群默认允许访客只读使用；可用 /revoke group 把单个群加入不可读例外。
-    openAllGroups: guestRaw.openAllGroups === true,
+    // 默认所有群允许访客只读使用（新 profile 也默认开放）；显式设 false 时恢复逐群开关，
+    // 单个群始终可用 /revoke group 加入不可读例外。
+    openAllGroups: guestRaw.openAllGroups !== false,
   };
 
   const attachmentsRaw = raw.attachments && typeof raw.attachments === 'object' ? raw.attachments : {};

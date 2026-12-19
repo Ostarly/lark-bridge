@@ -76,7 +76,7 @@ chmod 600 ~/.lark-dsh-bridge/config.json
 - 可选 `dsh.executable` / `dsh.installDir` / `dsh.appDir`：自动找 `DeepSeek Harness.app`，找不到时手动指定。
 - 可选 `larkCli`：`lark-cli` 可执行文件路径（默认从 PATH / Homebrew 自动找）。
 - 可选 `guest.approvalTimeoutMs`：授权卡等待时长（毫秒，默认 120000）。
-- 可选 `guest.openAllGroups`：`true` 时所有群默认开启访客只读（无需逐群 `/allow group`）；可用 `/revoke group` 把单个群加入不可读例外。默认 `false`。
+- 可选 `guest.openAllGroups`：默认 `true`，所有群默认开启访客只读（无需逐群 `/allow group`）；可用 `/revoke group` 把单个群加入不可读例外，设为 `false` 可恢复逐群开关。
 - `dsh-home` 自动创建在 `~/.lark-dsh-bridge/dsh-home/`，软链 `~/.dsh/settings.yaml`、`~/.dsh/.env`，
   并生成 headless profile 的模型 patch。
 - 可选 `timeouts`：`idleMinutes`（无 agent 输出多久算卡住，默认 30）与 `maxTurnMinutes`（整轮上限，默认 240）；`0` 关闭对应超时。触发后卡片显示“已超时”，并继续处理排队消息；等待本人授权时暂停空闲计时。
@@ -174,7 +174,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 
 ## 群聊访客只读
 
-默认所有群都只有本人可触发。本人在群里发送 `/allow group` 后，该群成员可 `@bot` 以**访客只读**方式使用，`/revoke group` 关闭。配置 `guest.openAllGroups: true` 时所有群默认开启，可用 `/revoke group` 显式关闭单个群。
+默认所有群都允许群成员 `@bot` 以**访客只读**方式使用；`/revoke group` 可以把单个群加入不可读例外。配置 `guest.openAllGroups: false` 可恢复「默认只有本人可触发、逐群 `/allow group` 开启」。
 
 - **本人**：全量读写，与私聊一致。
 - **访客**：只读；DSH 以 `read-only` 沙箱运行，Claude 用干净配置+PreToolUse hook；两者都禁止 Bash/shell 与写/改/执行类工具。
