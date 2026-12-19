@@ -88,6 +88,11 @@ test('loadConfig：attachments / notify 默认值与显式值', () => {
     cfg = loadConfig(dir);
     assert.equal(cfg.attachments.maxPerMessage, 10);
     assert.equal(cfg.notify.groupOnFinish, 'all');
+    assert.equal(cfg.guest.openAllGroups, false);
+
+    dir = withConfig({ guest: { openAllGroups: true } });
+    dirs.push(dir);
+    assert.equal(loadConfig(dir).guest.openAllGroups, true);
   } finally {
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
     if (prevConfig !== undefined) process.env.LARK_DSH_BRIDGE_CONFIG = prevConfig;

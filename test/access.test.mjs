@@ -22,3 +22,21 @@ test('群访客开关默认关闭，可开启/关闭并持久化', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('群访客开关 defaultEnabled：默认全开，可显式关闭单群为例外', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-access-default-test-'));
+  try {
+    const file = join(dir, 'access.json');
+    const store = new AccessStore(file, { defaultEnabled: true });
+    assert.equal(store.isGroupEnabled('oc_any'), true);
+    store.disableGroup('oc_blocked');
+    assert.equal(store.isGroupEnabled('oc_blocked'), false);
+    const reloaded = new AccessStore(file, { defaultEnabled: true });
+    assert.equal(reloaded.isGroupEnabled('oc_any'), true);
+    assert.equal(reloaded.isGroupEnabled('oc_blocked'), false);
+    reloaded.enableGroup('oc_blocked', 'ou_owner');
+    assert.equal(reloaded.isGroupEnabled('oc_blocked'), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

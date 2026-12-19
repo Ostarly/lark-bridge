@@ -6,8 +6,9 @@ import { dirname } from 'node:path';
  * 数据：{ version: 1, enabledGroups: { [chatId]: { enabled, enabledAt, enabledBy, disabledAt? } } }
  */
 export class AccessStore {
-  constructor(file) {
+  constructor(file, { defaultEnabled = false } = {}) {
     this.file = file;
+    this.defaultEnabled = Boolean(defaultEnabled);
     this.data = { version: 1, enabledGroups: {} };
     try {
       if (existsSync(file)) {
@@ -22,7 +23,9 @@ export class AccessStore {
   }
 
   isGroupEnabled(chatId) {
-    return Boolean(this.data.enabledGroups[chatId]?.enabled);
+    const entry = this.data.enabledGroups[chatId];
+    if (entry) return Boolean(entry.enabled);
+    return this.defaultEnabled;
   }
 
   enableGroup(chatId, enabledBy) {
@@ -37,10 +40,11 @@ export class AccessStore {
   }
 
   disableGroup(chatId) {
-    const cur = this.data.enabledGroups[chatId];
-    if (!cur) return;
-    cur.enabled = false;
-    cur.disabledAt = Date.now();
+    this.data.enabledGroups[chatId] = {
+      ...(this.data.enabledGroups[chatId] ?? {}),
+      enabled: false,
+      disabledAt: Date.now(),
+    };
     this.save();
   }
 

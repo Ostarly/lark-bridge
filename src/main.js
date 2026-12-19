@@ -118,7 +118,9 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
     else log.warn('未获取到模型单价，卡片将显示暂不可用', { model: agent.modelLabel });
 
     const store = new SessionStore(join(stateDir, 'sessions.json'));
-    const access = new AccessStore(join(stateDir, 'access.json'));
+    const access = new AccessStore(join(stateDir, 'access.json'), {
+      defaultEnabled: config.guest.openAllGroups,
+    });
     const activeRuns = new ActiveRunStore(join(stateDir, 'active-runs.json'));
     const staleRuns = activeRuns.list();
 
