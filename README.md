@@ -76,6 +76,7 @@ chmod 600 ~/.lark-dsh-bridge/config.json
 - 可选 `dsh.executable` / `dsh.installDir` / `dsh.appDir`：自动找 `DeepSeek Harness.app`，找不到时手动指定。
 - 可选 `larkCli`：`lark-cli` 可执行文件路径（默认从 PATH / Homebrew 自动找）。
 - 可选 `guest.approvalTimeoutMs`：授权卡等待时长（毫秒，默认 120000）。
+- 可选 `guest.openAllGroups`：`true` 时所有群默认开启访客只读（无需逐群 `/allow group`）；可用 `/revoke group` 把单个群加入不可读例外。默认 `false`。
 - `dsh-home` 自动创建在 `~/.lark-dsh-bridge/dsh-home/`，软链 `~/.dsh/settings.yaml`、`~/.dsh/.env`，
   并生成 headless profile 的模型 patch。
 - 可选 `timeouts`：`idleMinutes`（无 agent 输出多久算卡住，默认 30）与 `maxTurnMinutes`（整轮上限，默认 240）；`0` 关闭对应超时。触发后卡片显示“已超时”，并继续处理排队消息；等待本人授权时暂停空闲计时。
@@ -173,12 +174,12 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 
 ## 群聊访客只读
 
-默认所有群都只有本人可触发。本人在群里发送 `/allow group` 后，该群成员可 `@bot` 以**访客只读**方式使用，`/revoke group` 关闭。
+默认所有群都只有本人可触发。本人在群里发送 `/allow group` 后，该群成员可 `@bot` 以**访客只读**方式使用，`/revoke group` 关闭。配置 `guest.openAllGroups: true` 时所有群默认开启，可用 `/revoke group` 显式关闭单个群。
 
 - **本人**：全量读写，与私聊一致。
 - **访客**：只读；DSH 以 `read-only` 沙箱运行，Claude 用干净配置+PreToolUse hook；两者都禁止 Bash/shell 与写/改/执行类工具。
-- **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image` 时，桥会向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝本次 / 本轮拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号> [round]`、`/deny <编号> [round]`。本轮放行按类型独立生效（读文件 / 读文档 / 搜消息互不连带）；**本轮拒绝**会拒绝本轮后续所有数据访问请求，不再生成授权卡，并让其它挂起的授权卡失效。
-- **飞书文档**：访客通过 `feishu_read_doc` 工具（DSH 插件或桥 MCP）读取。若文档协作者包含该群，或链接分享为组织内可读/公开可读，则自动放行；否则向本人发起授权。判断用本机 `lark-cli` 的本人 user 身份查询。
+- **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image` 时，读取访客自己消息里发送的附件（下载到本轮附件目录）免授权；其它本机文件会向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝本次 / 本轮拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号> [round]`、`/deny <编号> [round]`。本轮放行按类型独立生效（读文件 / 读文档 / 搜消息互不连带）；**本轮拒绝**会拒绝本轮后续所有数据访问请求，不再生成授权卡，并让其它挂起的授权卡失效。
+- **飞书文档**：访客通过 `feishu_read_doc` 工具（DSH 插件或桥 MCP）读取。访客在自己消息里发出的文档链接、文档协作者包含该群、或链接分享为组织内可读/公开可读时自动放行；否则向本人发起授权。判断用本机 `lark-cli` 的本人 user 身份查询。
 - **飞书消息**：访客通过 `feishu_search_messages` 工具（DSH 插件或桥 MCP）搜索本人消息，需本人授权（同样支持本轮放行）。
 - **会话隔离**：访客会话按「群 + 话题 + 用户」独立，不与本人共用上下文；卡片顶部带「访客只读」标签，等待授权时状态变为「等待本人授权」。
 - **前置授权**：本机 `lark-cli` 需绑定本人 user 身份并授权以下 scope：`docs:permission.member:retrieve`、`docs:permission.setting:read`、`search:message`。命令：

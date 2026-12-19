@@ -130,7 +130,7 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
       ? [
           '当前是「访客只读」模式：你只能读取，不能修改任何文件，也不能调用写工具。',
           '读取本地文件/搜索本地内容会被拦截并向本人请求授权；禁止使用 bash/shell。',
-          '读取飞书文档请用桥提供的 feishu_read_doc 工具（已对本群开放的文档免授权，私有文档需本人授权）；搜索本人飞书消息请用 feishu_search_messages 工具（需本人授权）。',
+          '读取飞书文档请用桥提供的 feishu_read_doc 工具（访客自己消息里发出的文档链接、已对本群开放的文档免授权，其它私有文档需本人授权）；搜索本人飞书消息请用 feishu_search_messages 工具（需本人授权）。',
           ...(agentCwd && agentCwd !== cwd
             ? [
                 `当前 agent 进程运行在隔离目录 ${agentCwd}（避免自动加载本人项目配置）；读取本人工作目录中的文件请用绝对路径，并会经过授权。`,
@@ -1519,7 +1519,7 @@ export function createBridge({
       relayAsk: null,
       listPeers: null,
       linear: ctx.linear ?? null,
-      requestText: (ctx.taskText ?? ctx.msg.content ?? '').trim().slice(0, 1000),
+      requestText: (ctx.taskText ?? ctx.msg.content ?? '').trim().slice(0, 20000),
       roundAllowed: new Set(),
       updateCard: null,
       requestStop: () => {

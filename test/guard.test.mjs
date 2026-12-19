@@ -226,6 +226,23 @@ test('guard server：访客工具白名单、逐次授权、本轮放行、文�
     });
     assert.equal(pub.ok, true);
 
+    // 访客自己消息里发来的文档链接：免授权读取
+    approvals.registerRun(
+      'guest-own-doc-token',
+      guestRun({
+        chatId: 'oc_test',
+        scope: 'oc_test:guest:ou_guest',
+        requestText: '帮我看这个文档 https://presence.feishu.cn/docx/ownlinktoken',
+      }),
+    );
+    const sentBeforeOwnDoc = channel.sent.length;
+    const ownDoc = await post(guard.url, '/feishu/doc', {
+      token: 'guest-own-doc-token',
+      url: 'https://presence.feishu.cn/docx/ownlinktoken',
+    });
+    assert.equal(ownDoc.ok, true);
+    assert.equal(channel.sent.length, sentBeforeOwnDoc);
+
     // 私有文档：需授权；拒绝
     reqPromise = post(guard.url, '/feishu/doc', {
       token: 'guest-token',

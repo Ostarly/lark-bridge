@@ -74,6 +74,15 @@ function isOwnAttachmentRead(tool, input, run) {
   return isPathInside(run.attachmentDir, fullPath);
 }
 
+/** 访客在自己消息里发出的飞书文档链接：只读查看免本人授权。 */
+function isOwnDocLink(doc, run) {
+  const text = String(run?.requestText || '');
+  if (!text) return false;
+  if (text.includes(doc.url) || text.includes(doc.token)) return true;
+  // 正文里的链接可能被截断/带额外参数，按路径里的 type/token 片段再匹配一次。
+  return text.includes(`/${doc.type}/${doc.token}`);
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -293,25 +302,29 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
           return;
         }
         if (run.role === 'guest' && !run.roundAllowed?.has('doc')) {
-          const share = await checkDocSharedWithGroup({
-            cliPath,
-            url: doc.url,
-            chatId: run.chatId,
-            log,
-          });
-          if (share.shared) {
-            log.info('文档已向群开放，免授权读取', { url: doc.url, reason: share.reason, scope: run.scope });
+          if (isOwnDocLink(doc, run)) {
+            log.info('访客自己发送的文档链接，免授权读取', { url: doc.url, scope: run.scope });
           } else {
-            const decision = await approvals.request({
-              token: body.token,
-              kind: 'doc',
-              title: '读取飞书文档',
-              detail: doc.url,
+            const share = await checkDocSharedWithGroup({
+              cliPath,
+              url: doc.url,
+              chatId: run.chatId,
+              log,
             });
-            if (decision === 'deny') {
-              log.info('访客文档访问被拒绝', { url: doc.url, scope: run.scope });
-              sendJson(res, 200, { ok: false, error: '本人未授权访问该文档' });
-              return;
+            if (share.shared) {
+              log.info('文档已向群开放，免授权读取', { url: doc.url, reason: share.reason, scope: run.scope });
+            } else {
+              const decision = await approvals.request({
+                token: body.token,
+                kind: 'doc',
+                title: '读取飞书文档',
+                detail: doc.url,
+              });
+              if (decision === 'deny') {
+                log.info('访客文档访问被拒绝', { url: doc.url, scope: run.scope });
+                sendJson(res, 200, { ok: false, error: '本人未授权访问该文档' });
+                return;
+              }
             }
           }
         }
