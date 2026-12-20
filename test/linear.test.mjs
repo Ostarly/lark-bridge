@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { applyDshEvent, createRunState, renderCard } from '../src/card.js';
+import { buildTaskResult } from '../src/tasks/result.js';
 import { createLinearService } from '../src/linear.js';
 import { computeCost, formatUsd } from '../src/pricing.js';
 
@@ -452,5 +454,28 @@ test('Linear 重启对账快照不会取消对账开始后才加入的任务', a
     assert.equal(service.pendingCount(), 1);
   } finally {
     await testEnv.cleanup();
+  }
+});
+
+
+test('Linear、卡片与任务结果共用分模型预估金额，缺价不写部分费用', async (t) => {
+  const env = await setup();
+  t.after(env.cleanup);
+  for (const missing of [false, true]) {
+    const handle = env.service.createRunHandle({ title: '本地计费', description: 'mock', kind: 'owner' });
+    await handle.idle();
+    const pricing = { prompt: 1e-6, completion: 2e-6, cacheRead: 0 };
+    const state = createRunState({ model: 'a', pricing });
+    state.priceForModel = (model) => model === 'a' ? pricing : missing ? null : { ...pricing, prompt: 5e-6 };
+    applyDshEvent(state, { type: 'status', phase: 'step_end', usage: { inputTokens: 2000 },
+      modelUsage: { a: { inputTokens: 1000 }, b: { inputTokens: 1000 } } });
+    applyDshEvent(state, { type: 'final', text: 'done', reason: { kind: 'completed' } });
+    handle.finished(state);
+    await handle.idle();
+    const cost = buildTaskResult({ state }).usage.costUsd;
+    const expected = missing ? '暂不可用' : '$0.006000';
+    assert.equal(cost === null ? '暂不可用' : formatUsd(cost), expected);
+    assert.ok(JSON.stringify(renderCard(state)).includes(expected));
+    assert.ok(env.state.issues[handle.issueRef().id].description.includes(expected));
   }
 });

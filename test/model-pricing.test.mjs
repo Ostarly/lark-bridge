@@ -150,3 +150,93 @@ test('仅有明细或仅有实际模型和汇总用量时按实际模型计费',
     assert.equal(prices.formatUsd(buildTaskResult({ state }).usage.costUsd), '$0.003000');
   }
 });
+
+
+test('跨会话并行：切换模型与刷新目录不会改写在途任务，反序结束仍保持原快照', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-concurrent-price-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'settings.yaml'), 'providers:\n  local:\n    baseURL: https://mock.invalid/v1\n');
+  let now = 0;
+  let fetches = 0;
+  const pricingSnapshot = prices.createPricingCatalog({ dshHome: dir, provider: 'local', now: () => now,
+    fetchImpl: async () => {
+      const version = ++fetches;
+      return { ok: true, json: async () => ({ data: Object.entries(rates).map(([id, rate]) => ({
+        id, pricing: { prompt: rate.prompt * version, completion: rate.completion * version },
+      })) }) };
+    },
+  });
+  const handlers = {};
+  const sessions = new Map();
+  const pending = [];
+  const cards = [];
+  const bridge = createBridge({
+    config: { ownerOpenId: 'owner', workspace: dir }, pricingSnapshot,
+    approvals: { registerRun() {}, finishRun() {} },
+    store: { get: (key) => sessions.get(key), patch: (key, patch) => sessions.set(key, patch), clearSession() {} },
+    channel: {
+      on(h) { Object.assign(handlers, h); }, async updateCard() {},
+      async stream(chat, input) {
+        await input.card.producer({ messageId: chat, async update(card) {
+          if (!card.config.streaming_mode) cards.push([chat, JSON.stringify(card)]);
+        } });
+      },
+    },
+    agent: { type: 'claude', label: 'mock', model: 'gateway/a', modelLabel: 'gateway/a',
+      listModels: () => Object.keys(rates).map((model) => ({ model })),
+      runTask({ model, onEvent }) {
+        const done = new Promise((resolve) => pending.push({ model, finish() {
+          const translate = createClaudeTranslator();
+          const raw = { type: 'result', usage: { input_tokens: 1000, output_tokens: 500 }, result: 'ok' };
+          for (const event of translate(raw)) onEvent(event);
+          resolve({ code: 0 });
+        } }));
+        return { done, stop() {} };
+      },
+    },
+  });
+  await bridge.init();
+  t.after(() => bridge.shutdown());
+  async function select(chatId, model) {
+    const response = await handlers.cardAction({ chatId, operator: { openId: 'owner' },
+      action: { value: { cmd: 'lark_dsh_model', scope: `${chatId}:cron:local`, model } } });
+    assert.equal(response.toast.type, 'success');
+  }
+  const run = (chatId) => bridge.runCronPrompt({ chatId, jobId: 'local', prompt: 'local' });
+  const drain = () => new Promise((resolve) => setImmediate(resolve));
+  await select('oc_one', 'gateway/a');
+  const first = run('oc_one');
+  await drain();
+  await select('oc_one', 'gateway/b');
+  await select('oc_two', 'gateway/b');
+  now += 3_600_000;
+  const second = run('oc_two');
+  await drain();
+  assert.deepEqual(pending.map((p) => p.model), ['gateway/a', 'gateway/b']);
+  pending[1].finish();
+  assert.equal(prices.formatUsd((await second).usage.costUsd), '$0.010000');
+  pending[0].finish();
+  assert.equal(prices.formatUsd((await first).usage.costUsd), '$0.002000');
+  const next = run('oc_one');
+  await drain();
+  assert.equal(pending[2].model, 'gateway/b');
+  pending[2].finish();
+  assert.equal(prices.formatUsd((await next).usage.costUsd), '$0.010000');
+  assert.equal(fetches, 2);
+  assert.deepEqual(cards.map(([chat, card]) => [chat, card.match(/gateway\/[ab]/)[0], card.match(/\$[\d.]+/)[0]]), [
+    ['oc_two', 'gateway/b', '$0.010000'], ['oc_one', 'gateway/a', '$0.002000'], ['oc_one', 'gateway/b', '$0.010000'],
+  ]);
+});
+
+test('DSH 多步累计与同用量的 Claude 汇总一致', () => {
+  const state = createRunState({ model: 'gateway/a', pricing: lookup('gateway/a') });
+  state.priceForModel = lookup;
+  for (let i = 0; i < 2; i++) {
+    applyDshEvent(state, { type: 'status', phase: 'step_end', usage: {
+      inputTokens: 500, outputTokens: 250, cacheReadTokens: 25, cacheWriteTokens: 5,
+    } });
+  }
+  const { result } = translateResult(undefined);
+  assert.equal(result.usage.costUsd, buildTaskResult({ state }).usage.costUsd);
+  assert.equal(prices.formatUsd(result.usage.costUsd), '$0.002010');
+});
