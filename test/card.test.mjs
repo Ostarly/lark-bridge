@@ -36,8 +36,9 @@ test('运行中顶部蓝色+计时，完成后绿色+总用时，文本不重复
   applyDshEvent(state, TOOL_CALL_EVENT);
   const runningCard = renderCard(state);
   assert.equal(runningCard.header.template, 'blue');
-  assert.ok(JSON.stringify(runningCard).includes('bash'));
-  assert.ok(JSON.stringify(runningCard).includes('本轮执行详情 · 1 步'));
+  assert.ok(JSON.stringify(runningCard).includes('本轮执行 · 1 步'));
+  assert.ok(!JSON.stringify(runningCard).includes('bash'));
+  assert.ok(!JSON.stringify(runningCard).includes('pwd'));
 
   applyDshEvent(state, { type: 'tool_result', callId: 'c1', status: 'completed', result: '/tmp\n' });
   applyDshEvent(state, { type: 'text', text: 'hi' });
@@ -63,11 +64,12 @@ test('运行中顶部蓝色+计时，完成后绿色+总用时，文本不重复
   ).length;
   assert.equal(textCount, 1);
   const last = doneCard.body.elements[doneCard.body.elements.length - 1];
-  assert.equal(last.tag, 'collapsible_panel');
-  assert.ok(last.header.title.content.includes('本轮执行详情 · 1 步'));
-  const panelText = JSON.stringify(last);
-  assert.ok(panelText.includes('bash'));
-  assert.ok(panelText.includes('/tmp'));
+  assert.equal(last.tag, 'markdown');
+  assert.equal(last.content, '本轮执行 · 1 步，全部完成');
+  const cardText = JSON.stringify(doneCard);
+  assert.ok(!cardText.includes('bash'));
+  assert.ok(!cardText.includes('pwd'));
+  assert.ok(!cardText.includes('/tmp'));
 });
 
 test('/stop 杀掉进程后顶部灰色+任务已中止', () => {
@@ -242,23 +244,93 @@ test('formatDuration', () => {
   assert.equal(formatDuration(3_661_000), '1h 1m 1s');
 });
 
-test('工具汇总按顺序列出且无工具时不出折叠栏', () => {
+test('工具汇总只展示总步数和失败步骤，不泄露命令、路径、结果或原始错误', () => {
   const state = createRunState();
   applyDshEvent(state, TOOL_CALL_EVENT);
-  applyDshEvent(state, { type: 'tool_result', callId: 'c1', status: 'error', error: 'boom' });
-  applyDshEvent(state, { type: 'tool_call', callId: 'c2', tool: 'read', input: { path: '/tmp/a.txt' } });
+  applyDshEvent(state, {
+    type: 'tool_result',
+    callId: 'c1',
+    status: 'error',
+    error: 'curl -H "Authorization: Bearer sk-secret" https://example.invalid/?token=abc',
+  });
+  applyDshEvent(state, {
+    type: 'tool_call',
+    callId: 'c2',
+    tool: 'read',
+    input: { path: '/Users/presenec/Documents/private/plan.txt' },
+  });
+  applyDshEvent(state, {
+    type: 'tool_result',
+    callId: 'c2',
+    status: 'completed',
+    result: '本地文档内容：机密信息',
+  });
+  applyDshEvent(state, {
+    type: 'tool_call',
+    callId: 'c3',
+    tool: 'mcp__lark_bridge__feishu_read_doc',
+    input: { url: 'https://example.feishu.cn/docx/secret-token' },
+  });
+  applyDshEvent(state, { type: 'tool_result', callId: 'c3', status: 'completed', result: '文档正文' });
   const card = renderCard(state);
-  const panel = card.body.elements.find((e) => e.tag === 'collapsible_panel');
-  assert.ok(panel);
-  const body = panel.elements[0].content;
-  assert.ok(body.includes('1. ⚠️ **bash** pwd'));
-  assert.ok(body.includes('boom'));
-  assert.ok(body.includes('2. ⏳ **read** /tmp/a.txt'));
+  const summary = card.body.elements.at(-1);
+  assert.equal(summary.tag, 'markdown');
+  assert.equal(summary.content, '本轮执行 · 3 步，1 步失败\n⚠️ 第 1 步：执行命令失败');
+  const json = JSON.stringify(card);
+  for (const raw of [
+    'bash',
+    'pwd',
+    'sk-secret',
+    'token=abc',
+    '/Users/presenec',
+    'plan.txt',
+    '本地文档内容',
+    'example.feishu.cn',
+    '文档正文',
+    'collapsible_panel',
+  ]) {
+    assert.ok(!json.includes(raw), `卡片不应包含原始信息：${raw}`);
+  }
+});
 
+test('失败摘要只展示安全分类和失败条数上限', () => {
+  const state = createRunState();
+  const calls = [
+    ['bash', 'Command timed out after 30000ms', '执行命令失败（超时）'],
+    ['read', 'EACCES: permission denied, open /tmp/secret', '读取文件失败（权限不足）'],
+    ['mcp__lark_bridge__feishu_read_doc', 'upstream error', '读取飞书文档失败'],
+    ['custom_tool', 'boom', '调用工具失败'],
+  ];
+  calls.forEach(([tool, error], index) => {
+    applyDshEvent(state, { type: 'tool_call', callId: `c${index}`, tool, input: {} });
+    applyDshEvent(state, { type: 'tool_result', callId: `c${index}`, status: 'error', error });
+  });
+  const lines = renderCard(state).body.elements.at(-1).content.split('\n');
+  assert.equal(lines[0], '本轮执行 · 4 步，4 步失败');
+  assert.deepEqual(lines.slice(1), [
+    '⚠️ 第 1 步：执行命令失败（超时）',
+    '⚠️ 第 2 步：读取文件失败（权限不足）',
+    '⚠️ 第 3 步：读取飞书文档失败',
+    '⚠️ 第 4 步：调用工具失败',
+  ]);
+
+  const many = createRunState();
+  for (let i = 0; i < 12; i += 1) {
+    applyDshEvent(many, { type: 'tool_call', callId: `m${i}`, tool: 'bash', input: { command: 'secret' } });
+    applyDshEvent(many, { type: 'tool_result', callId: `m${i}`, status: 'error', error: 'failed' });
+  }
+  const manyLines = renderCard(many).body.elements.at(-1).content.split('\n');
+  assert.equal(manyLines[0], '本轮执行 · 12 步，12 步失败');
+  assert.equal(manyLines.length, 12);
+  assert.equal(manyLines.at(-1), '⚠️ 另有 2 步失败未列出');
+});
+
+test('无工具时不展示执行摘要', () => {
   const textOnly = createRunState();
   applyDshEvent(textOnly, { type: 'text', text: 'hello' });
   const textCard = renderCard(textOnly);
   assert.equal(textCard.body.elements.some((e) => e.tag === 'collapsible_panel'), false);
+  assert.ok(!JSON.stringify(textCard).includes('本轮执行'));
 });
 
 test('超时后顶部橙色+已超时，后续 error/非零退出不覆盖', () => {
