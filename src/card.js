@@ -1,8 +1,6 @@
 import { formatUsd, recordStepCost, taskCostUsd } from './pricing.js';
 
-const TOOL_SUMMARY_LIMIT = 8000;
-const TOOL_INPUT_SUMMARY_LIMIT = 120;
-const TOOL_RESULT_SUMMARY_LIMIT = 300;
+const FAILURE_DISPLAY_LIMIT = 10;
 
 export const CARD_TEXT_LIMIT = 12000;
 
@@ -226,10 +224,6 @@ function truncate(text, max) {
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
-function flatten(text) {
-  return String(text ?? '').replace(/\s+/g, ' ').trim();
-}
-
 function stringify(value) {
   if (typeof value === 'string') return value;
   try {
@@ -320,76 +314,69 @@ function cardHeader(state) {
   };
 }
 
-function collapsiblePanel({ title, expanded, border, body }) {
-  return {
-    tag: 'collapsible_panel',
-    expanded,
-    header: {
-      title: { tag: 'markdown', content: title },
-      vertical_align: 'center',
-      icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
-      icon_position: 'follow_text',
-      icon_expanded_angle: -180,
-    },
-    border: { color: border, corner_radius: '5px' },
-    vertical_spacing: '8px',
-    padding: '8px 8px 8px 8px',
-    elements: [markdown(truncate(body, 12000), { text_size: 'notation' })],
-  };
+const TOOL_ACTION_LABELS = {
+  bash: '执行命令',
+  shell: '执行命令',
+  exec: '执行命令',
+  exec_command: '执行命令',
+  run_command: '执行命令',
+  read: '读取文件',
+  read_file: '读取文件',
+  read_image: '读取图片',
+  edit: '修改文件',
+  write: '修改文件',
+  multiedit: '修改文件',
+  edit_file: '修改文件',
+  write_file: '修改文件',
+  apply_patch: '修改文件',
+  grep: '搜索文件',
+  glob: '搜索文件',
+  search: '搜索文件',
+  find_files: '搜索文件',
+  webfetch: '访问网页',
+  web_fetch: '访问网页',
+  websearch: '搜索网页',
+  web_search: '搜索网页',
+  feishu_read_doc: '读取飞书文档',
+  feishu_search_messages: '搜索飞书消息',
+  send_attachment: '发送文件',
+  list_peers: '查询协作对象',
+  ask_peer: '协作请求',
+};
+
+function toolActionLabel(tool) {
+  const raw = String(tool ?? '').trim();
+  const parts = raw.split('__');
+  const name = (parts.length >= 3 && parts[0] === 'mcp' ? parts.slice(2).join('__') : raw).toLowerCase();
+  return TOOL_ACTION_LABELS[name] || '调用工具';
 }
 
-function summarizeInput(input) {
-  if (input === undefined || input === null) return '';
-  let text;
-  if (typeof input === 'string') {
-    text = input;
-  } else if (typeof input === 'object') {
-    const pick =
-      input.command ??
-      input.query ??
-      input.pattern ??
-      input.path ??
-      input.file_path ??
-      input.url ??
-      input.description;
-    text = typeof pick === 'string' ? pick : JSON.stringify(input);
-  } else {
-    text = String(input);
+function failureReason(error) {
+  const text = String(error ?? '').toLowerCase();
+  if (/timed?\s*out|timeout|etimedout|超时/.test(text)) return '超时';
+  if (/permission denied|not permitted|forbidden|eacces|eperm|unauthorized|权限不足|未授权/.test(text)) {
+    return '权限不足';
   }
-  return truncate(flatten(text), TOOL_INPUT_SUMMARY_LIMIT);
+  return '';
 }
 
-function toolsSummaryPanel(state) {
+function toolsSummary(state) {
   if (state.tools.length === 0) return [];
-  const lines = [];
-  let used = 0;
-  let omitted = 0;
-  for (let i = 0; i < state.tools.length; i += 1) {
-    const tool = state.tools[i];
-    const icon = tool.status === 'error' ? '⚠️' : tool.status === 'running' ? '⏳' : '✅';
-    const summary = summarizeInput(tool.input);
-    let line = `${i + 1}. ${icon} **${tool.tool || 'tool'}**${summary ? ` ${summary}` : ''}`;
-    if (tool.status === 'error' && tool.error !== undefined) {
-      line += `\n   ${truncate(flatten(tool.error), TOOL_RESULT_SUMMARY_LIMIT)}`;
-    } else if (tool.result !== undefined && tool.result !== '') {
-      line += `\n   ${truncate(flatten(tool.result), TOOL_RESULT_SUMMARY_LIMIT)}`;
-    }
-    if (used + line.length > TOOL_SUMMARY_LIMIT) {
-      omitted = state.tools.length - i;
-      break;
-    }
-    lines.push(line);
-    used += line.length;
+  const failed = state.tools
+    .map((tool, index) => ({ tool, step: index + 1 }))
+    .filter(({ tool }) => tool.status === 'error');
+  const summary = [`本轮执行 · ${state.tools.length} 步`];
+  if (failed.length > 0) summary.push(`${failed.length} 步失败`);
+  else if (state.terminal === 'done') summary.push('全部完成');
+  const lines = [summary.join('，')];
+  for (const { tool, step } of failed.slice(0, FAILURE_DISPLAY_LIMIT)) {
+    const reason = failureReason(tool.error);
+    lines.push(`⚠️ 第 ${step} 步：${toolActionLabel(tool.tool)}失败${reason ? `（${reason}）` : ''}`);
   }
-  if (omitted > 0) lines.push(`_… 其余 ${omitted} 个工具调用已省略_`);
-  return [
-    collapsiblePanel({
-      title: `本轮执行详情 · ${state.tools.length} 步`,
-      expanded: false,
-      border: 'grey',
-      body: lines.join('\n'),
-    }),
-  ];
+  if (failed.length > FAILURE_DISPLAY_LIMIT) {
+    lines.push(`⚠️ 另有 ${failed.length - FAILURE_DISPLAY_LIMIT} 步失败未列出`);
+  }
+  return [note(lines.join('\n'))];
 }
 
 function blockElements(state) {
@@ -484,7 +471,7 @@ export function renderCard(state) {
     body.push(note(placeholder(state)));
   }
 
-  body.push(...toolsSummaryPanel(state));
+  body.push(...toolsSummary(state));
   if (state.pricing !== undefined) {
     const cost = taskCostUsd(state);
     const models = state.billingModels?.size ? [...state.billingModels].join('、') : state.model;
