@@ -40,12 +40,13 @@ function helpMd(label = 'DSH') {
     '- `/deny <编号> [round]`：拒绝本次 / 本轮拒绝（授权卡按钮之外的后备方式）',
     '- `/linear <标题> <任务内容>`：在当前 bot 的 Linear Project 建一个 Todo 任务（不执行 agent；标题含空格时用引号或写成 `标题 | 内容`；内容换行、`;` 或 ` / ` 分隔时会自动建子任务）',
     '- `/model`：发一张模型选择卡片，点按钮切换当前会话使用的模型',
+    '- `/cron list|run <id>|enable <id>|disable <id>`：查看 / 立即执行 / 启停内置定时任务（任务定义在 profile 的 `cron-jobs.json`）',
     '',
     `直接发消息即可与 ${label} 对话；群聊里需要 @我；授权卡发到本人私聊。`,
   ].join('\n');
 }
 
-const OWNER_COMMANDS = new Set(['cd', 'allow', 'revoke', 'approve', 'deny', 'linear', 'model']);
+const OWNER_COMMANDS = new Set(['cd', 'allow', 'revoke', 'approve', 'deny', 'linear', 'model', 'cron']);
 
 function splitLinearSubtasks(content) {
   const source = String(content ?? '').trim();
@@ -273,6 +274,7 @@ export function createBridge({
   relaySecret,
   rootDir,
   linear,
+  cron,
 }) {
   const scopeStates = new Map();
   const mediaRootDir = stateDir ? join(stateDir, 'media') : null;
@@ -951,6 +953,46 @@ export function createBridge({
     }
   }
 
+  /**
+   * 内置 cron 的 prompt 动作：以本人身份把任务文本排进目标会话的执行队列，
+   * 复用流式卡片与超时逻辑；每次从新会话开始，不创建 Linear issue。
+   */
+  async function runCronPrompt({ chatId, chatType = 'p2p', prompt, jobId, jobName }) {
+    if (closed) throw new Error('bridge 已关闭');
+    if (!ownerId) throw new Error('owner 未确定，无法执行定时任务');
+    const scope = `${chatId}:cron:${jobId}`;
+    store.clearSession(scope);
+    const senderName = jobName ? `定时任务「${jobName}」` : '定时任务';
+    const msg = {
+      messageId: `cron:${jobId}:${Date.now()}`,
+      chatId,
+      chatType: chatType === 'group' ? 'group' : 'p2p',
+      content: prompt,
+      senderId: ownerId,
+      senderName,
+      resources: [],
+    };
+    const ctx = {
+      msg,
+      scope,
+      chatId,
+      sendOpts: {},
+      isOwner: true,
+      guest: false,
+      senderId: ownerId,
+      senderName,
+      text: prompt,
+      skipLinear: true,
+      skipGroupFinishNotify: true,
+    };
+    const done = new Promise((resolve, reject) => {
+      ctx.cronResolve = resolve;
+      ctx.cronReject = reject;
+    });
+    schedulePreparation(getScope(scope), ctx);
+    await done;
+  }
+
   async function init() {
     if (!ownerId) {
       try {
@@ -1329,6 +1371,90 @@ export function createBridge({
         await reply(ctx, '⏹ 正在停止…');
         return true;
       }
+      case 'cron': {
+        if (!cron) {
+          await reply(ctx, '❌ 当前 profile 未启用内置定时任务。');
+          return true;
+        }
+        const parts = arg.split(/\s+/).filter(Boolean);
+        const action = (parts[0] || 'list').toLowerCase();
+        const id = parts[1];
+        if (action === 'list') {
+          const jobs = cron.listJobs();
+          if (jobs.length === 0) {
+            await reply(ctx, '没有配置定时任务（profile 状态目录下的 `cron-jobs.json`）。');
+            return true;
+          }
+          const lines = ['**定时任务**'];
+          for (const job of jobs) {
+            const st = cron.getJobState(job.id) ?? {};
+            const flag =
+              st.lastStatus === 'ok'
+                ? '✅'
+                : st.lastStatus === 'error'
+                  ? '❌'
+                  : st.lastStatus === 'running'
+                    ? '⏳'
+                    : '—';
+            const last = st.lastRunAt
+              ? new Date(st.lastRunAt).toLocaleString('zh-CN', {
+                  timeZone: 'Asia/Shanghai',
+                  hour12: false,
+                })
+              : '未运行';
+            const err = st.lastStatus === 'error' && st.lastError ? `（${st.lastError}）` : '';
+            lines.push(
+              `- \`${job.id}\` ${job.name}｜${job.enabled ? '启用' : '停用'}｜\`${job.schedule}\`｜${job.action} → \`${job.chatId}\`｜上次 ${last} ${flag}${err}`,
+            );
+          }
+          lines.push('', '`/cron run <id>` 立即执行；`/cron enable <id>` / `/cron disable <id>` 启停。');
+          await reply(ctx, lines.join('\n'));
+          return true;
+        }
+        if (!id) {
+          await reply(
+            ctx,
+            '用法：`/cron list`、`/cron run <id>`、`/cron enable <id>`、`/cron disable <id>`',
+          );
+          return true;
+        }
+        if (action === 'run') {
+          const job = cron.getJob(id);
+          if (!job) {
+            await reply(ctx, `❌ 找不到定时任务 \`${id}\``);
+            return true;
+          }
+          if (cron.isRunning(id)) {
+            await reply(ctx, `⏳ 定时任务 \`${id}\` 正在运行。`);
+            return true;
+          }
+          void cron.runNow(id).catch((err) => {
+            log.warn('手动触发定时任务失败', { job: id, error: errorMessage(err) });
+          });
+          await reply(ctx, `▶️ 已触发定时任务 \`${id}\`（${job.name}）。`);
+          return true;
+        }
+        if (action === 'enable' || action === 'disable') {
+          let job;
+          try {
+            job = cron.setEnabled(id, action === 'enable');
+          } catch (err) {
+            await reply(ctx, `❌ 更新定时任务失败：${errorMessage(err)}`);
+            return true;
+          }
+          if (!job) {
+            await reply(ctx, `❌ 找不到定时任务 \`${id}\``);
+            return true;
+          }
+          await reply(ctx, `✅ 定时任务 \`${id}\` 已${action === 'enable' ? '启用' : '停用'}。`);
+          return true;
+        }
+        await reply(
+          ctx,
+          '用法：`/cron list`、`/cron run <id>`、`/cron enable <id>`、`/cron disable <id>`',
+        );
+        return true;
+      }
       default:
         return false;
     }
@@ -1405,7 +1531,7 @@ export function createBridge({
       }
     }
     if (ctx.cancelRequested || closed) return;
-    if (ctx.isOwner && linearService) {
+    if (ctx.isOwner && linearService && !ctx.skipLinear) {
       ctx.linear = createLinearHandle(ctx);
     }
     if (ctx.cancelRequested || closed) {
@@ -1433,12 +1559,14 @@ export function createBridge({
         log.error('准备消息失败', { scope: ctx.scope, error: errorMessage(err) });
       } finally {
         st.prepQueue = st.prepQueue.filter((item) => item !== ctx);
+        if (!ctx.enqueued) ctx.cronReject?.(new Error('定时任务未进入执行队列'));
       }
     };
     st.prepChain = st.prepChain.then(task);
   }
 
   function enqueue(ctx) {
+    ctx.enqueued = true;
     const st = getScope(ctx.scope);
     st.queue.push(ctx);
     if (!st.running) {
@@ -1451,7 +1579,13 @@ export function createBridge({
     try {
       while (st.queue.length > 0 && !closed) {
         const ctx = st.queue.shift();
-        if (ctx) await runOne(ctx, st);
+        if (ctx) {
+          try {
+            await runOne(ctx, st);
+          } finally {
+            ctx.cronResolve?.();
+          }
+        }
       }
     } catch (err) {
       log.error('队列处理异常', { scope: st.scope, error: errorMessage(err) });
@@ -1727,6 +1861,7 @@ export function createBridge({
     if (
       ctx.msg.chatType === 'group' &&
       !ctx.peer &&
+      !ctx.skipGroupFinishNotify &&
       shouldNotifyGroup(config, state)
     ) {
       try {
@@ -1754,5 +1889,12 @@ export function createBridge({
     }
   }
 
-  return { init, shutdown, getOwnerId: () => ownerId, recoverActiveRuns, registerRelayPeer };
+  return {
+    init,
+    shutdown,
+    getOwnerId: () => ownerId,
+    recoverActiveRuns,
+    registerRelayPeer,
+    runCronPrompt,
+  };
 }

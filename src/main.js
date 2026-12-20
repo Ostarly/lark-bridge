@@ -7,6 +7,7 @@ import { ActiveRunStore } from './active-runs.js';
 import { ApprovalManager } from './approvals.js';
 import { createBridge } from './bridge.js';
 import { expandHome, loadConfig } from './config.js';
+import { createCronScheduler } from './cron.js';
 import { resolveAgentRuntime } from './agent-runtime.js';
 import { startGuardServer } from './guard-server.js';
 import { InstanceLock } from './lock.js';
@@ -151,6 +152,26 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       respectProxyEnv: true,
     });
 
+    let bridgeRef = null;
+    const cron = createCronScheduler({
+      stateDir,
+      profile: profileInfo.name,
+      workspace: config.workspace,
+      log,
+      runPrompt: async (job) => {
+        if (!bridgeRef) throw new Error('bridge 尚未就绪');
+        await bridgeRef.runCronPrompt({
+          chatId: job.chatId,
+          chatType: job.chatType,
+          prompt: job.prompt,
+          jobId: job.id,
+          jobName: job.name,
+        });
+      },
+      sendText: async (chatId, markdown) => {
+        await channel.send(chatId, { markdown }, {});
+      },
+    });
     const approvals = new ApprovalManager({
       channel,
       getOwnerId: () => bridge?.getOwnerId() ?? config.ownerOpenId,
@@ -173,7 +194,9 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       relaySecret: relaySecret ?? null,
       rootDir: profileInfo.rootDir,
       linear,
+      cron,
     });
+    bridgeRef = bridge;
     await bridge.init();
     if (process.env.LARK_DSH_DEBUG === '1') {
       channel.onRawEvent('im.message.receive_v1', (raw) => {
@@ -219,11 +242,14 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       log.warn('清理上一轮遗留任务失败', { error: errorMessage(err) });
     }
 
+    cron.start();
+
     let closing = false;
     const shutdown = async (signal) => {
       if (closing) return;
       closing = true;
       log.info('正在退出', { profile: profileInfo.name, signal });
+      cron.stop();
       bridge.shutdown();
       try {
         await channel.disconnect();
@@ -265,7 +291,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
     process.on('unhandledRejection', (err) => {
       log.error('unhandledRejection', { profile: profileInfo.name, error: errorMessage(err) });
     });
-    return { bridge, channel, guard, stateDir, profile: profileInfo.name };
+    return { bridge, channel, guard, cron, stateDir, profile: profileInfo.name };
   } catch (err) {
     try {
       await guard?.close?.();
