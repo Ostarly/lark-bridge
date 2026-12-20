@@ -274,8 +274,10 @@ test('工具汇总只展示总步数和失败步骤，不泄露命令、路径�
   applyDshEvent(state, { type: 'tool_result', callId: 'c3', status: 'completed', result: '文档正文' });
   const card = renderCard(state);
   const summary = card.body.elements.at(-1);
-  assert.equal(summary.tag, 'markdown');
-  assert.equal(summary.content, '本轮执行 · 3 步，1 步失败\n⚠️ 第 1 步：执行命令失败');
+  assert.equal(summary.tag, 'collapsible_panel');
+  assert.equal(summary.expanded, false);
+  assert.equal(summary.header.title.content, '⚠️ 本轮执行 · 3 步，1 步失败');
+  assert.equal(summary.elements[0].content, '⚠️ 第 1 步：执行命令失败');
   const json = JSON.stringify(card);
   for (const raw of [
     'bash',
@@ -287,10 +289,16 @@ test('工具汇总只展示总步数和失败步骤，不泄露命令、路径�
     '本地文档内容',
     'example.feishu.cn',
     '文档正文',
-    'collapsible_panel',
   ]) {
     assert.ok(!json.includes(raw), `卡片不应包含原始信息：${raw}`);
   }
+  const success = createRunState();
+  applyDshEvent(success, TOOL_CALL_EVENT);
+  applyDshEvent(success, { type: 'tool_result', callId: 'c1', status: 'completed', result: 'ok' });
+  applyDshEvent(success, { type: 'final', sessionId: 's', reason: { kind: 'completed' }, text: 'ok' });
+  const successSummary = renderCard(success).body.elements.at(-1);
+  assert.equal(successSummary.tag, 'markdown');
+  assert.equal(successSummary.content, '本轮执行 · 1 步，全部完成');
 });
 
 test('失败摘要只展示安全分类和失败条数上限', () => {
@@ -305,9 +313,12 @@ test('失败摘要只展示安全分类和失败条数上限', () => {
     applyDshEvent(state, { type: 'tool_call', callId: `c${index}`, tool, input: {} });
     applyDshEvent(state, { type: 'tool_result', callId: `c${index}`, status: 'error', error });
   });
-  const lines = renderCard(state).body.elements.at(-1).content.split('\n');
-  assert.equal(lines[0], '本轮执行 · 4 步，4 步失败');
-  assert.deepEqual(lines.slice(1), [
+  const panel = renderCard(state).body.elements.at(-1);
+  assert.equal(panel.tag, 'collapsible_panel');
+  assert.equal(panel.expanded, false);
+  assert.equal(panel.header.title.content, '⚠️ 本轮执行 · 4 步，4 步失败');
+  const lines = panel.elements[0].content.split('\n');
+  assert.deepEqual(lines, [
     '⚠️ 第 1 步：执行命令失败（超时）',
     '⚠️ 第 2 步：读取文件失败（权限不足）',
     '⚠️ 第 3 步：读取飞书文档失败',
@@ -319,9 +330,10 @@ test('失败摘要只展示安全分类和失败条数上限', () => {
     applyDshEvent(many, { type: 'tool_call', callId: `m${i}`, tool: 'bash', input: { command: 'secret' } });
     applyDshEvent(many, { type: 'tool_result', callId: `m${i}`, status: 'error', error: 'failed' });
   }
-  const manyLines = renderCard(many).body.elements.at(-1).content.split('\n');
-  assert.equal(manyLines[0], '本轮执行 · 12 步，12 步失败');
-  assert.equal(manyLines.length, 12);
+  const manyPanel = renderCard(many).body.elements.at(-1);
+  assert.equal(manyPanel.header.title.content, '⚠️ 本轮执行 · 12 步，12 步失败');
+  const manyLines = manyPanel.elements[0].content.split('\n');
+  assert.equal(manyLines.length, 11);
   assert.equal(manyLines.at(-1), '⚠️ 另有 2 步失败未列出');
 });
 
