@@ -368,7 +368,8 @@ function toolsSummary(state) {
   const summary = [`本轮执行 · ${state.tools.length} 步`];
   if (failed.length > 0) summary.push(`${failed.length} 步失败`);
   else if (state.terminal === 'done') summary.push('全部完成');
-  const lines = [summary.join('，')];
+  if (failed.length === 0) return [note(summary.join('，'))];
+  const lines = [];
   for (const { tool, step } of failed.slice(0, FAILURE_DISPLAY_LIMIT)) {
     const reason = failureReason(tool.error);
     lines.push(`⚠️ 第 ${step} 步：${toolActionLabel(tool.tool)}失败${reason ? `（${reason}）` : ''}`);
@@ -376,7 +377,23 @@ function toolsSummary(state) {
   if (failed.length > FAILURE_DISPLAY_LIMIT) {
     lines.push(`⚠️ 另有 ${failed.length - FAILURE_DISPLAY_LIMIT} 步失败未列出`);
   }
-  return [note(lines.join('\n'))];
+  return [
+    {
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: {
+        title: { tag: 'markdown', content: `⚠️ ${summary.join('，')}` },
+        vertical_align: 'center',
+        icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+        icon_position: 'follow_text',
+        icon_expanded_angle: -180,
+      },
+      border: { color: 'grey', corner_radius: '5px' },
+      vertical_spacing: '8px',
+      padding: '8px 8px 8px 8px',
+      elements: [markdown(lines.join('\n'), { text_size: 'notation' })],
+    },
+  ];
 }
 
 function blockElements(state) {
