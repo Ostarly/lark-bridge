@@ -163,6 +163,9 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 | `/new` | 清空当前会话上下文（工作目录不变） |
 | `/status` | 查看会话、目录、角色、运行状态 |
 | `/model`（仅本人） | 发一张模型选择卡片，点按钮切换当前会话的模型；切换后卡片变为「✅ 模型已切换」结束态（仅 Claude profile，选项来自 `~/.claude/settings.json` 的 `modelPicker.options`；只对当前会话生效，`/status` 可看到当前模型） |
+| `/cron list`（仅本人） | 查看内置定时任务：id、名称、启停、cron 表达式、动作、目标会话、上次运行状态 |
+| `/cron run <id>`（仅本人） | 立即执行一次定时任务（不改变下次调度时间） |
+| `/cron enable <id>` / `/cron disable <id>`（仅本人） | 启用 / 停用定时任务（写回 `cron-jobs.json`） |
 | `/stop` | 停止当前 scope 正在运行的任务，并清空排队消息 |
 | `/help` | 帮助 |
 | `/cd <路径>`（仅本人） | 切换工作目录并重置会话 |
@@ -171,6 +174,50 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 | `/approve <编号> [round]`（仅本人） | 允许访客的一次访问 / 本轮同类允许（与授权卡按钮等价） |
 | `/deny <编号> [round]`（仅本人） | 拒绝本次 / 本轮拒绝（本轮后续不再弹授权卡） |
 | `/linear <标题> <任务内容>`（仅本人） | 在当前 bot 的 Linear Project 建一个 Todo 任务，不执行 agent；标题含空格时用引号或用 `标题 \| 内容` 写法；任务内容用换行、`;` 或空格包围的 `/` 分隔时会自动创建子任务 |
+
+## 内置定时任务（cron）
+
+每个 profile 独立读取 `<stateDir>/cron-jobs.json`（默认 profile 即 `~/.lark-dsh-bridge/cron-jobs.json`，其它 profile 在 `profiles/<name>/` 下）。文件编辑后最多 20 秒内热加载生效，无需重启；调度按本机时区计算。
+
+```json
+{
+  "version": 1,
+  "jobs": [
+    {
+      "id": "status-sheet",
+      "name": "状态总表更新",
+      "enabled": true,
+      "schedule": "0 10,20 * * *",
+      "action": "prompt",
+      "chatId": "oc_xxx",
+      "chatType": "p2p",
+      "prompt": "按 runbook 更新状态总表并在卡片里汇报结果",
+      "timeoutMinutes": 30
+    },
+    {
+      "id": "panel-refresh",
+      "name": "多包面板刷新",
+      "schedule": "10 10,20 * * *",
+      "action": "exec",
+      "chatId": "oc_xxx",
+      "chatType": "p2p",
+      "command": "/path/to/refresh_and_push.sh",
+      "cwd": "/path/to/workspace",
+      "notify": "error",
+      "timeoutMinutes": 15
+    }
+  ]
+}
+```
+
+- `schedule`：标准 5 段 cron（分 时 日 月 周，支持 `*`、列表、范围、`/步长`）；周字段 `0`/`7` 都是周日。
+- `action: "prompt"`：把 `prompt` 以本人身份排进目标会话的执行队列，走同一套流式卡片 / 超时 / 费用逻辑；每次从新会话开始、不创建 Linear issue、不发群完成通知。
+- `action: "exec"`：在 `cwd`（默认 `config.workspace`）下用 `/bin/zsh -lc <command>` 执行；`notify` 控制成功时如何回消息：`output`（默认，stdout 非空才发一般消息）、`always`（有输出就发）、`error`（成功不打扰）。失败时总会把错误摘要发到目标会话。
+- `chatId`：结果要发到的飞书会话（`oc_...`；私聊也以 `oc_` 开头）；`chatType` 可选 `p2p`（默认）或 `group`，`group` 时卡片带群名、prompt 任务仍不会发群完成通知。
+- `timeoutMinutes`：exec 的强杀时限（成功/失败都会记录；默认 30 分钟）。
+- 触发语义：每 20 秒检查一次，记录 `cron-state.json` 里每个任务上次已消费的调度时刻；Mac 休眠 / 进程重启导致错过某次触发时，启动后会**补跑最近一次**（最多回看 7 天，其余合并为一次），不会连续补跑多次。同一任务不会并发，全局最多同时跑 3 个，超出的顺延到下一次检查。
+- 状态与日志：`cron-state.json` 记录 `lastRunAt`、`lastStatus`（ok/error/running）、`lastError`、`lastDueAt`；运行细节写入 `logs/bridge-YYYYMMDD.log`。
+- 没有 `cron-jobs.json` 时调度器为空转，不报错。`.enabled: false` 或 `/cron disable` 的任务到点不执行，但调度基线会继续前移，重新启用不会补跑停用期间的任务。
 
 ## 群聊访客只读
 
@@ -234,6 +281,8 @@ npm test
 | `~/.lark-dsh-bridge/relay-peers/` | 本机各桥 profile 注册的 bot 名称（用于自动发现） |
 | `~/.lark-dsh-bridge/linear.secret` | Linear personal API key（600，用户提供） |
 | `~/.lark-dsh-bridge/linear-pending.json` | 未终态 Linear issue 记录（重启对账用） |
+| `~/.lark-dsh-bridge/cron-jobs.json` | 内置定时任务定义（用户维护，600） |
+| `~/.lark-dsh-bridge/cron-state.json` | 定时任务最近运行状态与调度基线（600） |
 | `~/.lark-dsh-bridge/profiles/<name>/` | 其它 bot profile 的状态目录，结构同上 |
 | `~/.lark-dsh-bridge/guest-cwd/` | Claude 访客运行的隔离工作目录（避免自动加载本人项目配置） |
 | `~/.lark-dsh-bridge/claude-guest/` | Claude 访客干净配置与 hooks（settings 600） |

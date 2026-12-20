@@ -29,6 +29,7 @@ src/
   claude.js         Claude Code 适配（stream-json、session 续接、费用、干净访客配置）
   dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装）
   card.js        卡片 2.0 状态与渲染（agent 标签、streaming_mode、费用、停止按钮）
+  cron.js        内置定时任务：cron 表达式解析、cron-jobs.json/cron-state.json、补跑与 prompt/exec 执行
   sessions.js    per-scope 会话/工作目录存储
   access.js      群访客只读开关存储
   approvals.js   访客访问授权（授权卡、按钮/文本决定、超时、本轮放行）
@@ -51,6 +52,7 @@ test/            node:test 单测（不访问飞书、不调真实模型）
 - `media/`        入站附件（按 TTL 清理）
 - `relay.secret` / `relay-peers/` bot 间协作共享密钥与本机桥 bot 注册表
 - `linear.secret` / `linear-pending.json` Linear API key 与未终态 issue 对账记录
+- `cron-jobs.json` / `cron-state.json` 内置定时任务定义与最近运行状态
 - `guest-cwd/` / `claude-guest/` Claude 访客隔离工作目录与干净配置（config/settings 600）
 
 ## 运行
