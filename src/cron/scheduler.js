@@ -69,17 +69,18 @@ export function createCronScheduler({
     return promise;
   }
 
-  async function notifyFailure(job, message) {
-    if (typeof sendText !== 'function') return;
+  async function deliver(job, text, errors) {
     try {
-      await sendText(job.chatId, `❌ 定时任务「${job.name}」执行失败：${truncate(message, 2000)}`);
-    } catch (sendErr) {
-      log.warn('发送定时任务失败通知失败', {
-        profile,
-        job: job.id,
-        error: errorMessage(sendErr),
-      });
+      if (typeof sendText !== 'function') throw new Error('未配置消息发送器');
+      await sendText(job.chatId, text);
+    } catch (err) {
+      errors.push(errorMessage(err).slice(0, 500));
+      log.warn('定时任务通知失败', { profile, job: job.id });
     }
+  }
+
+  function notifyFailure(job, message, errors) {
+    return deliver(job, `❌ 定时任务「${job.name}」执行失败：${truncate(message, 2000)}`, errors);
   }
 
   function hasCycle(job, jobs, path = new Set(), checked = new Set()) {
@@ -177,7 +178,10 @@ export function createCronScheduler({
       lastStatus: 'error',
       lastError: truncate(reason, 500),
     });
+    const notificationErrors = [];
+    await notifyFailure(job, reason, notificationErrors);
     appendHistory(job, {
+      notificationErrors,
       status: 'blocked',
       scheduledAt: due,
       startedAt: at,
@@ -188,7 +192,6 @@ export function createCronScheduler({
       error: reason.slice(0, 500),
     });
     log.error('定时任务依赖未满足', { profile, job: job.id, name: job.name, error: reason });
-    await notifyFailure(job, reason);
   }
 
   async function runJob(job, { scheduledAt, manual = false, catchUp = false } = {}) {
@@ -211,10 +214,15 @@ export function createCronScheduler({
       manual,
       catchUp,
     });
+    const notificationErrors = [];
+    let failure;
     try {
       if (job.action === 'prompt') {
         if (typeof runPrompt !== 'function') throw new Error('未配置 prompt 执行器');
         const result = await runPrompt(job);
+        if (Array.isArray(result?.notificationErrors)) {
+          notificationErrors.push(...result.notificationErrors.slice(0, 10).map((e) => String(e).slice(0, 500)));
+        }
         if (result && result.status && result.status !== 'succeeded') {
           throw new Error(result.error || `任务未成功（${result.status}）`);
         }
@@ -228,54 +236,31 @@ export function createCronScheduler({
       } else {
         const result = await runExecJob(job, { workspace, profile });
         if (job.notify === 'always' || (job.notify === 'output' && result.stdout)) {
-          if (typeof sendText !== 'function') throw new Error('未配置消息发送器');
-          await sendText(job.chatId, truncate(result.stdout || '（无输出）'));
+          await deliver(job, truncate(result.stdout || '（无输出）'), notificationErrors);
         }
       }
-      const finishedAt = now();
-      store.patchJobState(job.id, {
-        lastStatus: 'ok',
-        ...(manual ? {} : { lastAutoStatus: 'ok' }),
-        lastFinishedAt: finishedAt,
-        lastError: undefined,
-      });
-      appendHistory(job, {
-        status: 'ok',
-        scheduledAt,
-        startedAt,
-        finishedAt,
-        durationMs: Math.max(0, finishedAt - startedAt),
-        manual,
-        catchUp,
-      });
-      log.info('定时任务完成', {
-        profile,
-        job: job.id,
-        name: job.name,
-        durationMs: finishedAt - startedAt,
-      });
     } catch (err) {
-      const message = errorMessage(err);
-      const finishedAt = now();
-      store.patchJobState(job.id, {
-        lastStatus: 'error',
-        ...(manual ? {} : { lastAutoStatus: 'error' }),
-        lastFinishedAt: finishedAt,
-        lastError: message.slice(0, 500),
-      });
-      appendHistory(job, {
-        status: 'error',
-        scheduledAt,
-        startedAt,
-        finishedAt,
-        durationMs: Math.max(0, finishedAt - startedAt),
-        manual,
-        catchUp,
-        error: message.slice(0, 500),
-      });
-      log.error('定时任务失败', { profile, job: job.id, name: job.name, error: message });
-      await notifyFailure(job, message);
+      failure = errorMessage(err) || '任务失败';
     }
+    const finishedAt = now();
+    const status = failure ? 'error' : 'ok';
+    const durationMs = Math.max(0, finishedAt - startedAt);
+    store.patchJobState(job.id, {
+      lastStatus: status,
+      ...(manual ? {} : { lastAutoStatus: status }),
+      lastFinishedAt: finishedAt,
+      lastError: failure?.slice(0, 500),
+    });
+    if (failure) {
+      log.error('定时任务失败', { profile, job: job.id, name: job.name, error: failure });
+      await notifyFailure(job, failure, notificationErrors);
+    } else {
+      log.info('定时任务完成', { profile, job: job.id, name: job.name, durationMs });
+    }
+    appendHistory(job, {
+      status, scheduledAt, startedAt, finishedAt, durationMs, manual, catchUp,
+      error: failure?.slice(0, 500), notificationErrors,
+    });
   }
 
   function trigger(job, meta = {}) {

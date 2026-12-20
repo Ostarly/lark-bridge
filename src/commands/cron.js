@@ -73,7 +73,8 @@ export async function handleCron(ctx, arg, deps) {
               ? '⏹'
               : '❌';
       const err = entry.error ? `（${entry.error}）` : '';
-      lines.push(`- ${time} \`${entry.jobId}\` ${entry.status} ${flag}${err}`);
+      const warning = entry.notificationErrors?.length ? '｜⚠️ 通知异常' : '';
+      lines.push(`- ${time} \`${entry.jobId}\` ${entry.status} ${flag}${err}${warning}`);
     }
     await reply(ctx, lines.join('\n'));
     return true;

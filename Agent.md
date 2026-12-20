@@ -25,6 +25,7 @@ src/
   relay/service.js bot 协作服务（peer 注册、请求/回复、等待与取消）
   tasks/result.js 统一任务结果（终态/耗时/费用/通知错误）
   tasks/runner.js agent 启动、事件转发、session 持久化
+  tasks/execution.js 进程退出、超时、停止与最终事件裁决（进程完成后才提交终态）
   tasks/queue.js  会话级串行队列与准备队列
   card-session.js 卡片流式生命周期（终态一次更新、迟到更新忽略、失败隔离）
   routing.js     群聊话题回复（replyInThread）、scope 与停止权限计算

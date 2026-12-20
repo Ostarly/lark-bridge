@@ -95,7 +95,7 @@ function simpleRunTask(args) {
   };
 }
 
-async function setup({ runTask = simpleRunTask, config = {}, accessDefault = true } = {}) {
+async function setup({ runTask = simpleRunTask, config = {}, accessDefault = true, activeRuns = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'lb-reg-'));
   const channel = new FakeChannel();
   const store = new SessionStore(join(dir, 'sessions.json'));
@@ -121,7 +121,7 @@ async function setup({ runTask = simpleRunTask, config = {}, accessDefault = tru
     approvals,
     guardUrl: 'http://127.0.0.1:1',
     pricing: null,
-    activeRuns: null,
+    activeRuns,
     timeouts: { idleMinutes: 0, maxTurnMinutes: 0 },
     profile: 'test',
     stateDir: dir,
@@ -392,4 +392,99 @@ test('回归：prompt 任务真实失败会传给 cron；卡片更新失败不�
   } finally {
     env.cleanup();
   }
+});
+
+const cronInput = { jobId: 'review', chatId: 'oc_dm', prompt: 'x' };
+
+for (const code of [0, 1]) {
+  test(`桥接：final 后退出码 ${code}，终态只提交一次`, async (t) => {
+    const env = await setup({ runTask(args) {
+      const run = simpleRunTask(args);
+      return { ...run, done: run.done.then(() => ({ code })) };
+    } });
+    t.after(env.cleanup);
+    const result = await env.bridge.runCronPrompt(cronInput);
+    const terminal = env.channel.cards.filter(({ card }) => !card.config.streaming_mode);
+    assert.equal(result.status, code ? 'failed' : 'succeeded');
+    assert.deepEqual(terminal.map(({ card }) => card.header.template), [code ? 'red' : 'green']);
+  });
+}
+
+test('桥接：final 后进程挂起仍会超时，且释放队列', async (t) => {
+  let stops = 0;
+  let first = true;
+  const env = await setup({ runTask(args) {
+    if (!first) return simpleRunTask(args);
+    first = false;
+    args.onEvent({ type: 'final', text: 'not finished', reason: { kind: 'completed' } });
+    let finish;
+    const done = new Promise((resolve) => { finish = resolve; });
+    const fallback = setTimeout(() => finish({ code: 0 }), 2400);
+    return { done, stop() { stops++; clearTimeout(fallback); finish({ code: null, signal: 'SIGTERM' }); } };
+  } });
+  t.after(env.cleanup);
+  const result = await env.bridge.runCronPrompt({ ...cronInput, timeoutMinutes: 0.005 });
+  assert.equal(stops, 1);
+  assert.equal(result.status, 'timed_out');
+  assert.equal(result.timeoutKind, 'maxTurn');
+  assert.deepEqual(env.channel.cards.filter(({ card }) => !card.config.streaming_mode)
+    .map(({ card }) => card.header.template), ['orange']);
+  assert.equal((await env.bridge.runCronPrompt(cronInput)).status, 'succeeded');
+});
+
+for (const stage of ['sync', 'async', 'flush']) {
+  test(`桥接：${stage} 卡片错误只计入通知`, async (t) => {
+    const env = await setup();
+    t.after(env.cleanup);
+    env.channel.stream = async (_, input) => {
+      await input.card.producer({ messageId: 'card-test', update() {
+        if (stage === 'sync') throw new Error('sync down');
+        if (stage === 'async') return Promise.reject(new Error('async down'));
+      } });
+      if (stage === 'flush') throw new Error('flush down');
+    };
+    const result = await env.bridge.runCronPrompt(cronInput);
+    assert.equal(result.status, 'succeeded');
+    assert.equal(result.error, null);
+    assert.ok(result.notificationErrors.some((e) => e.includes(`${stage} down`)));
+    assert.equal(env.channel.sent.length, 0);
+  });
+}
+
+test('群名加载期间 /stop 不启动进程', async (t) => {
+  let starts = 0;
+  const env = await setup({ runTask(args) { starts++; return simpleRunTask(args); } });
+  t.after(env.cleanup);
+  let release;
+  env.channel.getChatInfo = () => new Promise((resolve) => { release = resolve; });
+  const message = { ...dm('oc_group', 'ou_owner', 'hi', 'root'), chatType: 'group' };
+  env.channel.handlers.message(message);
+  await new Promise((resolve) => setImmediate(resolve));
+  env.channel.handlers.message({ ...message, messageId: 'stop', rootId: 'root', content: '/stop' });
+  await env.channel.waitForSends(1);
+  release({ name: 'test' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(starts, 0);
+  assert.match(env.channel.sent[0].input.markdown, /正在停止/);
+});
+
+test('进程启动后 PID 保存失败仍停止并等待退出', async (t) => {
+  let stopped = false;
+  let exited = false;
+  const env = await setup({
+    activeRuns: { add() {}, remove() {}, update(_, patch) { if (patch.pid) throw Error('save failed'); } },
+    runTask() {
+      let release;
+      const done = new Promise((resolve) => { release = resolve; });
+      return { pid: 123, done, stop() {
+        stopped = true;
+        setImmediate(() => { exited = true; release({ code: null, signal: 'SIGTERM' }); });
+      } };
+    },
+  });
+  t.after(env.cleanup);
+  const result = await env.bridge.runCronPrompt(cronInput);
+  assert.equal(result.status, 'failed');
+  assert.match(result.error, /save failed/);
+  assert.ok(stopped && exited);
 });

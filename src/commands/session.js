@@ -88,15 +88,13 @@ export async function handleCd(ctx, arg, deps) {
 }
 
 export async function handleStop(ctx, _arg, deps) {
-  const { st, cancelQueuedLinear, stopActiveRun, log, reply } = deps;
+  const { st, cancelPending, stopActiveRun, log, reply } = deps;
   const hasPendingPreparation = st.prepQueue.length > 0;
   if (!st.active && !hasPendingPreparation) {
     await reply(ctx, '当前没有运行中的任务。');
     return true;
   }
-  cancelQueuedLinear(st);
-  st.queue.length = 0;
-  for (const preparing of st.prepQueue) preparing.cancelRequested = true;
+  cancelPending(st);
   if (st.active) stopActiveRun(st.active);
   log.info('用户请求停止', { scope: ctx.scope });
   await reply(ctx, '⏹ 正在停止…');

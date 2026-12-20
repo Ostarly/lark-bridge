@@ -109,3 +109,14 @@ test('exec 超时：父进程先退出，忽略 TERM 且关闭输出的子进程
   assert.ok(Date.now() - started < 6000);
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });
+
+test('exec 通知失败不改变成功状态，不阻塞下游，历史保留通知错误', async (t) => {
+  const f = fixture(t, [job('exec', undefined, { action: 'exec', command: 'printf ok' }), job('child', 'exec')], {
+    sendText: async () => { throw Error('mock delivery failed'); },
+  });
+  await f.tick(1);
+  await f.tick(1.5);
+  assert.equal(f.cron.getJobState('exec').lastStatus, 'ok');
+  assert.equal(f.cron.getHistory('exec')[0].notificationErrors.length, 1);
+  assert.deepEqual(f.calls, ['child']);
+});

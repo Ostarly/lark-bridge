@@ -150,3 +150,33 @@ test('任务队列：准备失败或未入队时通知失败，取消的准备�
   assert.equal(rejected.some((x) => x.startsWith('p3:任务未进入执行队列')), true);
   assert.equal(rejected.some((x) => x.startsWith('p4:')), true);
 });
+
+test('准备异常和执行异常只能分别结算一次', async () => {
+  const calls = [];
+  const q = createTaskQueueManager({ log: silentLog, isClosed: () => false,
+    prepare() { throw Error('prep'); }, run() { throw Error('run'); } });
+  const ctx = () => ({ scope: 's', onTaskReject: (e) => calls.push(e.message), onTaskDone: () => calls.push('done') });
+  q.schedulePreparation('s', ctx());
+  await q.get('s').prepChain;
+  q.enqueue(ctx());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ['prep', 'run']);
+});
+
+test('停止会话时，排队中和准备中的任务均只取消一次', async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const q = createTaskQueueManager({ log: silentLog, isClosed: () => false,
+    prepare: async (ctx) => { await gate; q.enqueue(ctx); }, run: async (ctx) => { calls.push(ctx.id); await gate; } });
+  const ctx = (id) => ({ scope: 's', id, onTaskReject: () => calls.push(`cancel:${id}`) });
+  q.enqueue(ctx('active'));
+  q.enqueue(ctx('queued'));
+  q.schedulePreparation('s', ctx('prep'));
+  await Promise.resolve();
+  q.cancelPending(q.get('s'));
+  assert.deepEqual(calls, ['active', 'cancel:queued', 'cancel:prep']);
+  release();
+  await q.get('s').prepChain;
+  assert.deepEqual(calls, ['active', 'cancel:queued', 'cancel:prep']);
+});

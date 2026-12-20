@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { log, errorMessage } from './log.js';
 import { legacyDshRuntime } from './agent-runtime.js';
 import { buildTaskResult } from './tasks/result.js';
+import { executeTask } from './tasks/execution.js';
 import { createTaskRunner } from './tasks/runner.js';
 import { createTaskQueueManager } from './tasks/queue.js';
 import { createCardSession } from './card-session.js';
@@ -12,14 +13,11 @@ import { createCommandHandler } from './commands/index.js';
 import { buildScope, buildSendOpts, canStopRun, isBotSender } from './routing.js';
 import {
   CARD_TEXT_LIMIT,
-  applyDshEvent,
-  applyExit,
-  applyTimeout,
   createRunState,
   renderCard,
   renderStaleCard,
 } from './card.js';
-import { checkTimeout, normalizeTimeouts, timeoutMs, timeoutText } from './timeouts.js';
+import { normalizeTimeouts } from './timeouts.js';
 import { downloadInboundAttachments, formatBytes } from './media.js';
 import { createRelayService, normalizeIssueRef } from './relay/service.js';
 
@@ -193,7 +191,6 @@ export function createBridge({
   const stopRuns = new Map();
   const linearService = linear?.enabled ? linear : null;
   const timeoutCfg = normalizeTimeouts(timeouts ?? config.timeouts);
-  const { idleMs, maxTurnMs } = timeoutMs(timeoutCfg);
   const runtime = agent ?? (dsh ? legacyDshRuntime(dsh, config) : null);
   if (!runtime?.runTask) throw new Error('createBridge 缺少 agent runtime');
   const taskRunner = createTaskRunner({ runtime, store, log });
@@ -208,11 +205,6 @@ export function createBridge({
     run: (ctx, st) => runOne(ctx, st),
   });
   const getScope = (scope) => queues.get(scope);
-  const schedulePreparation = (stOrScope, ctx) => {
-    const scope = typeof stOrScope === 'string' ? stOrScope : stOrScope.scope;
-    queues.schedulePreparation(scope, ctx);
-  };
-
   async function reply(ctx, markdown) {
     await channel.send(ctx.chatId, { markdown }, ctx.sendOpts);
   }
@@ -277,21 +269,11 @@ export function createBridge({
   }
 
   function stopActiveRun(active) {
-    if (!active) return;
+    if (!active || active.stopping || active.timeoutKind || active.state?.terminal) return;
     active.stopping = true;
     if (active.state) active.state.stopping = true;
     active.stop?.();
     active.updateCard?.();
-  }
-
-  function cancelQueuedLinear(st) {
-    for (const queued of st?.queue ?? []) {
-      try {
-        queued.linear?.cancel?.('排队中被停止');
-      } catch {
-        // 排队任务的 Linear 取消失败不影响 /stop。
-      }
-    }
   }
 
   async function recoverActiveRuns(snapshot) {
@@ -415,7 +397,7 @@ export function createBridge({
       ctx.onTaskDone = resolve;
       ctx.onTaskReject = reject;
     });
-    schedulePreparation(getScope(scope), ctx);
+    queues.schedulePreparation(scope, ctx);
     return done;
   }
 
@@ -565,7 +547,7 @@ export function createBridge({
         resources: msg.resources?.length ?? 0,
         sender: maskId(msg.senderId),
       });
-      schedulePreparation(getScope(ctx.scope), ctx);
+      queues.schedulePreparation(ctx.scope, ctx);
     } catch (err) {
       log.error('处理消息失败', { error: errorMessage(err) });
     }
@@ -589,7 +571,7 @@ export function createBridge({
     modelChoices,
     buildModelCard,
     stopActiveRun,
-    cancelQueuedLinear,
+    cancelPending: queues.cancelPending,
   });
 
   async function subtitleFor(ctx) {
@@ -688,7 +670,6 @@ export function createBridge({
     const effectiveTimeoutCfg = ctx.timeoutMinutes
       ? { ...timeoutCfg, maxTurnMinutes: ctx.timeoutMinutes }
       : timeoutCfg;
-    const effectiveTimeoutMs = timeoutMs(effectiveTimeoutCfg);
     const notificationErrors = [];
     let runError = null;
     const saved = store.get(ctx.scope) ?? {};
@@ -697,12 +678,10 @@ export function createBridge({
       saved.sessionId && (saved.agentType || 'dsh') === runtime.type ? saved.sessionId : undefined;
     const agentCwd = ctx.guest && runtime.guestCwd ? runtime.guestCwd : cwd;
     const scopeModel = ctx.isOwner && typeof saved.model === 'string' && saved.model ? saved.model : undefined;
-    const subtitle = await subtitleFor(ctx);
     const stopId = randomBytes(8).toString('hex');
     const state = createRunState({
       cwd,
       model: scopeModel || runtime.modelLabel,
-      subtitle,
       guest: ctx.guest,
       peer: Boolean(ctx.peer),
       pricing,
@@ -711,15 +690,16 @@ export function createBridge({
     });
     const active = { stopping: false, stop: null, state, updateCard: null, timeoutKind: null };
     st.active = active;
+    state.subtitle = await subtitleFor(ctx);
+    if (active.stopping || closed) {
+      st.active = null;
+      ctx.linear?.cancel?.('启动前被停止');
+      return buildTaskResult({
+        state: { ...state, terminal: 'interrupted' }, taskId: stopId, source: ctx.source ?? 'chat',
+      });
+    }
     let followUp = null;
-    let lastActivityAt = Date.now();
-    const triggerTimeout = (kind) => {
-      if (state.terminal) return;
-      applyTimeout(state, { kind, text: timeoutText(kind, effectiveTimeoutCfg) });
-      active.timeoutKind = kind;
-      active.stop?.();
-      active.updateCard?.();
-    };
+    active.lastActivityAt = Date.now();
     const token = randomBytes(16).toString('hex');
     const runCtx = {
       token,
@@ -729,7 +709,7 @@ export function createBridge({
       chatId: ctx.chatId,
       threadId: ctx.msg.threadId,
       guest: { openId: ctx.senderId, name: ctx.senderName || '' },
-      groupName: subtitle,
+      groupName: state.subtitle,
       chatType: ctx.msg.chatType,
       cwd,
       sendOpts: ctx.sendOpts,
@@ -749,35 +729,23 @@ export function createBridge({
       updateCard: null,
       requestStop: () => {
         const scopeState = getScope(ctx.scope);
-        cancelQueuedLinear(scopeState);
-        queues.clearQueue(scopeState);
+        queues.cancelPending(scopeState);
         stopActiveRun(active);
       },
       onPendingChange: (pending) => {
         state.approvalPending = pending;
-        if (!pending) lastActivityAt = Date.now();
+        if (!pending) active.lastActivityAt = Date.now();
         runCtx.updateCard?.();
       },
       onPeerPendingChange: () => {
         const names = [...new Set(runCtx.peerWaiters.values())];
         state.peerPending = names.length > 0 ? names : null;
-        if (names.length === 0) lastActivityAt = Date.now();
+        if (names.length === 0) active.lastActivityAt = Date.now();
         runCtx.updateCard?.();
       },
     };
     runCtx.relayAsk = (asks, timeoutSec) => getRelay().askPeers(runCtx, asks, timeoutSec);
     runCtx.listPeers = () => getRelay().listPeersForChat(runCtx.chatId);
-    approvals.registerRun(token, runCtx);
-    stopRuns.set(stopId, runCtx);
-    activeRuns?.add({
-      runId: stopId,
-      pid: null,
-      cmdHint: null,
-      chatId: ctx.chatId,
-      cardMessageId: null,
-      startedAt: state.startedAt,
-      agentLabel: runtime.label,
-    });
     if (ctx.linear) {
       try {
         ctx.linear.started?.();
@@ -802,83 +770,39 @@ export function createBridge({
       },
     });
     try {
+      approvals.registerRun(token, runCtx);
+      stopRuns.set(stopId, runCtx);
+      activeRuns?.add({
+        runId: stopId,
+        pid: null,
+        cmdHint: null,
+        chatId: ctx.chatId,
+        cardMessageId: null,
+        startedAt: state.startedAt,
+        agentLabel: runtime.label,
+      });
       await cardSession.run(renderCard(state), async ({ update, finish }) => {
         const updateCard = () => {
-          update(renderCard(state));
+          if (!state.terminal) update(renderCard(state));
         };
         runCtx.updateCard = updateCard;
         active.updateCard = updateCard;
-        // 顶部计时每秒刷新一次；同时做空闲/整轮超时检查。
-        const timer = setInterval(() => {
-          if (state.terminal) return;
-          const kind = checkTimeout({
-            now: Date.now(),
-            startedAt: state.startedAt,
-            lastActivityAt,
-            approvalPending: Boolean(state.approvalPending),
-            peerPending: Boolean(state.peerPending),
-            stopping: active.stopping,
-            timeoutKind: active.timeoutKind,
-            idleMs: effectiveTimeoutMs.idleMs,
-            maxTurnMs: effectiveTimeoutMs.maxTurnMs,
-          });
-          if (kind) triggerTimeout(kind);
-          if (!state.terminal) updateCard();
-        }, 1000);
-
-        let exit;
-        try {
-          const run = taskRunner.startTask({
-            ctx,
-            cwd,
-            agentCwd: agentCwd !== cwd ? agentCwd : undefined,
-            sessionId: resumeSession,
-            role: runCtx.role,
-            model: scopeModel,
+        await executeTask({
+          active,
+          timeouts: effectiveTimeoutCfg,
+          scope: ctx.scope,
+          label: runtime.label,
+          log,
+          onStarted: (run) => activeRuns?.update(stopId, { pid: run.pid, cmdHint: run.cmdHint }),
+          start: (onEvent) => taskRunner.startTask({
+            ctx, cwd, agentCwd, sessionId: resumeSession, role: runCtx.role, model: scopeModel,
             permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
             approvalPolicy: ctx.isOwner ? undefined : 'never',
-            guardUrl,
-            token,
-            profile,
-            task: buildTaskPrompt(ctx, {
-              cwd,
-              agentCwd: agentCwd !== cwd ? agentCwd : undefined,
-            }),
-            onEvent: (evt) => {
-              lastActivityAt = Date.now();
-              applyDshEvent(state, evt);
-              updateCard();
-            },
-          });
-          active.stop = () => run.stop();
-          if (run.pid) {
-            activeRuns?.update(stopId, {
-              pid: run.pid,
-              cmdHint: runtime.cmdHint,
-            });
-          }
-          if (active.stopping || active.timeoutKind) run.stop();
-          exit = await run.done;
-        } finally {
-          clearInterval(timer);
-        }
-        applyExit(state, exit, {
-          stopping: active.stopping,
-          timeoutKind: active.timeoutKind,
-          label: runtime.label,
+            guardUrl, token, profile,
+            task: buildTaskPrompt(ctx, { cwd, agentCwd }),
+            onEvent,
+          }),
         });
-        if (
-          typeof exit.code === 'number' &&
-          exit.code !== 0 &&
-          !active.stopping &&
-          !active.timeoutKind
-        ) {
-          log.warn(`${runtime.type} 非零退出`, {
-            scope: ctx.scope,
-            code: exit.code,
-            stderr: String(exit.stderrTail || '').slice(-500),
-          });
-        }
         await finish(renderCard(state));
         runCtx.updateCard = null;
         active.updateCard = null;
@@ -901,8 +825,13 @@ export function createBridge({
       }
     } finally {
       cardSession.close();
+      notificationErrors.push(...cardSession.errors);
       stopRuns.delete(stopId);
-      activeRuns?.remove(stopId);
+      try {
+        activeRuns?.remove(stopId);
+      } catch (err) {
+        log.warn('清理运行记录失败', { error: errorMessage(err) });
+      }
       getRelay().cancelRelayPendingForRun(token);
       approvals.finishRun(token);
       state.approvalPending = null;
@@ -972,9 +901,8 @@ export function createBridge({
   function shutdown() {
     closed = true;
     for (const st of queues.states()) {
-      cancelQueuedLinear(st);
-      queues.clearQueue(st);
-      st.active?.stop?.();
+      queues.cancelPending(st);
+      stopActiveRun(st.active);
     }
   }
 
