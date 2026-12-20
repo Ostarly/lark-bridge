@@ -35,3 +35,16 @@
 - 测试：117 项通过。
 - 遗留：`runOne` 仍负责组织卡片、超时与通知流程；后续若要进一步拆分可独立成任务会话编排器（不在本轮范围）。
 - 偏差：无。
+
+
+## P5 Cron 核心能力升级
+- 拆分 `src/cron/`：`expression.js`（表达式解析/匹配/最近触发时刻）、`store.js`（配置校验/状态/历史/中断恢复）、`exec.js`（进程组超时强杀）、`scheduler.js`（调度/依赖/错过策略/统一并发/历史）；`src/cron.js` 保留原导出兼容。
+- 任务依赖 `dependsOn`：按当前批次校验依赖成功；依赖运行/待执行时等待并保留当次触发；依赖失败、停用或不存在时阻塞、记录错误并通知目标会话。
+- 错过策略 `misfirePolicy`：`latest`（默认，保持原补跑行为）、`skip`、`withinWindow` + `maxDelayMinutes`。
+- 手动与自动触发统一走并发上限和去重；手动触发校验依赖并同步返回校验错误。
+- 启动恢复：上次 `running` 的任务标记为 `error`（进程重启，任务中断）并写历史，不自动重跑。
+- 执行历史 `cron-history.json`（最近 200 条），新增 `/cron history [id]`；`/cron list` 展示依赖。
+- prompt 任务支持 `expectPattern` 输出校验；`main.js` 的 cron `runPrompt` 补上返回结果（P3 结果传递在真实入口遗漏）；prompt `timeoutMinutes` 透传 bridge 作为任务级超时；exec 超时改为杀整个进程组。
+- 测试：125 项通过，新增依赖成功/失败、错过策略、统一并发、启动恢复、expectPattern、进程组超时、字段校验测试。
+- 遗留：依赖等待状态仅在内存 pending 中保存（重启后依赖已消费的当次触发不会重跑，符合不盲目重跑原则）；未实现多进程/分布式调度（不在范围）。
+- 偏差：plan 中「prompt 任务级超时」复用 bridge 的 maxTurn/idle 超时判定，未在 scheduler 里再加一层会与 bridge 竞争的计时器。

@@ -166,6 +166,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 | `/cron list`（仅本人） | 查看内置定时任务：id、名称、启停、cron 表达式、动作、目标会话、上次运行状态 |
 | `/cron run <id>`（仅本人） | 立即执行一次定时任务（不改变下次调度时间） |
 | `/cron enable <id>` / `/cron disable <id>`（仅本人） | 启用 / 停用定时任务（写回 `cron-jobs.json`） |
+| `/cron history [id]`（仅本人） | 查看最近 10 条定时任务执行历史（成功/失败/跳过/中断） |
 | `/stop` | 停止当前 scope 正在运行的任务，并清空排队消息 |
 | `/help` | 帮助 |
 | `/cd <路径>`（仅本人） | 切换工作目录并重置会话 |
@@ -214,9 +215,12 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 - `action: "prompt"`：把 `prompt` 以本人身份排进目标会话的执行队列，走同一套流式卡片 / 超时 / 费用逻辑；每次从新会话开始、不创建 Linear issue、不发群完成通知。
 - `action: "exec"`：在 `cwd`（默认 `config.workspace`）下用 `/bin/zsh -lc <command>` 执行；`notify` 控制成功时如何回消息：`output`（默认，stdout 非空才发一般消息）、`always`（有输出就发）、`error`（成功不打扰）。失败时总会把错误摘要发到目标会话。
 - `chatId`：结果要发到的飞书会话（`oc_...`；私聊也以 `oc_` 开头）；`chatType` 可选 `p2p`（默认）或 `group`，`group` 时卡片带群名、prompt 任务仍不会发群完成通知。
-- `timeoutMinutes`：exec 的强杀时限（成功/失败都会记录；默认 30 分钟）。
-- 触发语义：每 20 秒检查一次，记录 `cron-state.json` 里每个任务上次已消费的调度时刻；Mac 休眠 / 进程重启导致错过某次触发时，启动后会**补跑最近一次**（最多回看 7 天，其余合并为一次），不会连续补跑多次。同一任务不会并发，全局最多同时跑 3 个，超出的顺延到下一次检查。
-- 状态与日志：`cron-state.json` 记录 `lastRunAt`、`lastStatus`（ok/error/running）、`lastError`、`lastDueAt`；运行细节写入 `logs/bridge-YYYYMMDD.log`。
+- `timeoutMinutes`：任务超时时间（默认 30 分钟）。exec 超时会杀掉整个进程组；prompt 任务会作为任务级 maxTurn 超时传给 bridge。
+- `dependsOn`：可选，依赖的任务 id 数组。自动触发时要求依赖任务在本批次已成功：依赖还在运行/待执行会等待（不丢当次触发），依赖失败/停用/不存在则当前任务阻塞、记录错误并通知目标会话；手动 `/cron run` 也要求依赖最近成功。
+- `misfirePolicy`：错过触发（休眠/重启/卡顿）时的策略，默认 `latest`（补跑最近一次，最多回看 7 天）；`skip`（超过约 90 秒的错过直接跳过并记历史）；`withinWindow`（配合 `maxDelayMinutes`，默认 30，超出窗口则跳过）。
+- `expectPattern`：可选，仅 prompt 任务。任务成功结束但最终输出不匹配该正则时，按失败处理并记录原因。
+- 触发语义：每 20 秒检查一次，记录 `cron-state.json` 里每个任务上次已消费的调度时刻；同一任务不会并发，自动和手动触发共用全局并发上限（默认最多 3 个），超出会顺延/拒绝。进程重启时，上次仍在 `running` 的任务会标记为中断失败，不会自动重跑。
+- 状态与日志：`cron-state.json` 记录 `lastRunAt`、`lastStatus`（ok/error/running）、`lastError`、`lastDueAt`；`cron-history.json` 记录最近 200 条执行历史（ok/error/skipped/blocked/interrupted）；运行细节写入 `logs/bridge-YYYYMMDD.log`。
 - 没有 `cron-jobs.json` 时调度器为空转，不报错。`.enabled: false` 或 `/cron disable` 的任务到点不执行，但调度基线会继续前移，重新启用不会补跑停用期间的任务。
 
 ## 群聊访客只读
@@ -283,6 +287,7 @@ npm test
 | `~/.lark-dsh-bridge/linear-pending.json` | 未终态 Linear issue 记录（重启对账用） |
 | `~/.lark-dsh-bridge/cron-jobs.json` | 内置定时任务定义（用户维护，600） |
 | `~/.lark-dsh-bridge/cron-state.json` | 定时任务最近运行状态与调度基线（600） |
+| `~/.lark-dsh-bridge/cron-history.json` | 定时任务执行历史（最近 200 条，600） |
 | `~/.lark-dsh-bridge/profiles/<name>/` | 其它 bot profile 的状态目录，结构同上 |
 | `~/.lark-dsh-bridge/guest-cwd/` | Claude 访客运行的隔离工作目录（避免自动加载本人项目配置） |
 | `~/.lark-dsh-bridge/claude-guest/` | Claude 访客干净配置与 hooks（settings 600） |

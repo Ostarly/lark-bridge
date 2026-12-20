@@ -160,7 +160,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       log,
       runPrompt: async (job) => {
         if (!bridgeRef) throw new Error('bridge 尚未就绪');
-        await bridgeRef.runCronPrompt({
+        return bridgeRef.runCronPrompt({
           chatId: job.chatId,
           chatType: job.chatType,
           prompt: job.prompt,
