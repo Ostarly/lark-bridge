@@ -6,6 +6,8 @@ import { log, errorMessage } from './log.js';
 import { legacyDshRuntime } from './agent-runtime.js';
 import { buildTaskResult } from './tasks/result.js';
 import { createTaskRunner } from './tasks/runner.js';
+import { createTaskQueueManager } from './tasks/queue.js';
+import { createCardSession } from './card-session.js';
 import { createCommandHandler } from './commands/index.js';
 import { buildScope, buildSendOpts, canStopRun, isBotSender } from './routing.js';
 import {
@@ -186,7 +188,6 @@ export function createBridge({
   linear,
   cron,
 }) {
-  const scopeStates = new Map();
   const mediaRootDir = stateDir ? join(stateDir, 'media') : null;
   const chatNameCache = new Map();
   const stopRuns = new Map();
@@ -200,20 +201,16 @@ export function createBridge({
   let ownerSource = ownerId ? 'config' : 'unknown';
   let closed = false;
 
-  const getScope = (scope) => {
-    let st = scopeStates.get(scope);
-    if (!st) {
-      st = {
-        scope,
-        queue: [],
-        running: false,
-        active: null,
-        prepQueue: [],
-        prepChain: Promise.resolve(),
-      };
-      scopeStates.set(scope, st);
-    }
-    return st;
+  const queues = createTaskQueueManager({
+    log,
+    isClosed: () => closed,
+    prepare: (ctx) => prepareAndEnqueue(ctx),
+    run: (ctx, st) => runOne(ctx, st),
+  });
+  const getScope = (scope) => queues.get(scope);
+  const schedulePreparation = (stOrScope, ctx) => {
+    const scope = typeof stOrScope === 'string' ? stOrScope : stOrScope.scope;
+    queues.schedulePreparation(scope, ctx);
   };
 
   async function reply(ctx, markdown) {
@@ -415,8 +412,8 @@ export function createBridge({
       ...(Number.isFinite(timeoutMinutes) && timeoutMinutes > 0 ? { timeoutMinutes } : {}),
     };
     const done = new Promise((resolve, reject) => {
-      ctx.cronResolve = resolve;
-      ctx.cronReject = reject;
+      ctx.onTaskDone = resolve;
+      ctx.onTaskReject = reject;
     });
     schedulePreparation(getScope(scope), ctx);
     return done;
@@ -683,64 +680,8 @@ export function createBridge({
     enqueue(ctx);
   }
 
-  function schedulePreparation(st, ctx) {
-    ctx.cancelRequested = false;
-    st.prepQueue.push(ctx);
-    const task = async () => {
-      try {
-        if (ctx.cancelRequested || closed) return;
-        await prepareAndEnqueue(ctx);
-      } catch (err) {
-        log.error('准备消息失败', { scope: ctx.scope, error: errorMessage(err) });
-      } finally {
-        st.prepQueue = st.prepQueue.filter((item) => item !== ctx);
-        if (!ctx.enqueued) ctx.cronReject?.(new Error('定时任务未进入执行队列'));
-      }
-    };
-    st.prepChain = st.prepChain.then(task);
-  }
-
   function enqueue(ctx) {
-    ctx.enqueued = true;
-    const st = getScope(ctx.scope);
-    st.queue.push(ctx);
-    if (!st.running) {
-      st.running = true;
-      void drain(st);
-    }
-  }
-
-  async function drain(st) {
-    try {
-      while (st.queue.length > 0 && !closed) {
-        const ctx = st.queue.shift();
-        if (ctx) {
-          let taskResult;
-          try {
-            taskResult = await runOne(ctx, st);
-          } catch (err) {
-            log.error('任务执行异常', { scope: ctx.scope, error: errorMessage(err) });
-            taskResult = buildTaskResult({
-              state: { terminal: 'error', startedAt: Date.now(), finishedAt: Date.now() },
-              taskId: ctx.cronTaskId ?? ctx.msg?.messageId,
-              source: ctx.source ?? 'chat',
-              error: errorMessage(err),
-            });
-          } finally {
-            ctx.cronResolve?.(taskResult);
-          }
-        }
-      }
-    } catch (err) {
-      log.error('队列处理异常', { scope: st.scope, error: errorMessage(err) });
-    } finally {
-      st.active = null;
-      st.running = false;
-      if (st.queue.length > 0 && !closed) {
-        st.running = true;
-        void drain(st);
-      }
-    }
+    queues.enqueue(ctx);
   }
 
   async function runOne(ctx, st) {
@@ -809,7 +750,7 @@ export function createBridge({
       requestStop: () => {
         const scopeState = getScope(ctx.scope);
         cancelQueuedLinear(scopeState);
-        scopeState.queue.length = 0;
+        queues.clearQueue(scopeState);
         stopActiveRun(active);
       },
       onPendingChange: (pending) => {
@@ -851,105 +792,100 @@ export function createBridge({
       sessionId: resumeSession ?? null,
     });
 
+    const cardSession = createCardSession({
+      channel,
+      chatId: ctx.chatId,
+      sendOpts: ctx.sendOpts,
+      log,
+      onMessage: (messageId) => {
+        activeRuns?.update(stopId, { cardMessageId: messageId });
+      },
+    });
     try {
-      await channel.stream(
-        ctx.chatId,
-        {
-          card: {
-            initial: renderCard(state),
-            producer: async (ctrl) => {
-              const update = () => {
-                ctrl.update(renderCard(state)).catch((err) => {
-                  log.warn('卡片更新失败', { error: errorMessage(err) });
-                });
-              };
-              runCtx.updateCard = update;
-              active.updateCard = update;
-              activeRuns?.update(stopId, { cardMessageId: ctrl.messageId });
-              // 顶部计时每秒刷新一次；同时做空闲/整轮超时检查。
-              const timer = setInterval(() => {
-                if (state.terminal) return;
-                const kind = checkTimeout({
-                  now: Date.now(),
-                  startedAt: state.startedAt,
-                  lastActivityAt,
-                  approvalPending: Boolean(state.approvalPending),
-                  peerPending: Boolean(state.peerPending),
-                  stopping: active.stopping,
-                  timeoutKind: active.timeoutKind,
-                  idleMs: effectiveTimeoutMs.idleMs,
-                  maxTurnMs: effectiveTimeoutMs.maxTurnMs,
-                });
-                if (kind) triggerTimeout(kind);
-                if (!state.terminal) update();
-              }, 1000);
+      await cardSession.run(renderCard(state), async ({ update, finish }) => {
+        const updateCard = () => {
+          update(renderCard(state));
+        };
+        runCtx.updateCard = updateCard;
+        active.updateCard = updateCard;
+        // 顶部计时每秒刷新一次；同时做空闲/整轮超时检查。
+        const timer = setInterval(() => {
+          if (state.terminal) return;
+          const kind = checkTimeout({
+            now: Date.now(),
+            startedAt: state.startedAt,
+            lastActivityAt,
+            approvalPending: Boolean(state.approvalPending),
+            peerPending: Boolean(state.peerPending),
+            stopping: active.stopping,
+            timeoutKind: active.timeoutKind,
+            idleMs: effectiveTimeoutMs.idleMs,
+            maxTurnMs: effectiveTimeoutMs.maxTurnMs,
+          });
+          if (kind) triggerTimeout(kind);
+          if (!state.terminal) updateCard();
+        }, 1000);
 
-              let exit;
-              try {
-                const run = taskRunner.startTask({
-                  ctx,
-                  cwd,
-                  agentCwd: agentCwd !== cwd ? agentCwd : undefined,
-                  sessionId: resumeSession,
-                  role: runCtx.role,
-                  model: scopeModel,
-                  permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
-                  approvalPolicy: ctx.isOwner ? undefined : 'never',
-                  guardUrl,
-                  token,
-                  profile,
-                  task: buildTaskPrompt(ctx, {
-                    cwd,
-                    agentCwd: agentCwd !== cwd ? agentCwd : undefined,
-                  }),
-                  onEvent: (evt) => {
-                    lastActivityAt = Date.now();
-                    applyDshEvent(state, evt);
-                    update();
-                  },
-                });
-                active.stop = () => run.stop();
-                if (run.pid) {
-                  activeRuns?.update(stopId, {
-                    pid: run.pid,
-                    cmdHint: runtime.cmdHint,
-                  });
-                }
-                if (active.stopping || active.timeoutKind) run.stop();
-                exit = await run.done;
-              } finally {
-                clearInterval(timer);
-              }
-              applyExit(state, exit, {
-                stopping: active.stopping,
-                timeoutKind: active.timeoutKind,
-                label: runtime.label,
-              });
-              if (
-                typeof exit.code === 'number' &&
-                exit.code !== 0 &&
-                !active.stopping &&
-                !active.timeoutKind
-              ) {
-                log.warn(`${runtime.type} 非零退出`, {
-                  scope: ctx.scope,
-                  code: exit.code,
-                  stderr: String(exit.stderrTail || '').slice(-500),
-                });
-              }
-              await ctrl.update(renderCard(state)).catch((err) => {
-                log.warn('卡片最终更新失败', { error: errorMessage(err) });
-              });
-              runCtx.updateCard = null;
-              active.updateCard = null;
-              if (state.terminal === 'done' && state.finalText.length > CARD_TEXT_LIMIT) {
-                followUp = state.finalText;
-              }
+        let exit;
+        try {
+          const run = taskRunner.startTask({
+            ctx,
+            cwd,
+            agentCwd: agentCwd !== cwd ? agentCwd : undefined,
+            sessionId: resumeSession,
+            role: runCtx.role,
+            model: scopeModel,
+            permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
+            approvalPolicy: ctx.isOwner ? undefined : 'never',
+            guardUrl,
+            token,
+            profile,
+            task: buildTaskPrompt(ctx, {
+              cwd,
+              agentCwd: agentCwd !== cwd ? agentCwd : undefined,
+            }),
+            onEvent: (evt) => {
+              lastActivityAt = Date.now();
+              applyDshEvent(state, evt);
+              updateCard();
             },
-          },
-        },
-        ctx.sendOpts,
-      );
+          });
+          active.stop = () => run.stop();
+          if (run.pid) {
+            activeRuns?.update(stopId, {
+              pid: run.pid,
+              cmdHint: runtime.cmdHint,
+            });
+          }
+          if (active.stopping || active.timeoutKind) run.stop();
+          exit = await run.done;
+        } finally {
+          clearInterval(timer);
+        }
+        applyExit(state, exit, {
+          stopping: active.stopping,
+          timeoutKind: active.timeoutKind,
+          label: runtime.label,
+        });
+        if (
+          typeof exit.code === 'number' &&
+          exit.code !== 0 &&
+          !active.stopping &&
+          !active.timeoutKind
+        ) {
+          log.warn(`${runtime.type} 非零退出`, {
+            scope: ctx.scope,
+            code: exit.code,
+            stderr: String(exit.stderrTail || '').slice(-500),
+          });
+        }
+        await finish(renderCard(state));
+        runCtx.updateCard = null;
+        active.updateCard = null;
+        if (state.terminal === 'done' && state.finalText.length > CARD_TEXT_LIMIT) {
+          followUp = state.finalText;
+        }
+      });
     } catch (err) {
       runError = errorMessage(err);
       log.error('运行失败', { scope: ctx.scope, error: runError });
@@ -964,6 +900,7 @@ export function createBridge({
         // 这里再失败也没有更稳的出口了。
       }
     } finally {
+      cardSession.close();
       stopRuns.delete(stopId);
       activeRuns?.remove(stopId);
       getRelay().cancelRelayPendingForRun(token);
@@ -1034,9 +971,9 @@ export function createBridge({
 
   function shutdown() {
     closed = true;
-    for (const st of scopeStates.values()) {
+    for (const st of queues.states()) {
       cancelQueuedLinear(st);
-      st.queue.length = 0;
+      queues.clearQueue(st);
       st.active?.stop?.();
     }
   }
