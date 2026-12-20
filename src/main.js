@@ -14,7 +14,7 @@ import { InstanceLock } from './lock.js';
 import { cleanupOldMedia } from './media.js';
 import { createLinearService } from './linear.js';
 import { errorMessage, initLog, log } from './log.js';
-import { fetchModelPricing } from './pricing.js';
+import { createPricingCatalog } from './pricing.js';
 import { ensureRelaySecret } from './relay.js';
 import { resolveProfile } from './profiles.js';
 import { SessionStore } from './sessions.js';
@@ -96,27 +96,14 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       linear: Boolean(linear),
     });
 
-    let pricing;
-    if (agent.type === 'dsh') {
-      pricing = await fetchModelPricing({
-        dshHome: agent.dsh.home,
-        provider: agent.dsh.provider,
-        model: agent.dsh.model,
-        log,
-      });
-    } else if (agent.type === 'claude') {
-      // Claude CLI 的 total_cost_usd 会按 Anthropic/Opus 档兜底；改用 Magpie 网关单价。
-      // 模型名可能带上下文后缀（如 nag-lumosolo/deepseek-flash[1m]），查价时去掉。
-      const pricingModel = String(agent.model).replace(/\[[^\]]+\]$/, '');
-      pricing = await fetchModelPricing({
-        dshHome: join(homedir(), '.dsh'),
-        provider: config.dsh?.provider || 'magpie',
-        model: pricingModel,
-        log,
-      });
-    }
-    if (pricing) log.info('模型单价已加载', { model: agent.modelLabel, ...pricing });
-    else log.warn('未获取到模型单价，卡片将显示暂不可用', { model: agent.modelLabel });
+    const pricingSnapshot = createPricingCatalog({
+      dshHome: agent.dsh?.home ?? join(homedir(), '.dsh'),
+      provider: agent.dsh?.provider ?? config.dsh?.provider ?? 'magpie',
+      log,
+    });
+    const defaultPrice = (await pricingSnapshot())(agent.model);
+    if (defaultPrice) log.info('默认模型单价已加载', { model: agent.modelLabel, ...defaultPrice });
+    else log.warn('未获取到默认模型单价', { model: agent.modelLabel });
 
     const store = new SessionStore(join(stateDir, 'sessions.json'));
     const access = new AccessStore(join(stateDir, 'access.json'), {
@@ -187,7 +174,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       access,
       approvals,
       guardUrl: guard.url,
-      pricing: pricing ?? null,
+      pricingSnapshot,
       activeRuns,
       timeouts: config.timeouts,
       profile: profileInfo.name,

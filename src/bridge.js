@@ -177,6 +177,7 @@ export function createBridge({
   approvals,
   guardUrl,
   pricing,
+  pricingSnapshot,
   activeRuns,
   timeouts,
   profile,
@@ -681,7 +682,7 @@ export function createBridge({
     const stopId = randomBytes(8).toString('hex');
     const state = createRunState({
       cwd,
-      model: scopeModel || runtime.modelLabel,
+      model: scopeModel || runtime.model || runtime.modelLabel,
       guest: ctx.guest,
       peer: Boolean(ctx.peer),
       pricing,
@@ -690,6 +691,12 @@ export function createBridge({
     });
     const active = { stopping: false, stop: null, state, updateCard: null, timeoutKind: null };
     st.active = active;
+    if (pricingSnapshot) {
+      state.priceForModel = await pricingSnapshot();
+      state.pricing = state.priceForModel(state.model);
+    } else if (scopeModel && scopeModel !== (runtime.model || runtime.modelLabel)) {
+      state.pricing = null;
+    }
     state.subtitle = await subtitleFor(ctx);
     if (active.stopping || closed) {
       st.active = null;

@@ -1,4 +1,4 @@
-import { computeCost, formatUsd } from './pricing.js';
+import { formatUsd, recordStepCost, taskCostUsd } from './pricing.js';
 
 const TOOL_SUMMARY_LIMIT = 8000;
 const TOOL_INPUT_SUMMARY_LIMIT = 120;
@@ -82,6 +82,7 @@ export function applyDshEvent(state, evt) {
       if (evt.phase === 'turn_start' || evt.phase === 'step_start') state.phase = 'thinking';
       else if (evt.phase === 'step_end' && evt.usage) {
         state.usage = evt.usage;
+        recordStepCost(state, evt);
         // 每个 step 是一次独立的模型调用；费用需要按 step 累加。
         for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']) {
           const n = Number(evt.usage[key]);
@@ -485,12 +486,10 @@ export function renderCard(state) {
 
   body.push(...toolsSummaryPanel(state));
   if (state.pricing !== undefined) {
-    if (state.pricing === null) {
-      body.push(note('💰 本次费用：暂不可用（未取到模型单价）'));
-    } else {
-      const cost = computeCost(state.usageTotals, state.pricing);
-      body.push(note(`💰 本次费用：${formatUsd(cost)}`));
-    }
+    const cost = taskCostUsd(state);
+    const models = state.billingModels?.size ? [...state.billingModels].join('、') : state.model;
+    const label = models ? `🧠 ${models}\n💰 本次预估费用` : '💰 本次费用';
+    body.push(note(`${label}：${cost === null ? '暂不可用' : formatUsd(cost)}`));
   }
   if (running && state.stopId && !state.stopping && !state.timeoutKind) {
     body.push({

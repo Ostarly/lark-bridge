@@ -29,7 +29,7 @@ src/
   tasks/queue.js  会话级串行队列与准备队列
   card-session.js 卡片流式生命周期（终态一次更新、迟到更新忽略、失败隔离）
   routing.js     群聊话题回复（replyInThread）、scope 与停止权限计算
-  pricing.js     从 Magpie provider 网关 /models 读取模型单价并计算费用
+  pricing.js     按供应商缓存 /models 目录；任务固定价格快照，按模型汇总预估费用，未知价格不借用其他模型单价
   agent-runtime.js 按 profile 选择 agent（DSH/Claude）并构造 runtime
   agent-process.js JSONL 子进程管理（stdin 任务、stderr、进程组停止）
   agent-utils.js   agent CLI 可执行文件定位与 shell 转义

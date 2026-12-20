@@ -1,4 +1,4 @@
-import { computeCost } from '../pricing.js';
+import { taskCostUsd } from '../pricing.js';
 
 export function statusFromTerminal(terminal) {
   switch (terminal) {
@@ -28,15 +28,6 @@ export function buildTaskResult({
 }) {
   const start = startedAt ?? state?.startedAt ?? Date.now();
   const end = finishedAt ?? state?.finishedAt ?? Date.now();
-  let costUsd = null;
-  if (state?.usageTotals && state?.pricing) {
-    try {
-      const cost = computeCost(state.usageTotals, state.pricing);
-      if (Number.isFinite(cost)) costUsd = cost;
-    } catch {
-      costUsd = null;
-    }
-  }
   const status = statusFromTerminal(state?.terminal);
   return {
     taskId,
@@ -51,7 +42,7 @@ export function buildTaskResult({
     sessionId: state?.sessionId ?? null,
     usage: {
       tokens: state?.usageTotals ?? null,
-      costUsd,
+      costUsd: taskCostUsd(state),
     },
     notificationErrors,
   };
