@@ -20,16 +20,24 @@ src/
   linear.js      Linear GraphQL 客户端、项目/状态解析、issue 生命周期与重启对账
   active-runs.js 运行中任务记录（重启清理/旧卡片标记）
   config.js      配置加载与校验（~/.lark-dsh-bridge/config.json 或 profiles/<name>/config.json）
-  bridge.js      消息接入、owner/guest 角色、命令、队列、卡片渲染、agent 运行、附件/群通知、bot 协作、Linear 生命周期
+  bridge.js      消息接入、owner/guest 角色、任务编排、附件/群通知、Linear 生命周期（历史兼容入口）
+  commands/      仅本人命令注册与实现（help/status/new/stop/cd/allow/revoke/approve/deny/model/linear/cron）
+  relay/service.js bot 协作服务（peer 注册、请求/回复、等待与取消）
+  tasks/result.js 统一任务结果（终态/耗时/费用/通知错误）
+  tasks/runner.js agent 启动、事件转发、session 持久化
+  tasks/execution.js 进程退出、超时、停止与最终事件裁决（进程完成后才提交终态）
+  tasks/queue.js  会话级串行队列与准备队列
+  card-session.js 卡片流式生命周期（终态一次更新、迟到更新忽略、失败隔离）
   routing.js     群聊话题回复（replyInThread）、scope 与停止权限计算
-  pricing.js     从 Magpie provider 网关 /models 读取模型单价并计算费用
+  pricing.js     按供应商缓存 /models 目录；任务固定价格快照，按模型汇总预估费用，未知价格不借用其他模型单价
   agent-runtime.js 按 profile 选择 agent（DSH/Claude）并构造 runtime
   agent-process.js JSONL 子进程管理（stdin 任务、stderr、进程组停止）
   agent-utils.js   agent CLI 可执行文件定位与 shell 转义
   claude.js         Claude Code 适配（stream-json、session 续接、费用、干净访客配置）
   dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装）
   card.js        卡片 2.0 状态与渲染（agent 标签、streaming_mode、费用、停止按钮）
-  cron.js        内置定时任务：cron 表达式解析、cron-jobs.json/cron-state.json、补跑与 prompt/exec 执行
+  cron.js        内置定时任务兼容导出入口
+  cron/          定时任务模块：expression（表达式/调度时刻）、store（配置/状态/历史/中断恢复）、exec（进程组超时）、scheduler（依赖/错过策略/并发/历史）
   sessions.js    per-scope 会话/工作目录存储
   access.js      群访客只读开关存储
   approvals.js   访客访问授权（授权卡、按钮/文本决定、超时、本轮放行）
@@ -52,7 +60,7 @@ test/            node:test 单测（不访问飞书、不调真实模型）
 - `media/`        入站附件（按 TTL 清理）
 - `relay.secret` / `relay-peers/` bot 间协作共享密钥与本机桥 bot 注册表
 - `linear.secret` / `linear-pending.json` Linear API key 与未终态 issue 对账记录
-- `cron-jobs.json` / `cron-state.json` 内置定时任务定义与最近运行状态
+- `cron-jobs.json` / `cron-state.json` / `cron-history.json` 内置定时任务定义、运行状态与执行历史
 - `guest-cwd/` / `claude-guest/` Claude 访客隔离工作目录与干净配置（config/settings 600）
 
 ## 运行

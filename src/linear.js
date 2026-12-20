@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expandHome } from './config.js';
-import { computeCost, formatUsd } from './pricing.js';
+import { formatUsd, taskCostUsd } from './pricing.js';
 
 const RESULT_START = '<!-- lark-bridge:result:start -->';
 const RESULT_END = '<!-- lark-bridge:result:end -->';
@@ -690,8 +690,8 @@ class LinearRunHandle {
       `**执行耗时**：${execMs === null ? '—' : formatDuration(execMs)}`,
     ];
     if (state?.pricing !== undefined) {
-      if (state.pricing === null) lines.push('**费用**：暂不可用（未取到模型单价）');
-      else lines.push(`**费用**：${formatUsd(computeCost(state.usageTotals, state.pricing))}`);
+      const cost = taskCostUsd(state);
+      lines.push(`**预估费用**：${cost === null ? '暂不可用' : formatUsd(cost)}`);
     }
     if (this.terminalState === 'done') {
       const lastText = [...(state?.blocks ?? [])].reverse().find((b) => b.kind === 'text' && b.content.trim());

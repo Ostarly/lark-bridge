@@ -166,6 +166,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 | `/cron list`（仅本人） | 查看内置定时任务：id、名称、启停、cron 表达式、动作、目标会话、上次运行状态 |
 | `/cron run <id>`（仅本人） | 立即执行一次定时任务（不改变下次调度时间） |
 | `/cron enable <id>` / `/cron disable <id>`（仅本人） | 启用 / 停用定时任务（写回 `cron-jobs.json`） |
+| `/cron history [id]`（仅本人） | 查看最近 10 条定时任务执行历史（成功/失败/跳过/中断） |
 | `/stop` | 停止当前 scope 正在运行的任务，并清空排队消息 |
 | `/help` | 帮助 |
 | `/cd <路径>`（仅本人） | 切换工作目录并重置会话 |
@@ -196,6 +197,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
     },
     {
       "id": "panel-refresh",
+      "dependsOn": ["status-sheet"],
       "name": "多包面板刷新",
       "schedule": "10 10,20 * * *",
       "action": "exec",
@@ -214,9 +216,14 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 - `action: "prompt"`：把 `prompt` 以本人身份排进目标会话的执行队列，走同一套流式卡片 / 超时 / 费用逻辑；每次从新会话开始、不创建 Linear issue、不发群完成通知。
 - `action: "exec"`：在 `cwd`（默认 `config.workspace`）下用 `/bin/zsh -lc <command>` 执行；`notify` 控制成功时如何回消息：`output`（默认，stdout 非空才发一般消息）、`always`（有输出就发）、`error`（成功不打扰）。失败时总会把错误摘要发到目标会话。
 - `chatId`：结果要发到的飞书会话（`oc_...`；私聊也以 `oc_` 开头）；`chatType` 可选 `p2p`（默认）或 `group`，`group` 时卡片带群名、prompt 任务仍不会发群完成通知。
-- `timeoutMinutes`：exec 的强杀时限（成功/失败都会记录；默认 30 分钟）。
-- 触发语义：每 20 秒检查一次，记录 `cron-state.json` 里每个任务上次已消费的调度时刻；Mac 休眠 / 进程重启导致错过某次触发时，启动后会**补跑最近一次**（最多回看 7 天，其余合并为一次），不会连续补跑多次。同一任务不会并发，全局最多同时跑 3 个，超出的顺延到下一次检查。
-- 状态与日志：`cron-state.json` 记录 `lastRunAt`、`lastStatus`（ok/error/running）、`lastError`、`lastDueAt`；运行细节写入 `logs/bridge-YYYYMMDD.log`。
+- `timeoutMinutes`：任务超时时间（默认 30 分钟）。exec 超时会杀掉整个进程组；prompt 任务会作为任务级 maxTurn 超时传给 bridge，收到模型最终回答后仍监控到进程退出。
+- `dependsOn`：可选，依赖任务 id 数组。按下游「上个计划时刻之后、本次计划时刻及之前」最近一次上游计划执行匹配（最多回看 7 天）。例：10:10 的面板要求同批次 10:00 状态表成功；其他批次或手动成功不能代替。无对应记录、循环依赖、失败、停用或缺失时阻塞并通知；手动 `/cron run` 要求依赖最近成功且不在运行或等待中。
+- 等待依赖或并发名额的任务尚未启动，`pendingDueAt` 落盘，每轮（含重启后）按当前计划复核。原时刻不再符合计划、超过 7 天或已有更新批次时，旧等待项记为 `skipped` 并注明原因；只对最新有效批次重新检查错过策略及依赖。等待时拒绝手动重复触发。已启动的任务按下述中断规则处理。
+- `misfirePolicy`：错过触发（休眠/重启/卡顿）时的策略，默认 `latest`（补跑最近一次，最多回看 7 天）；`skip`（超过约 90 秒的错过直接跳过并记历史）；`withinWindow`（配合 `maxDelayMinutes`，默认 30，超出窗口则跳过）。
+- `expectPattern`：可选，仅 prompt 任务。任务成功结束但最终输出不匹配该正则时，按失败处理并记录原因。
+- 触发语义：每 20 秒检查一次，记录 `cron-state.json` 里每个任务上次已消费的调度时刻；同一任务不会并发，自动和手动触发共用全局并发上限（默认最多 3 个），超出会顺延/拒绝。进程重启时，上次仍在 `running` 的任务会标记为中断失败，不会自动重跑。
+- 通知与执行结果分开：已成功的任务不会因卡片更新或消息投递失败而阻塞下游；`/cron history` 标注「通知异常」，具体错误见历史 `notificationErrors`。初始卡片未能发送时，prompt 不会启动。
+- 状态与日志：`cron-state.json` 记录 `lastRunAt`、`lastStatus`（ok/error/running）、`lastError`、`lastDueAt`；`cron-history.json` 记录最近 200 条执行历史（ok/error/skipped/blocked/interrupted）；运行细节写入 `logs/bridge-YYYYMMDD.log`。
 - 没有 `cron-jobs.json` 时调度器为空转，不报错。`.enabled: false` 或 `/cron disable` 的任务到点不执行，但调度基线会继续前移，重新启用不会补跑停用期间的任务。
 
 ## 群聊访客只读
@@ -249,7 +256,8 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 - **副标题**：仅群聊展示（当前群名称）；私聊不展示。
 - **正文**：流式展示当前 agent 的回复内容（DSH 按提交的消息块，Claude 逐 token 增量）。
 - **底部折叠栏**：`本轮执行详情 · N 步`，汇总本轮全部工具调用（状态图标 + 工具名 + 输入摘要 + 结果摘要）。
-- **费用**：底部显示 `💰 本次费用：$x.xxxxxx`（USD）。DSH 用 step usage（未缓存输入 / 输出 / 缓存读 / 缓存写 token）累加乘以 Magpie 网关 `/v1/models` 的模型单价；Claude 用 `result` 的 token usage 乘以 Magpie 网关 `/v1/models` 的模型单价（查价时去掉 `[1m]` 这类上下文后缀，忽略 Claude Code 的 `total_cost_usd`）。取不到时显示“暂不可用”或不显示。
+- **预估费用**：卡片列出模型与 `💰 本次预估费用：$x.xxxxxx`（USD），与 Linear 和任务结果共用一个金额，不是实际扣款。每个 profile 按供应商缓存 `/v1/models` 目录，按需每小时刷新，失败后一分钟可重试。任务启动时固定快照；模型切换仅影响新任务。优先按完整模型 ID 查价，再去掉 `[1m]` 一类上下文后缀查找。
+- DSH 逐步累计用量；Claude 优先使用 `result.modelUsage` 分模型计费，包含缓存读写，不与汇总重复计费，不采用 `total_cost_usd`。只有汇总时按 `init` 模型或本轮选择的模型估算。模型缺价、缺少用量或明细与汇总不符时显示“暂不可用”。
 - **停止按钮**：运行中卡片最底部有「停止」按钮；点击后终止当前任务（同时清空该会话排队消息），卡片同步变为“任务已中止”（进程退出前显示“正在停止”，关停时的错误事件不会显示为出错）。只有本人或任务发起人（访客）可以点击。
 
 刷新时机：DSH 的 headless `--json` 事件（步骤/思考/工具/文本/最终）；Claude 的 stream-json（含部分文本增量）。DSH 的自动化协议只在消息块完成时暴露文本，所以不是逐字打字机；Claude 有逐 token 文本增量。
@@ -283,6 +291,7 @@ npm test
 | `~/.lark-dsh-bridge/linear-pending.json` | 未终态 Linear issue 记录（重启对账用） |
 | `~/.lark-dsh-bridge/cron-jobs.json` | 内置定时任务定义（用户维护，600） |
 | `~/.lark-dsh-bridge/cron-state.json` | 定时任务最近运行状态与调度基线（600） |
+| `~/.lark-dsh-bridge/cron-history.json` | 定时任务执行历史（最近 200 条，600） |
 | `~/.lark-dsh-bridge/profiles/<name>/` | 其它 bot profile 的状态目录，结构同上 |
 | `~/.lark-dsh-bridge/guest-cwd/` | Claude 访客运行的隔离工作目录（避免自动加载本人项目配置） |
 | `~/.lark-dsh-bridge/claude-guest/` | Claude 访客干净配置与 hooks（settings 600） |

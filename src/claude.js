@@ -38,13 +38,12 @@ function extractTextContent(content) {
   return '';
 }
 
-function usageFrom(result) {
-  const usage = result?.usage ?? {};
+function usageFrom(usage = {}) {
   return {
-    inputTokens: Number(usage.input_tokens) || 0,
-    outputTokens: Number(usage.output_tokens) || 0,
-    cacheReadTokens: Number(usage.cache_read_input_tokens) || 0,
-    cacheWriteTokens: Number(usage.cache_creation_input_tokens) || 0,
+    inputTokens: Number(usage.input_tokens ?? usage.inputTokens) || 0,
+    outputTokens: Number(usage.output_tokens ?? usage.outputTokens) || 0,
+    cacheReadTokens: Number(usage.cache_read_input_tokens ?? usage.cacheReadInputTokens) || 0,
+    cacheWriteTokens: Number(usage.cache_creation_input_tokens ?? usage.cacheCreationInputTokens) || 0,
     reasoningTokens: 0,
   };
 }
@@ -52,11 +51,13 @@ function usageFrom(result) {
 /** 把 Claude Code stream-json 事件转换为桥的通用事件。 */
 export function createClaudeTranslator() {
   let sawTextDelta = false;
+  let actualModel;
   return function translate(evt) {
     const out = [];
     if (!evt || typeof evt !== 'object') return out;
     if (evt.type === 'system') {
       if (evt.subtype === 'init') {
+        if (typeof evt.model === 'string') actualModel = evt.model;
         if (evt.session_id) out.push({ type: 'session', sessionId: evt.session_id, cwd: evt.cwd });
         out.push({ type: 'status', phase: 'turn_start' });
       }
@@ -111,7 +112,20 @@ export function createClaudeTranslator() {
     }
     if (evt.type === 'result') {
       if (evt.session_id) out.push({ type: 'session', sessionId: evt.session_id });
-      out.push({ type: 'status', phase: 'step_end', usage: usageFrom(evt) });
+      const modelUsage = Object.fromEntries(Object.entries(evt.modelUsage ?? {}).map(
+        ([model, tokens]) => [model, usageFrom(tokens ?? {})],
+      ));
+      const parts = Object.values(modelUsage);
+      const totals = usageFrom();
+      for (const part of parts) {
+        for (const key of Object.keys(totals)) totals[key] += part[key];
+      }
+      const hasUsage = evt.usage && Object.keys(evt.usage).some((key) => key.endsWith('_tokens'));
+      const usage = hasUsage ? usageFrom(evt.usage) : totals;
+      const incomplete = parts.length
+        ? Object.keys(totals).some((key) => totals[key] !== usage[key])
+        : !hasUsage;
+      out.push({ type: 'status', phase: 'step_end', usage, modelUsage, model: actualModel, incomplete });
       // Claude Code 的 total_cost_usd 对非 Anthropic 模型会按 Opus 档兜底计价；
       // 费用统一改用 Magpie /v1/models 单价 × token usage（与 DSH 同一口径）。
       if (evt.is_error) {

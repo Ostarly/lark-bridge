@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -209,6 +209,34 @@ test('调度器：按分钟触发一次、状态持久化、重启后补跑最�
   }
 });
 
+test('调度器：prompt 执行结果非 succeeded 时记录为失败', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-cron-result-'));
+  try {
+    writeJobs(dir, [
+      { id: 'p', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_1', prompt: 'x' },
+    ]);
+    let current = localDate(2026, 12, 20, 9, 59).getTime();
+    const scheduler = createCronScheduler({
+      stateDir: dir,
+      profile: 'test',
+      workspace: dir,
+      log: silentLog,
+      now: () => current,
+      runPrompt: async () => ({ status: 'failed', error: 'agent 退出码 1' }),
+      sendText: async () => {},
+    });
+    scheduler.tick();
+    current = localDate(2026, 12, 20, 10, 0).getTime();
+    scheduler.tick();
+    await scheduler.idle();
+    const st = scheduler.getJobState('p');
+    assert.equal(st.lastStatus, 'error');
+    assert.ok(st.lastError.includes('agent 退出码 1'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('调度器：exec 任务输出发送、非零退出报错、prompt 抛错报错', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lb-cron-exec-'));
   try {
@@ -412,6 +440,422 @@ test('runCronPrompt：以本人身份复用执行队列、每次新会话、不�
     assert.equal(runs[1].sessionId, undefined);
   } finally {
     bridge.shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('normalizeCronJob：依赖、错过策略、期望输出字段校验', () => {
+  const job = normalizeCronJob({
+    id: 'child',
+    schedule: '0 10 * * *',
+    action: 'prompt',
+    chatId: 'oc_1',
+    prompt: 'x',
+    dependsOn: ['dep1', 'dep2'],
+    misfirePolicy: 'withinWindow',
+    maxDelayMinutes: 15,
+    expectPattern: '^OK',
+  });
+  assert.deepEqual(job.dependsOn, ['dep1', 'dep2']);
+  assert.equal(job.misfirePolicy, 'withinWindow');
+  assert.equal(job.maxDelayMinutes, 15);
+  assert.equal(job.expectPattern, '^OK');
+
+  const defaults = normalizeCronJob({
+    id: 'plain',
+    schedule: '0 10 * * *',
+    action: 'exec',
+    chatId: 'oc_1',
+    command: 'true',
+  });
+  assert.deepEqual(defaults.dependsOn, []);
+  assert.equal(defaults.misfirePolicy, 'latest');
+  assert.equal(defaults.maxDelayMinutes, 30);
+  assert.equal(defaults.expectPattern, undefined);
+
+  assert.throws(
+    () => normalizeCronJob({ id: 'self', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_1', prompt: 'x', dependsOn: 'self' }),
+    /不能依赖自身/,
+  );
+  assert.throws(
+    () => normalizeCronJob({ id: 'a', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_1', prompt: 'x', dependsOn: ['bad id'] }),
+    /dependsOn/,
+  );
+  assert.throws(
+    () => normalizeCronJob({ id: 'a', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_1', prompt: 'x', expectPattern: '[' }),
+    /正则非法/,
+  );
+});
+
+test('调度器：依赖任务同批次先成功后执行，运行中等待', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-cron-dep-ok-'));
+  try {
+    writeJobs(dir, [
+      {
+        id: 'child',
+        schedule: '0 10 * * *',
+        action: 'prompt',
+        chatId: 'oc_1',
+        prompt: 'child',
+        dependsOn: ['dep'],
+      },
+      {
+        id: 'dep',
+        schedule: '0 10 * * *',
+        action: 'prompt',
+        chatId: 'oc_1',
+        prompt: 'dep',
+      },
+    ]);
+    let current = localDate(2026, 12, 20, 9, 59).getTime();
+    const calls = [];
+    let releaseDep;
+    const depGate = new Promise((resolve) => {
+      releaseDep = resolve;
+    });
+    const scheduler = createCronScheduler({
+      stateDir: dir,
+      profile: 'test',
+      workspace: dir,
+      log: silentLog,
+      now: () => current,
+      runPrompt: async (job) => {
+        calls.push(job.id);
+        if (job.id === 'dep') {
+          await depGate;
+          return { status: 'succeeded', output: 'dep ok' };
+        }
+        return { status: 'succeeded', output: 'child ok' };
+      },
+      sendText: async () => {},
+    });
+
+    scheduler.tick();
+    await scheduler.idle();
+    current = localDate(2026, 12, 20, 10, 0).getTime();
+    scheduler.tick();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(calls, ['dep']);
+
+    // 依赖运行中：再 tick 仍然等待，子任务不执行。
+    current = localDate(2026, 12, 20, 10, 0, 20).getTime();
+    scheduler.tick();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(calls, ['dep']);
+
+    releaseDep();
+    await scheduler.idle();
+    current = localDate(2026, 12, 20, 10, 0, 40).getTime();
+    scheduler.tick();
+    await scheduler.idle();
+    assert.deepEqual(calls, ['dep', 'child']);
+    assert.equal(scheduler.getJobState('child').lastStatus, 'ok');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('调度器：依赖任务失败时子任务阻塞、记录错误并通知', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-cron-dep-fail-'));
+  try {
+    writeJobs(dir, [
+      {
+        id: 'child',
+        schedule: '0 10 * * *',
+        action: 'prompt',
+        chatId: 'oc_1',
+        prompt: 'child',
+        dependsOn: ['dep'],
+      },
+      {
+        id: 'dep',
+        schedule: '0 10 * * *',
+        action: 'prompt',
+        chatId: 'oc_1',
+        prompt: 'dep',
+      },
+    ]);
+    let current = localDate(2026, 12, 20, 9, 59).getTime();
+    const calls = [];
+    const sent = [];
+    const scheduler = createCronScheduler({
+      stateDir: dir,
+      profile: 'test',
+      workspace: dir,
+      log: silentLog,
+      now: () => current,
+      runPrompt: async (job) => {
+        calls.push(job.id);
+        if (job.id === 'dep') throw new Error('dep failed');
+        return { status: 'succeeded', output: 'child ok' };
+      },
+      sendText: async (_chatId, markdown) => {
+        sent.push(markdown);
+      },
+    });
+
+    scheduler.tick();
+    await scheduler.idle();
+    current = localDate(2026, 12, 20, 10, 0).getTime();
+    scheduler.tick();
+    await scheduler.idle();
+    current = localDate(2026, 12, 20, 10, 0, 20).getTime();
+    scheduler.tick();
+    await scheduler.idle();
+
+    assert.deepEqual(calls, ['dep']);
+    const st = scheduler.getJobState('child');
+    assert.equal(st.lastStatus, 'error');
+    assert.ok(st.lastError.includes('依赖任务 dep'));
+    assert.ok(sent.some((text) => text.includes('child') && text.includes('依赖任务 dep')));
+    const childHistory = scheduler.getHistory('child');
+    assert.equal(childHistory.at(-1).status, 'blocked');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('调度器：错过触发策略 latest / skip / withinWindow', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-cron-misfire-'));
+  try {
+    writeJobs(dir, [
+      { id: 'latest', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_1', prompt: 'x' },
+      { id: 'skip', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_1', prompt: 'x', misfirePolicy: 'skip' },
+      {
+        id: 'window5',
+        schedule: '0 10 * * *',
+        action: 'prompt',
+        chatId: 'oc_1',
+        prompt: 'x',
+        misfirePolicy: 'withinWindow',
+        maxDelayMinutes: 5,
+      },
+      {
+        id: 'window10',
+        schedule: '0 10 * * *',
+        action: 'prompt',
+        chatId: 'oc_1',
+        prompt: 'x',
+        misfirePolicy: 'withinWindow',
+        maxDelayMinutes: 10,
+      },
+    ]);
+    let current = localDate(2026, 12, 20, 9, 59).getTime();
+    const calls = [];
+    const scheduler = createCronScheduler({
+      stateDir: dir,
+      profile: 'test',
+      workspace: dir,
+      log: silentLog,
+      now: () => current,
+      runPrompt: async (job) => {
+        calls.push(job.id);
+        return { status: 'succeeded', output: 'ok' };
+      },
+      sendText: async () => {},
+    });
+    scheduler.tick();
+    await scheduler.idle();
+    current = localDate(2026, 12, 20, 10, 6).getTime();
+    scheduler.tick();
+    await scheduler.idle();
+
+    assert.deepEqual(calls.sort(), ['latest', 'window10']);
+    assert.equal(scheduler.getJobState('skip').lastStatus, undefined);
+    assert.ok(scheduler.getJobState('skip').lastSkippedAt);
+    assert.equal(scheduler.getHistory('skip').at(-1).status, 'skipped');
+    assert.equal(scheduler.getHistory('window5').at(-1).status, 'skipped');
+    assert.equal(scheduler.getJobState('window10').lastStatus, 'ok');
+
+    // 历史落盘：新调度器可以读回。
+    const reloaded = createCronScheduler({
+      stateDir: dir,
+      profile: 'test',
+      workspace: dir,
+      log: silentLog,
+      now: () => current,
+      runPrompt: async () => ({ status: 'succeeded', output: 'ok' }),
+      sendText: async () => {},
+    });
+    assert.equal(reloaded.getHistory('skip').at(-1).status, 'skipped');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('调度器：手动触发与自动触发共用并发上限和去重', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-cron-concurrency-'));
+  try {
+    writeJobs(dir, [
+      { id: 'a', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_1', prompt: 'x' },
+      { id: 'b', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_1', prompt: 'y' },
+    ]);
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const scheduler = createCronScheduler({
+      stateDir: dir,
+      profile: 'test',
+      workspace: dir,
+      log: silentLog,
+      maxConcurrent: 1,
+      runPrompt: async () => {
+        await gate;
+        return { status: 'succeeded', output: 'ok' };
+      },
+      sendText: async () => {},
+    });
+    const running = scheduler.runNow('a');
+    assert.throws(() => scheduler.runNow('a'), /正在运行/);
+    assert.throws(() => scheduler.runNow('b'), /并发已满/);
+    release();
+    await running;
+    await scheduler.idle();
+    assert.equal(scheduler.getJobState('a').lastStatus, 'ok');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('调度器：启动恢复将中断的 running 任务标记失败且不自动重跑', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-cron-recover-'));
+  try {
+    writeJobs(dir, [
+      { id: 'interrupted', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_1', prompt: 'x' },
+    ]);
+    const due = localDate(2026, 12, 20, 10, 0).getTime();
+    writeFileSync(
+      join(dir, 'cron-state.json'),
+      JSON.stringify({
+        version: 1,
+        jobs: {
+          interrupted: {
+            lastStatus: 'running',
+            lastRunAt: due,
+            lastScheduledAt: due,
+            lastDueAt: due,
+          },
+        },
+      }),
+    );
+    let current = localDate(2026, 12, 20, 10, 5).getTime();
+    const calls = [];
+    const scheduler = createCronScheduler({
+      stateDir: dir,
+      profile: 'test',
+      workspace: dir,
+      log: silentLog,
+      now: () => current,
+      runPrompt: async (job) => {
+        calls.push(job.id);
+        return { status: 'succeeded', output: 'ok' };
+      },
+      sendText: async () => {},
+    });
+    const st = scheduler.getJobState('interrupted');
+    assert.equal(st.lastStatus, 'error');
+    assert.ok(st.lastError.includes('进程重启'));
+    assert.equal(scheduler.getHistory('interrupted').at(-1).status, 'interrupted');
+
+    scheduler.tick();
+    await scheduler.idle();
+    assert.deepEqual(calls, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('调度器：prompt expectPattern 校验输出', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-cron-expect-'));
+  try {
+    writeJobs(dir, [
+      {
+        id: 'good',
+        schedule: '0 10 * * *',
+        action: 'prompt',
+        chatId: 'oc_1',
+        prompt: 'x',
+        expectPattern: '^OK',
+      },
+      {
+        id: 'bad',
+        schedule: '0 10 * * *',
+        action: 'prompt',
+        chatId: 'oc_1',
+        prompt: 'y',
+        expectPattern: '^OK',
+      },
+    ]);
+    let current = localDate(2026, 12, 20, 9, 59).getTime();
+    const scheduler = createCronScheduler({
+      stateDir: dir,
+      profile: 'test',
+      workspace: dir,
+      log: silentLog,
+      now: () => current,
+      runPrompt: async (job) => ({
+        status: 'succeeded',
+        output: job.id === 'good' ? 'OK 完成了' : 'NOT_OK',
+      }),
+      sendText: async () => {},
+    });
+    scheduler.tick();
+    await scheduler.idle();
+    current = localDate(2026, 12, 20, 10, 0).getTime();
+    scheduler.tick();
+    await scheduler.idle();
+    assert.equal(scheduler.getJobState('good').lastStatus, 'ok');
+    const bad = scheduler.getJobState('bad');
+    assert.equal(bad.lastStatus, 'error');
+    assert.ok(bad.lastError.includes('不符合期望'));
+    assert.equal(scheduler.getHistory('bad').at(-1).status, 'error');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('exec 超时会杀掉整个进程组', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-cron-group-kill-'));
+  try {
+    writeJobs(dir, [
+      {
+        id: 'hang',
+        schedule: '0 10 * * *',
+        action: 'exec',
+        chatId: 'oc_1',
+        cwd: dir,
+        command: 'sleep 5 & echo $! > child.pid; wait',
+        timeoutMinutes: 0.01,
+      },
+    ]);
+    const scheduler = createCronScheduler({
+      stateDir: dir,
+      profile: 'test',
+      workspace: dir,
+      log: silentLog,
+      runPrompt: async () => ({ status: 'succeeded' }),
+      sendText: async () => {},
+    });
+    const started = Date.now();
+    await scheduler.runNow('hang');
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 3000, `应快速超时退出，实际 ${elapsed}ms`);
+    assert.ok(scheduler.getJobState('hang').lastError.includes('超时'));
+    const childPid = Number(readFileSync(join(dir, 'child.pid'), 'utf8').trim());
+    assert.ok(childPid > 0);
+    let alive = true;
+    for (let i = 0; i < 20; i += 1) {
+      try {
+        process.kill(childPid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    assert.equal(alive, false, '子进程应随进程组一起结束');
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

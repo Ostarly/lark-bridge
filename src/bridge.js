@@ -1,122 +1,32 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDirectory } from './config.js';
 import { log, errorMessage } from './log.js';
 import { legacyDshRuntime } from './agent-runtime.js';
-import { buildScope, buildSendOpts, buildPeerScope, canStopRun, isBotSender } from './routing.js';
+import { buildTaskResult } from './tasks/result.js';
+import { executeTask } from './tasks/execution.js';
+import { createTaskRunner } from './tasks/runner.js';
+import { createTaskQueueManager } from './tasks/queue.js';
+import { createCardSession } from './card-session.js';
+import { createCommandHandler } from './commands/index.js';
+import { buildScope, buildSendOpts, canStopRun, isBotSender } from './routing.js';
 import {
   CARD_TEXT_LIMIT,
-  applyDshEvent,
-  applyExit,
-  applyTimeout,
   createRunState,
   renderCard,
   renderStaleCard,
 } from './card.js';
-import { checkTimeout, normalizeTimeouts, timeoutMs, timeoutText } from './timeouts.js';
-import { downloadInboundAttachments, formatBytes, safeSegment } from './media.js';
-import { chunkRelayBody, makeRelayMessage, parseRelayMessage, validateRelayRequest } from './relay.js';
+import { normalizeTimeouts } from './timeouts.js';
+import { downloadInboundAttachments, formatBytes } from './media.js';
+import { createRelayService, normalizeIssueRef } from './relay/service.js';
 
 const BRIDGE_BIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'bin');
 const BRIDGE_CLI = join(BRIDGE_BIN_DIR, 'lark-bridge');
 
-function helpMd(label = 'DSH') {
-  return [
-    `**飞书 ↔ ${label} 命令**`,
-    '- `/new`：清空当前会话上下文（工作目录不变）',
-    '- `/status`：查看当前会话、目录、角色与运行状态',
-    '- `/stop`：停止正在运行的任务（并清空排队消息）',
-    '- `/help`：显示本帮助',
-    '',
-    '**仅本人可用**',
-    '- `/cd <路径>`：切换工作目录并重置会话',
-    '- `/allow group`：开启本群访客只读使用',
-    '- `/revoke group`：关闭本群访客只读使用',
-    '- `/approve <编号> [round]`：允许一次 / 本轮允许（授权卡按钮之外的后备方式）',
-    '- `/deny <编号> [round]`：拒绝本次 / 本轮拒绝（授权卡按钮之外的后备方式）',
-    '- `/linear <标题> <任务内容>`：在当前 bot 的 Linear Project 建一个 Todo 任务（不执行 agent；标题含空格时用引号或写成 `标题 | 内容`；内容换行、`;` 或 ` / ` 分隔时会自动建子任务）',
-    '- `/model`：发一张模型选择卡片，点按钮切换当前会话使用的模型',
-    '- `/cron list|run <id>|enable <id>|disable <id>`：查看 / 立即执行 / 启停内置定时任务（任务定义在 profile 的 `cron-jobs.json`）',
-    '',
-    `直接发消息即可与 ${label} 对话；群聊里需要 @我；授权卡发到本人私聊。`,
-  ].join('\n');
-}
-
-const OWNER_COMMANDS = new Set(['cd', 'allow', 'revoke', 'approve', 'deny', 'linear', 'model', 'cron']);
-
-function splitLinearSubtasks(content) {
-  const source = String(content ?? '').trim();
-  if (!source) return [];
-  return source
-    .split(/\r?\n|[;；]|[ \t]+\/[ \t]+/u)
-    .map((item) =>
-      item
-        .trim()
-        .replace(/^[-*•]\s+/, '')
-        .replace(/^\d+[.)、]\s+/, ''),
-    )
-    .filter(Boolean);
-}
-
-function parseLinearTaskArg(arg) {
-  const source = String(arg ?? '').trim();
-  if (!source) return { title: '', content: '' };
-  const pipe = source.indexOf('|');
-  if (pipe !== -1) {
-    return { title: source.slice(0, pipe).trim(), content: source.slice(pipe + 1).trim() };
-  }
-  if (source[0] === '"' || source[0] === "'") {
-    const quote = source[0];
-    const end = source.indexOf(quote, 1);
-    if (end > 1) {
-      return { title: source.slice(1, end).trim(), content: source.slice(end + 1).trim() };
-    }
-  }
-  const match = /^(\S+)\s*([\s\S]*)$/.exec(source);
-  return { title: match?.[1] ?? source, content: (match?.[2] ?? '').trim() };
-}
-
-const FORBIDDEN_DIRS = new Set([
-  '/',
-  '/tmp',
-  '/private/tmp',
-  '/var',
-  '/private/var',
-  '/System',
-  '/Library',
-  '/Applications',
-  '/etc',
-  '/usr',
-  '/bin',
-  '/sbin',
-  '/Users',
-]);
-
-function isAllowedWorkspace(path) {
-  const resolved = resolve(path);
-  if (FORBIDDEN_DIRS.has(resolved)) return false;
-  if (resolved === homedir()) return false;
-  return isDirectory(resolved);
-}
-
 function maskId(id) {
   if (!id) return '?';
   return id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id;
-}
-
-function normalizeIssueRef(ref) {
-  if (!ref || typeof ref !== 'object') return null;
-  if (typeof ref.id !== 'string' || !ref.id) return null;
-  if (typeof ref.identifier !== 'string' || !ref.identifier) return null;
-  return {
-    id: ref.id,
-    identifier: ref.identifier,
-    url: typeof ref.url === 'string' ? ref.url : '',
-  };
 }
 
 export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
@@ -267,6 +177,7 @@ export function createBridge({
   approvals,
   guardUrl,
   pricing,
+  pricingSnapshot,
   activeRuns,
   timeouts,
   profile,
@@ -276,41 +187,25 @@ export function createBridge({
   linear,
   cron,
 }) {
-  const scopeStates = new Map();
   const mediaRootDir = stateDir ? join(stateDir, 'media') : null;
   const chatNameCache = new Map();
   const stopRuns = new Map();
-  const relayCfg = config.relay ?? {};
-  const relayEnabled = Boolean(relayCfg.enabled && relaySecret);
   const linearService = linear?.enabled ? linear : null;
-  const relayPeersDir = rootDir ? join(rootDir, 'relay-peers') : null;
-  const relayPending = new Map();
-  const peerCache = new Map();
-  const seenRelayRequests = new Map();
   const timeoutCfg = normalizeTimeouts(timeouts ?? config.timeouts);
-  const { idleMs, maxTurnMs } = timeoutMs(timeoutCfg);
   const runtime = agent ?? (dsh ? legacyDshRuntime(dsh, config) : null);
   if (!runtime?.runTask) throw new Error('createBridge 缺少 agent runtime');
+  const taskRunner = createTaskRunner({ runtime, store, log });
   let ownerId = config.ownerOpenId;
   let ownerSource = ownerId ? 'config' : 'unknown';
   let closed = false;
 
-  const getScope = (scope) => {
-    let st = scopeStates.get(scope);
-    if (!st) {
-      st = {
-        scope,
-        queue: [],
-        running: false,
-        active: null,
-        prepQueue: [],
-        prepChain: Promise.resolve(),
-      };
-      scopeStates.set(scope, st);
-    }
-    return st;
-  };
-
+  const queues = createTaskQueueManager({
+    log,
+    isClosed: () => closed,
+    prepare: (ctx) => prepareAndEnqueue(ctx),
+    run: (ctx, st) => runOne(ctx, st),
+  });
+  const getScope = (scope) => queues.get(scope);
   async function reply(ctx, markdown) {
     await channel.send(ctx.chatId, { markdown }, ctx.sendOpts);
   }
@@ -375,21 +270,11 @@ export function createBridge({
   }
 
   function stopActiveRun(active) {
-    if (!active) return;
+    if (!active || active.stopping || active.timeoutKind || active.state?.terminal) return;
     active.stopping = true;
     if (active.state) active.state.stopping = true;
     active.stop?.();
     active.updateCard?.();
-  }
-
-  function cancelQueuedLinear(st) {
-    for (const queued of st?.queue ?? []) {
-      try {
-        queued.linear?.cancel?.('排队中被停止');
-      } catch {
-        // 排队任务的 Linear 取消失败不影响 /stop。
-      }
-    }
   }
 
   async function recoverActiveRuns(snapshot) {
@@ -415,58 +300,25 @@ export function createBridge({
     }
   }
 
-  const relayTimeoutDefaultMs = Math.max(1000, Number(relayCfg.timeoutMs) || 300_000);
-  const relayMaxDepth = Math.max(1, Number(relayCfg.maxDepth) || 2);
-  const relayMaxTaskChars = Math.max(1, Number(relayCfg.maxTaskChars) || 1500);
-  const relayMaxResponseChars = Math.max(100, Number(relayCfg.maxResponseChars) || 12_000);
-  const RELAY_REQUEST_TTL_MS = 5 * 60_000;
-  const RELAY_REPLY_CHUNK_CHARS = 1500;
-
-  function botName() {
-    return channel.botIdentity?.name || profile || 'bot';
-  }
-
-  function readRegisteredPeerNames() {
-    const names = new Set();
-    if (!relayPeersDir) return names;
-    try {
-      if (!existsSync(relayPeersDir)) return names;
-      for (const file of readdirSync(relayPeersDir)) {
-        if (!file.endsWith('.json')) continue;
-        try {
-          const entry = JSON.parse(readFileSync(join(relayPeersDir, file), 'utf8'));
-          if (entry?.botName) names.add(entry.botName);
-        } catch {
-          // 忽略损坏的注册项。
-        }
-      }
-    } catch {
-      // 读不到注册表就当作没有可协作的 bot。
+  let relay;
+  const getRelay = () => {
+    if (!relay) {
+      relay = createRelayService({
+        config,
+        channel,
+        access,
+        relaySecret,
+        rootDir,
+        profile,
+        log,
+        onRelayTask: async (ctx) => {
+          if (linearService) ctx.linear = createLinearHandle(ctx);
+          enqueue(ctx);
+        },
+      });
     }
-    return names;
-  }
-
-  async function registerRelayPeer() {
-    if (!relayEnabled || !relayPeersDir) return false;
-    try {
-      mkdirSync(relayPeersDir, { recursive: true });
-      const entry = {
-        profile: profile ?? 'default',
-        appId: config.appId,
-        botName: channel.botIdentity?.name ?? null,
-        updatedAt: Date.now(),
-      };
-      writeFileSync(
-        join(relayPeersDir, `${safeSegment(config.appId, 'app')}.json`),
-        `${JSON.stringify(entry, null, 2)}\n`,
-        { mode: 0o600 },
-      );
-      return true;
-    } catch (err) {
-      log.warn('写入 relay peer 注册表失败', { error: errorMessage(err) });
-      return false;
-    }
-  }
+    return relay;
+  };
 
   function createLinearHandle(ctx) {
     if (!linearService) return null;
@@ -508,456 +360,11 @@ export function createBridge({
     });
   }
 
-  async function listPeersForChat(chatId) {
-    if (!relayEnabled || !channel.rawClient) return [];
-    const cached = peerCache.get(chatId);
-    if (cached && Date.now() - cached.at < 60_000) return cached.peers;
-    let items = [];
-    try {
-      const res = await channel.rawClient.request({
-        url: `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/bots`,
-        method: 'GET',
-      });
-      items = res?.data?.items ?? res?.items ?? [];
-    } catch (err) {
-      log.warn('获取群内 bot 列表失败', { chatId, error: errorMessage(err) });
-      return cached?.peers ?? [];
-    }
-    const ownOpenId = channel.botIdentity?.openId;
-    const configured = relayCfg.peers;
-    let allow;
-    if (Array.isArray(configured)) {
-      allow = configured.includes('*') ? null : new Set(configured);
-    } else {
-      allow = readRegisteredPeerNames();
-    }
-    const peers = [];
-    const seen = new Set();
-    for (const item of items) {
-      if (!item || typeof item.bot_id !== 'string' || !item.bot_id) continue;
-      if (ownOpenId && item.bot_id === ownOpenId) continue;
-      const name = typeof item.bot_name === 'string' ? item.bot_name.trim() : '';
-      if (!name) continue;
-      if (allow !== null && !allow.has(name)) continue;
-      if (seen.has(item.bot_id)) continue;
-      seen.add(item.bot_id);
-      peers.push({ name, openId: item.bot_id });
-    }
-    peerCache.set(chatId, { at: Date.now(), peers });
-    return peers;
-  }
-
-  async function resolvePeer(chatId, peerName) {
-    const peers = await listPeersForChat(chatId);
-    const matches = peers.filter((item) => item.name === peerName);
-    if (matches.length === 0) {
-      const available = peers.map((item) => item.name).join('、');
-      return {
-        ok: false,
-        error: `未找到可协作的 bot「${peerName}」${
-          available
-            ? `，可选：${available}`
-            : '（本群没有已注册的桥 bot；检查其它 bot 是否用本桥启动并加入本群）'
-        }`,
-      };
-    }
-    if (matches.length > 1) {
-      return { ok: false, error: `本群有多个同名 bot「${peerName}」，无法确定目标` };
-    }
-    return { ok: true, peer: matches[0] };
-  }
-
-  function settleRelayPending(token, result) {
-    const pending = relayPending.get(token);
-    if (!pending) return;
-    relayPending.delete(token);
-    if (pending.timer) clearTimeout(pending.timer);
-    if (pending.runCtx?.peerWaiters) {
-      pending.runCtx.peerWaiters.delete(token);
-      pending.runCtx.onPeerPendingChange?.();
-    }
-    if (!pending.settled) {
-      pending.settled = true;
-      pending.resolve?.(result);
-    }
-  }
-
-  function cancelRelayPendingForRun(runToken) {
-    for (const [token, pending] of [...relayPending.entries()]) {
-      if (pending.runToken === runToken) {
-        settleRelayPending(token, { ok: false, error: '任务已结束', peer: pending.peerName });
-      }
-    }
-  }
-
-  async function askPeers(runCtx, asks, timeoutSec) {
-    if (runCtx.role !== 'owner') {
-      return { ok: false, error: '仅本人发起的任务可以请求 bot 协作' };
-    }
-    if (!relayEnabled) return { ok: false, error: 'bot 协作未启用（relay.enabled 或密钥缺失）' };
-    if (runCtx.chatType !== 'group') return { ok: false, error: '仅群聊中可以请求 bot 协作' };
-    if (!Array.isArray(asks) || asks.length === 0) return { ok: false, error: 'asks 不能为空' };
-    if (asks.length > 10) return { ok: false, error: '一次最多请求 10 个协作任务' };
-    const list = [];
-    for (const item of asks) {
-      const peer = typeof item?.peer === 'string' ? item.peer.trim() : '';
-      const message = typeof item?.message === 'string' ? item.message.trim() : '';
-      if (!peer || !message) return { ok: false, error: '每个任务都需要 peer 和 message' };
-      if (message.length > relayMaxTaskChars) {
-        return { ok: false, error: `单个协作任务不能超过 ${relayMaxTaskChars} 字` };
-      }
-      list.push({ peer, message });
-    }
-    const chain = [...(runCtx.relayChain ?? []), config.appId];
-    if (chain.length > relayMaxDepth) {
-      return { ok: false, error: `协作深度超过上限（${relayMaxDepth}）` };
-    }
-    let requestTimeoutMs = relayTimeoutDefaultMs;
-    if (timeoutSec !== undefined) {
-      const n = Number(timeoutSec);
-      if (Number.isFinite(n) && n > 0) {
-        requestTimeoutMs = Math.min(30 * 60_000, Math.max(1000, n * 1000));
-      }
-    }
-    const requester = {
-      openId: runCtx.requester?.openId || config.ownerOpenId || '',
-      name: runCtx.requester?.name || '',
-    };
-    if (!requester.openId) return { ok: false, error: '缺少请求人信息，无法发起协作' };
-    if (!runCtx.peerWaiters) runCtx.peerWaiters = new Map();
-    const fromBotName = botName();
-    const results = new Array(list.length).fill(null);
-    const pendingPromises = [];
-    for (let i = 0; i < list.length; i += 1) {
-      const { peer: peerName, message } = list[i];
-      let resolved;
-      try {
-        resolved = await resolvePeer(runCtx.chatId, peerName);
-      } catch (err) {
-        resolved = { ok: false, error: `查找 bot 失败：${errorMessage(err)}` };
-      }
-      if (!resolved.ok) {
-        results[i] = { peer: peerName, ok: false, error: resolved.error };
-        continue;
-      }
-      const peer = resolved.peer;
-      const token = randomBytes(16).toString('hex');
-      const parentIssue = normalizeIssueRef(runCtx.linear?.issueRef?.());
-      const meta = {
-        v: 1,
-        type: 'request',
-        token,
-        fromAppId: config.appId,
-        fromBotName,
-        requester,
-        chain,
-        exp: Date.now() + RELAY_REQUEST_TTL_MS,
-        ...(parentIssue ? { parentIssue } : {}),
-      };
-      let messageData;
-      try {
-        messageData = makeRelayMessage(relaySecret, meta, message);
-      } catch (err) {
-        results[i] = { peer: peer.name, ok: false, error: `构造请求失败：${errorMessage(err)}` };
-        continue;
-      }
-      if (messageData.text.length > 3200) {
-        results[i] = { peer: peer.name, ok: false, error: '协作任务太长，请缩短任务内容' };
-        continue;
-      }
-      let resolveResult;
-      const resultPromise = new Promise((resolve) => {
-        resolveResult = resolve;
-      });
-      const pending = {
-        token,
-        chatId: runCtx.chatId,
-        peerOpenId: peer.openId,
-        peerName: peer.name,
-        runToken: runCtx.token,
-        runCtx,
-        chunks: new Map(),
-        total: null,
-        endSeen: false,
-        timer: null,
-        settled: false,
-        resolve: resolveResult,
-      };
-      relayPending.set(token, pending);
-      runCtx.peerWaiters.set(token, peer.name);
-      runCtx.onPeerPendingChange?.();
-      pending.timer = setTimeout(() => {
-        settleRelayPending(token, {
-          ok: false,
-          error: `等待 ${peer.name} 回复超时`,
-          peer: peer.name,
-        });
-      }, requestTimeoutMs);
-      pending.timer.unref?.();
-      pendingPromises.push({ i, peer: peer.name, promise: resultPromise });
-      try {
-        await channel.send(
-          runCtx.chatId,
-          { text: messageData.text },
-          {
-            ...runCtx.sendOpts,
-            mentions: [{ openId: peer.openId, name: peer.name }],
-          },
-        );
-      } catch (err) {
-        settleRelayPending(token, {
-          ok: false,
-          error: `发送协作请求失败：${errorMessage(err)}`,
-          peer: peer.name,
-        });
-      }
-    }
-    const settled = await Promise.all(
-      pendingPromises.map((item) =>
-        item.promise.then((value) => ({ ...value, peer: item.peer, i: item.i })),
-      ),
-    );
-    for (const entry of settled) {
-      results[entry.i] = {
-        peer: entry.peer,
-        ok: Boolean(entry.ok),
-        ...(entry.answer !== undefined ? { answer: entry.answer } : {}),
-        ...(entry.error ? { error: entry.error } : {}),
-        ...(entry.status ? { status: entry.status } : {}),
-      };
-    }
-    return {
-      ok: results.every((item) => item && item.ok),
-      results: results.map((item) => item ?? { ok: false, error: '未知错误' }),
-    };
-  }
-
-  function markRelayRequestSeen(token, exp) {
-    const now = Date.now();
-    for (const [key, value] of seenRelayRequests) {
-      if (value < now) seenRelayRequests.delete(key);
-    }
-    if (seenRelayRequests.has(token)) return false;
-    seenRelayRequests.set(token, exp);
-    return true;
-  }
-
-  function handleRelayReply(msg, parsed) {
-    const meta = parsed.meta;
-    const pending = relayPending.get(String(meta.token || ''));
-    if (!pending) {
-      log.debug('忽略未知或过期的 bot 协作回复', { from: maskId(msg.senderId) });
-      return;
-    }
-    if (pending.chatId !== msg.chatId) return;
-    if (msg.senderId !== pending.peerOpenId) {
-      log.warn('协作回复发送方不匹配，已忽略', {
-        expected: maskId(pending.peerOpenId),
-        actual: maskId(msg.senderId),
-      });
-      return;
-    }
-    const childIssue = normalizeIssueRef(meta.childIssue);
-    if (childIssue) pending.runCtx.linear?.addChildIssue?.(childIssue);
-    const total = Number(meta.total);
-    const seq = Number(meta.seq);
-    if (
-      !Number.isInteger(total) ||
-      total < 1 ||
-      total > 200 ||
-      !Number.isInteger(seq) ||
-      seq < 1 ||
-      seq > total
-    ) {
-      return;
-    }
-    if (pending.total !== null && pending.total !== total) return;
-    pending.total = total;
-    pending.chunks.set(seq, {
-      answer: parsed.body,
-      end: meta.end === true,
-      status: meta.status || 'done',
-    });
-    if (meta.end === true) pending.endSeen = true;
-    if (pending.chunks.size >= total && pending.endSeen) {
-      const parts = [];
-      let status = 'done';
-      let complete = true;
-      for (let i = 1; i <= total; i += 1) {
-        const chunk = pending.chunks.get(i);
-        if (!chunk) {
-          complete = false;
-          break;
-        }
-        parts.push(chunk.answer);
-        if (chunk.status) status = chunk.status;
-      }
-      if (!complete) return;
-      const answer = parts.join('');
-      if (status === 'done') {
-        settleRelayPending(pending.token, { ok: true, answer, status });
-      } else {
-        settleRelayPending(pending.token, {
-          ok: false,
-          error: answer || '协作任务未成功',
-          status,
-        });
-      }
-    }
-  }
-
-  async function handleRelayRequest(msg, parsed) {
-    const meta = parsed.meta;
-    const validation = validateRelayRequest(meta, {
-      now: Date.now(),
-      maxDepth: relayMaxDepth,
-      selfAppId: config.appId,
-    });
-    if (!validation.ok) {
-      log.debug('忽略无效 bot 协作请求', { reason: validation.reason, from: maskId(msg.senderId) });
-      return;
-    }
-    if (!access.isGroupEnabled(msg.chatId)) {
-      log.info('忽略 bot 协作请求：本群未开启访客/协作权限', { chatId: msg.chatId });
-      return;
-    }
-    if (!markRelayRequestSeen(meta.token, meta.exp)) return;
-    const task = parsed.body.trim();
-    if (!task) return;
-    let peers = [];
-    try {
-      peers = await listPeersForChat(msg.chatId);
-    } catch {
-      peers = [];
-    }
-    const requester = {
-      openId: meta.requester.openId,
-      name: meta.requester.name || '本人',
-    };
-    const ctx = {
-      msg,
-      scope: buildPeerScope(msg),
-      chatId: msg.chatId,
-      sendOpts: buildSendOpts(msg),
-      isOwner: true,
-      guest: false,
-      senderId: requester.openId,
-      senderName: requester.name,
-      displaySenderName: requester.name,
-      originalRequester: requester,
-      taskText: task,
-      peers,
-      peer: {
-        token: meta.token,
-        fromAppId: meta.fromAppId,
-        fromBotName: meta.fromBotName,
-        fromBotOpenId: msg.senderId,
-        chain: meta.chain,
-        parentIssue: normalizeIssueRef(meta.parentIssue),
-      },
-    };
-    log.info('收到 bot 协作请求', {
-      scope: ctx.scope,
-      from: meta.fromBotName,
-      taskLen: task.length,
-      depth: meta.chain.length,
-    });
-    if (linearService) ctx.linear = createLinearHandle(ctx);
-    enqueue(ctx);
-  }
-
-  async function handleBotMessage(msg) {
-    if (!relayEnabled || !relaySecret) return;
-    if (msg.chatType !== 'group') return;
-    if (!isBotSender(msg)) return;
-    const ownOpenId = channel.botIdentity?.openId;
-    if (ownOpenId && msg.senderId === ownOpenId) return;
-    const mentioned =
-      msg.mentionedBot === true ||
-      (Array.isArray(msg.mentions) && Boolean(ownOpenId) && msg.mentions.some((item) => item.openId === ownOpenId));
-    if (!mentioned) return;
-    const parsed = parseRelayMessage(relaySecret, msg.content ?? '');
-    if (!parsed) {
-      log.debug('忽略 bot 消息（非本桥协作协议）', { from: maskId(msg.senderId) });
-      return;
-    }
-    if (parsed.meta.type === 'reply') {
-      handleRelayReply(msg, parsed);
-      return;
-    }
-    if (parsed.meta.type === 'request') {
-      await handleRelayRequest(msg, parsed);
-    }
-  }
-
-  async function sendRelayReply(ctx, state) {
-    if (!ctx.peer || !relayEnabled || !relaySecret) return;
-    const status = state.terminal || 'error';
-    const lastText = [...state.blocks].reverse().find((block) => block.kind === 'text' && block.content.trim());
-    let answer;
-    if (status === 'done') {
-      answer = (state.finalText || '').trim() || lastText?.content?.trim() || '（没有返回内容）';
-    } else if (status === 'error') {
-      answer = `协作任务出错：${state.error || '未知错误'}`;
-    } else if (status === 'timeout') {
-      answer = `协作任务超时：${state.timeoutText || '已超时'}`;
-    } else if (status === 'interrupted') {
-      answer = '协作任务已中止';
-    } else {
-      answer = '协作任务未完成';
-    }
-    if (answer.length > relayMaxResponseChars) {
-      answer = `${answer.slice(0, relayMaxResponseChars)}\n…（已截断，完整结果见协作 bot 的卡片）`;
-    }
-    const chunks = chunkRelayBody(answer, RELAY_REPLY_CHUNK_CHARS);
-    for (let i = 0; i < chunks.length; i += 1) {
-      const childIssue = normalizeIssueRef(ctx.linear?.issueRef?.());
-      const meta = {
-        v: 1,
-        type: 'reply',
-        token: ctx.peer.token,
-        fromAppId: config.appId,
-        fromBotName: botName(),
-        seq: i + 1,
-        total: chunks.length,
-        end: i === chunks.length - 1,
-        status,
-        ...(childIssue ? { childIssue } : {}),
-      };
-      const message = makeRelayMessage(relaySecret, meta, chunks[i]);
-      let sent = false;
-      for (let attempt = 0; attempt < 2 && !sent; attempt += 1) {
-        try {
-          await channel.send(
-            ctx.chatId,
-            { text: message.text },
-            {
-              ...ctx.sendOpts,
-              mentions: [{ openId: ctx.peer.fromBotOpenId, name: ctx.peer.fromBotName }],
-            },
-          );
-          sent = true;
-        } catch (err) {
-          if (attempt === 1) {
-            log.warn('发送协作回复失败', {
-              chunk: i + 1,
-              total: chunks.length,
-              error: errorMessage(err),
-            });
-          } else {
-            await new Promise((resolve) => setTimeout(resolve, 300));
-          }
-        }
-      }
-      if (!sent) break;
-    }
-  }
-
   /**
    * 内置 cron 的 prompt 动作：以本人身份把任务文本排进目标会话的执行队列，
    * 复用流式卡片与超时逻辑；每次从新会话开始，不创建 Linear issue。
    */
-  async function runCronPrompt({ chatId, chatType = 'p2p', prompt, jobId, jobName }) {
+  async function runCronPrompt({ chatId, chatType = 'p2p', prompt, jobId, jobName, timeoutMinutes }) {
     if (closed) throw new Error('bridge 已关闭');
     if (!ownerId) throw new Error('owner 未确定，无法执行定时任务');
     const scope = `${chatId}:cron:${jobId}`;
@@ -982,15 +389,17 @@ export function createBridge({
       senderId: ownerId,
       senderName,
       text: prompt,
+      source: 'cron',
       skipLinear: true,
       skipGroupFinishNotify: true,
+      ...(Number.isFinite(timeoutMinutes) && timeoutMinutes > 0 ? { timeoutMinutes } : {}),
     };
     const done = new Promise((resolve, reject) => {
-      ctx.cronResolve = resolve;
-      ctx.cronReject = reject;
+      ctx.onTaskDone = resolve;
+      ctx.onTaskReject = reject;
     });
-    schedulePreparation(getScope(scope), ctx);
-    await done;
+    queues.schedulePreparation(scope, ctx);
+    return done;
   }
 
   async function init() {
@@ -1088,7 +497,7 @@ export function createBridge({
         threadId: msg.threadId,
       });
       if (isBotSender(msg)) {
-        await handleBotMessage(msg);
+        await getRelay().handleBotMessage(msg);
         return;
       }
       if (!ownerId) {
@@ -1139,326 +548,32 @@ export function createBridge({
         resources: msg.resources?.length ?? 0,
         sender: maskId(msg.senderId),
       });
-      schedulePreparation(getScope(ctx.scope), ctx);
+      queues.schedulePreparation(ctx.scope, ctx);
     } catch (err) {
       log.error('处理消息失败', { error: errorMessage(err) });
     }
   }
 
-  async function handleCommand(ctx, text) {
-    const match = /^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/.exec(text);
-    if (!match) return false;
-    const cmd = match[1].toLowerCase();
-    const arg = (match[2] ?? '').trim();
-    const st = getScope(ctx.scope);
-    if (OWNER_COMMANDS.has(cmd) && !ctx.isOwner) {
-      await reply(ctx, '该命令仅本人可用。');
-      return true;
-    }
-    log.info('执行命令', { cmd, scope: ctx.scope, hasArg: Boolean(arg), guest: ctx.guest });
-
-    switch (cmd) {
-      case 'help':
-        await reply(ctx, helpMd(runtime.label));
-        return true;
-      case 'status': {
-        const saved = store.get(ctx.scope) ?? {};
-        const cwd = saved.cwd || config.workspace;
-        const sessionMatches = Boolean(saved.sessionId) && (saved.agentType || 'dsh') === runtime.type;
-        const lines = [
-          '**状态**',
-          `- 角色：${ctx.isOwner ? '本人（读写）' : '访客（只读，访问数据需本人授权）'}`,
-          `- 会话：${sessionMatches ? `\`${saved.sessionId}\`` : '新会话（下一条消息创建）'}`,
-          `- 工作目录：\`${cwd}\``,
-          `- Agent：\`${runtime.label}\``,
-          `- 模型：\`${saved.model || runtime.modelLabel}\`${saved.model ? `（默认 \`${runtime.modelLabel}\`）` : ''}`,
-          `- 权限：\`${ctx.isOwner ? runtime.ownerPermissionLabel || config.permissionMode : 'read-only'}\``,
-          `- 超时：空闲 ${timeoutCfg.idleMinutes} 分钟 / 整轮 ${timeoutCfg.maxTurnMinutes} 分钟（0 = 关闭）`,
-        ];
-        if (ctx.msg.chatType === 'group') {
-          lines.push(`- 本群访客：${access.isGroupEnabled(ctx.chatId) ? '已开启' : '未开启'}`);
-        }
-        lines.push(`- 运行中：${st.active || st.prepQueue.length > 0 ? '是' : '否'}`);
-        lines.push(`- 排队消息：${st.queue.length + st.prepQueue.length}`);
-        await reply(ctx, lines.join('\n'));
-        return true;
-      }
-      case 'model': {
-        if (!runtime.supportsModelSwitch) {
-          await reply(ctx, `当前 agent（${runtime.label}）不支持在会话里切换模型。`);
-          return true;
-        }
-        if (modelChoices().length === 0) {
-          await reply(ctx, '没有找到可选的模型列表（检查 Claude 设置里的 modelPicker）。');
-          return true;
-        }
-        const saved = store.get(ctx.scope) ?? {};
-        const card = buildModelCard({ scope: ctx.scope, currentModel: saved.model || runtime.modelLabel });
-        await channel.send(ctx.chatId, { card }, ctx.sendOpts);
-        return true;
-      }
-      case 'new':
-      case 'reset': {
-        if (st.active || st.prepQueue.length > 0) {
-          await reply(ctx, '当前有任务在运行，先发 `/stop` 再 `/new`。');
-          return true;
-        }
-        store.clearSession(ctx.scope);
-        await reply(ctx, `✅ 已重置会话：下一条消息会开启一个新的 ${runtime.label} 会话（工作目录不变）。`);
-        return true;
-      }
-      case 'cd': {
-        if (st.active || st.prepQueue.length > 0) {
-          await reply(ctx, '当前有任务在运行，先发 `/stop` 再 `/cd`。');
-          return true;
-        }
-        if (!arg) {
-          await reply(ctx, '用法：`/cd <目录>`，例如 `/cd ~/Documents/Presence`');
-          return true;
-        }
-        const saved = store.get(ctx.scope) ?? {};
-        const base = saved.cwd || config.workspace;
-        const expanded =
-          arg === '~' ? homedir() : arg.startsWith('~/') ? join(homedir(), arg.slice(2)) : arg;
-        const target = resolve(isAbsolute(expanded) ? expanded : join(base, expanded));
-        if (!isAllowedWorkspace(target)) {
-          await reply(ctx, `❌ 不可用目录：\`${target}\`（不存在、不是目录，或范围过大）`);
-          return true;
-        }
-        store.patch(ctx.scope, { cwd: target });
-        store.clearSession(ctx.scope);
-        log.info('切换工作目录', { scope: ctx.scope, cwd: target });
-        await reply(ctx, `📁 工作目录已切换为 \`${target}\`，会话已重置。`);
-        return true;
-      }
-      case 'allow':
-      case 'revoke': {
-        if (arg.toLowerCase() !== 'group') {
-          await reply(ctx, `用法：\`/${cmd} group\`（在要操作的群聊里发送）`);
-          return true;
-        }
-        if (ctx.msg.chatType !== 'group') {
-          await reply(ctx, '请在群聊里发送该命令。');
-          return true;
-        }
-        if (cmd === 'allow') {
-          access.enableGroup(ctx.chatId, ownerId);
-          log.info('开启群访客只读', { chatId: ctx.chatId });
-          await reply(
-            ctx,
-            '✅ 已开启本群访客只读访问：群成员 @我 即可使用只读模式；访问你的本地文件、飞书文档/消息仍需在私聊里授权（已对本群开放的文档免授权）。',
-          );
-        } else {
-          access.disableGroup(ctx.chatId);
-          log.info('关闭群访客只读', { chatId: ctx.chatId });
-          await reply(ctx, '✅ 已关闭本群访客只读访问：本群重新仅本人可触发。');
-        }
-        return true;
-      }
-      case 'linear': {
-        if (!linearService) {
-          await reply(ctx, '❌ 当前 bot 未启用 Linear，先在 profile 配置 linear 并重启桥。');
-          return true;
-        }
-        const { title: rawTitle, content } = parseLinearTaskArg(arg);
-        const title = rawTitle.slice(0, 255);
-        if (!title) {
-          await reply(
-            ctx,
-            '用法：`/linear <标题> <任务内容>`（标题含空格时用引号或写成 `标题 | 内容`；内容可按换行、`;` 或 ` / ` 拆成子任务）',
-          );
-          return true;
-        }
-        const requesterName =
-          ctx.displaySenderName || ctx.msg.senderName || (ctx.isOwner ? '本人' : '访客');
-        const description = [
-          `**来源**：飞书${ctx.msg.chatType === 'group' ? '群聊' : '私聊'}（/linear 手动添加）`,
-          `**触发人**：${requesterName}`,
-          `**Bot**：${channel.botIdentity?.name || profile || 'bot'}（profile ${profile || 'default'}）`,
-          `**创建时间**：${new Date().toISOString()}`,
-          '',
-          '**任务内容**',
-          content || title,
-        ].join('\n');
-        try {
-          const issue = await linearService.createIssue({ title, description });
-          log.info('Linear 手动任务已创建', {
-            issue: issue.identifier || issue.id,
-            profile: profile || 'default',
-          });
-          const subtaskTitles = splitLinearSubtasks(content);
-          const children = [];
-          const failed = [];
-          if (subtaskTitles.length > 1) {
-            for (const subtaskTitle of subtaskTitles) {
-              try {
-                const child = await linearService.createIssue({
-                  title: subtaskTitle.slice(0, 255),
-                  description: [
-                    `**主任务**：${issue.identifier || issue.id}（${title}）`,
-                    ...(issue.url ? [`**主任务链接**：${issue.url}`] : []),
-                    `**子任务**：${subtaskTitle}`,
-                  ].join('\n'),
-                  parentIssue: { id: issue.id, identifier: issue.identifier, url: issue.url },
-                });
-                children.push(child);
-                log.info('Linear 子任务已创建', {
-                  issue: child.identifier || child.id,
-                  parent: issue.identifier || issue.id,
-                });
-              } catch (err) {
-                failed.push(subtaskTitle);
-                log.warn('创建 Linear 子任务失败', {
-                  parent: issue.identifier || issue.id,
-                  title: subtaskTitle,
-                  error: errorMessage(err),
-                });
-              }
-            }
-          }
-          const lines = [
-            `✅ 已创建 Linear 任务：${issue.identifier || issue.id}（${linearService.project?.name || '当前 Project'}）`,
-            issue.url || '',
-          ];
-          if (children.length > 0) {
-            lines.push(
-              `子任务：${children.map((child) => child.identifier || child.id).join('、')}`,
-            );
-          }
-          if (failed.length > 0) {
-            lines.push(`⚠️ 部分子任务创建失败：${failed.join('、')}`);
-          }
-          await reply(ctx, lines.filter(Boolean).join('\n'));
-        } catch (err) {
-          log.warn('创建 Linear 手动任务失败', { error: errorMessage(err) });
-          await reply(ctx, `❌ 创建 Linear 任务失败：${errorMessage(err)}`);
-        }
-        return true;
-      }
-      case 'approve':
-      case 'deny': {
-        const parts = arg.split(/\s+/).filter(Boolean);
-        if (parts.length === 0) {
-          await reply(
-            ctx,
-            `用法：\`/${cmd} <编号> [round]\`（编号见私聊授权卡）`,
-          );
-          return true;
-        }
-        const decision =
-          cmd === 'deny'
-            ? parts[1] === 'round'
-              ? 'deny-round'
-              : 'deny'
-            : parts[1] === 'round'
-              ? 'round'
-              : 'once';
-        const res = approvals.decide(parts[0], decision, ctx.senderId);
-        await reply(ctx, res.ok ? `✅ ${res.message}` : `❌ ${res.message}`);
-        return true;
-      }
-      case 'stop': {
-        const hasPendingPreparation = st.prepQueue.length > 0;
-        if (!st.active && !hasPendingPreparation) {
-          await reply(ctx, '当前没有运行中的任务。');
-          return true;
-        }
-        cancelQueuedLinear(st);
-        st.queue.length = 0;
-        for (const preparing of st.prepQueue) preparing.cancelRequested = true;
-        if (st.active) stopActiveRun(st.active);
-        log.info('用户请求停止', { scope: ctx.scope });
-        await reply(ctx, '⏹ 正在停止…');
-        return true;
-      }
-      case 'cron': {
-        if (!cron) {
-          await reply(ctx, '❌ 当前 profile 未启用内置定时任务。');
-          return true;
-        }
-        const parts = arg.split(/\s+/).filter(Boolean);
-        const action = (parts[0] || 'list').toLowerCase();
-        const id = parts[1];
-        if (action === 'list') {
-          const jobs = cron.listJobs();
-          if (jobs.length === 0) {
-            await reply(ctx, '没有配置定时任务（profile 状态目录下的 `cron-jobs.json`）。');
-            return true;
-          }
-          const lines = ['**定时任务**'];
-          for (const job of jobs) {
-            const st = cron.getJobState(job.id) ?? {};
-            const flag =
-              st.lastStatus === 'ok'
-                ? '✅'
-                : st.lastStatus === 'error'
-                  ? '❌'
-                  : st.lastStatus === 'running'
-                    ? '⏳'
-                    : '—';
-            const last = st.lastRunAt
-              ? new Date(st.lastRunAt).toLocaleString('zh-CN', {
-                  timeZone: 'Asia/Shanghai',
-                  hour12: false,
-                })
-              : '未运行';
-            const err = st.lastStatus === 'error' && st.lastError ? `（${st.lastError}）` : '';
-            lines.push(
-              `- \`${job.id}\` ${job.name}｜${job.enabled ? '启用' : '停用'}｜\`${job.schedule}\`｜${job.action} → \`${job.chatId}\`｜上次 ${last} ${flag}${err}`,
-            );
-          }
-          lines.push('', '`/cron run <id>` 立即执行；`/cron enable <id>` / `/cron disable <id>` 启停。');
-          await reply(ctx, lines.join('\n'));
-          return true;
-        }
-        if (!id) {
-          await reply(
-            ctx,
-            '用法：`/cron list`、`/cron run <id>`、`/cron enable <id>`、`/cron disable <id>`',
-          );
-          return true;
-        }
-        if (action === 'run') {
-          const job = cron.getJob(id);
-          if (!job) {
-            await reply(ctx, `❌ 找不到定时任务 \`${id}\``);
-            return true;
-          }
-          if (cron.isRunning(id)) {
-            await reply(ctx, `⏳ 定时任务 \`${id}\` 正在运行。`);
-            return true;
-          }
-          void cron.runNow(id).catch((err) => {
-            log.warn('手动触发定时任务失败', { job: id, error: errorMessage(err) });
-          });
-          await reply(ctx, `▶️ 已触发定时任务 \`${id}\`（${job.name}）。`);
-          return true;
-        }
-        if (action === 'enable' || action === 'disable') {
-          let job;
-          try {
-            job = cron.setEnabled(id, action === 'enable');
-          } catch (err) {
-            await reply(ctx, `❌ 更新定时任务失败：${errorMessage(err)}`);
-            return true;
-          }
-          if (!job) {
-            await reply(ctx, `❌ 找不到定时任务 \`${id}\``);
-            return true;
-          }
-          await reply(ctx, `✅ 定时任务 \`${id}\` 已${action === 'enable' ? '启用' : '停用'}。`);
-          return true;
-        }
-        await reply(
-          ctx,
-          '用法：`/cron list`、`/cron run <id>`、`/cron enable <id>`、`/cron disable <id>`',
-        );
-        return true;
-      }
-      default:
-        return false;
-    }
-  }
+  const handleCommand = createCommandHandler({
+    config,
+    runtime,
+    store,
+    access,
+    approvals,
+    channel,
+    cron,
+    linearService,
+    profile,
+    timeoutCfg,
+    getScope,
+    reply,
+    log,
+    getOwnerId: () => ownerId,
+    modelChoices,
+    buildModelCard,
+    stopActiveRun,
+    cancelPending: queues.cancelPending,
+  });
 
   async function subtitleFor(ctx) {
     // 私聊不展示副标题；群聊展示群名。
@@ -1522,9 +637,9 @@ export function createBridge({
       }
     }
 
-    if (ctx.isOwner && ctx.msg.chatType === 'group' && relayEnabled) {
+    if (ctx.isOwner && ctx.msg.chatType === 'group' && relaySecret && config.relay?.enabled !== false) {
       try {
-        ctx.peers = await listPeersForChat(ctx.chatId);
+        ctx.peers = await getRelay().listPeersForChat(ctx.chatId);
       } catch (err) {
         log.warn('获取群内可协作 bot 失败', { chatId: ctx.chatId, error: errorMessage(err) });
         ctx.peers = [];
@@ -1548,70 +663,26 @@ export function createBridge({
     enqueue(ctx);
   }
 
-  function schedulePreparation(st, ctx) {
-    ctx.cancelRequested = false;
-    st.prepQueue.push(ctx);
-    const task = async () => {
-      try {
-        if (ctx.cancelRequested || closed) return;
-        await prepareAndEnqueue(ctx);
-      } catch (err) {
-        log.error('准备消息失败', { scope: ctx.scope, error: errorMessage(err) });
-      } finally {
-        st.prepQueue = st.prepQueue.filter((item) => item !== ctx);
-        if (!ctx.enqueued) ctx.cronReject?.(new Error('定时任务未进入执行队列'));
-      }
-    };
-    st.prepChain = st.prepChain.then(task);
-  }
-
   function enqueue(ctx) {
-    ctx.enqueued = true;
-    const st = getScope(ctx.scope);
-    st.queue.push(ctx);
-    if (!st.running) {
-      st.running = true;
-      void drain(st);
-    }
-  }
-
-  async function drain(st) {
-    try {
-      while (st.queue.length > 0 && !closed) {
-        const ctx = st.queue.shift();
-        if (ctx) {
-          try {
-            await runOne(ctx, st);
-          } finally {
-            ctx.cronResolve?.();
-          }
-        }
-      }
-    } catch (err) {
-      log.error('队列处理异常', { scope: st.scope, error: errorMessage(err) });
-    } finally {
-      st.active = null;
-      st.running = false;
-      if (st.queue.length > 0 && !closed) {
-        st.running = true;
-        void drain(st);
-      }
-    }
+    queues.enqueue(ctx);
   }
 
   async function runOne(ctx, st) {
+    const effectiveTimeoutCfg = ctx.timeoutMinutes
+      ? { ...timeoutCfg, maxTurnMinutes: ctx.timeoutMinutes }
+      : timeoutCfg;
+    const notificationErrors = [];
+    let runError = null;
     const saved = store.get(ctx.scope) ?? {};
     const cwd = saved.cwd || config.workspace;
     const resumeSession =
       saved.sessionId && (saved.agentType || 'dsh') === runtime.type ? saved.sessionId : undefined;
     const agentCwd = ctx.guest && runtime.guestCwd ? runtime.guestCwd : cwd;
     const scopeModel = ctx.isOwner && typeof saved.model === 'string' && saved.model ? saved.model : undefined;
-    const subtitle = await subtitleFor(ctx);
     const stopId = randomBytes(8).toString('hex');
     const state = createRunState({
       cwd,
-      model: scopeModel || runtime.modelLabel,
-      subtitle,
+      model: scopeModel || runtime.model || runtime.modelLabel,
       guest: ctx.guest,
       peer: Boolean(ctx.peer),
       pricing,
@@ -1620,15 +691,22 @@ export function createBridge({
     });
     const active = { stopping: false, stop: null, state, updateCard: null, timeoutKind: null };
     st.active = active;
+    if (pricingSnapshot) {
+      state.priceForModel = await pricingSnapshot();
+      state.pricing = state.priceForModel(state.model);
+    } else if (scopeModel && scopeModel !== (runtime.model || runtime.modelLabel)) {
+      state.pricing = null;
+    }
+    state.subtitle = await subtitleFor(ctx);
+    if (active.stopping || closed) {
+      st.active = null;
+      ctx.linear?.cancel?.('启动前被停止');
+      return buildTaskResult({
+        state: { ...state, terminal: 'interrupted' }, taskId: stopId, source: ctx.source ?? 'chat',
+      });
+    }
     let followUp = null;
-    let lastActivityAt = Date.now();
-    const triggerTimeout = (kind) => {
-      if (state.terminal) return;
-      applyTimeout(state, { kind, text: timeoutText(kind, timeoutCfg) });
-      active.timeoutKind = kind;
-      active.stop?.();
-      active.updateCard?.();
-    };
+    active.lastActivityAt = Date.now();
     const token = randomBytes(16).toString('hex');
     const runCtx = {
       token,
@@ -1638,7 +716,7 @@ export function createBridge({
       chatId: ctx.chatId,
       threadId: ctx.msg.threadId,
       guest: { openId: ctx.senderId, name: ctx.senderName || '' },
-      groupName: subtitle,
+      groupName: state.subtitle,
       chatType: ctx.msg.chatType,
       cwd,
       sendOpts: ctx.sendOpts,
@@ -1658,35 +736,23 @@ export function createBridge({
       updateCard: null,
       requestStop: () => {
         const scopeState = getScope(ctx.scope);
-        cancelQueuedLinear(scopeState);
-        scopeState.queue.length = 0;
+        queues.cancelPending(scopeState);
         stopActiveRun(active);
       },
       onPendingChange: (pending) => {
         state.approvalPending = pending;
-        if (!pending) lastActivityAt = Date.now();
+        if (!pending) active.lastActivityAt = Date.now();
         runCtx.updateCard?.();
       },
       onPeerPendingChange: () => {
         const names = [...new Set(runCtx.peerWaiters.values())];
         state.peerPending = names.length > 0 ? names : null;
-        if (names.length === 0) lastActivityAt = Date.now();
+        if (names.length === 0) active.lastActivityAt = Date.now();
         runCtx.updateCard?.();
       },
     };
-    runCtx.relayAsk = (asks, timeoutSec) => askPeers(runCtx, asks, timeoutSec);
-    runCtx.listPeers = () => listPeersForChat(runCtx.chatId);
-    approvals.registerRun(token, runCtx);
-    stopRuns.set(stopId, runCtx);
-    activeRuns?.add({
-      runId: stopId,
-      pid: null,
-      cmdHint: null,
-      chatId: ctx.chatId,
-      cardMessageId: null,
-      startedAt: state.startedAt,
-      agentLabel: runtime.label,
-    });
+    runCtx.relayAsk = (asks, timeoutSec) => getRelay().askPeers(runCtx, asks, timeoutSec);
+    runCtx.listPeers = () => getRelay().listPeersForChat(runCtx.chatId);
     if (ctx.linear) {
       try {
         ctx.linear.started?.();
@@ -1701,134 +767,79 @@ export function createBridge({
       sessionId: resumeSession ?? null,
     });
 
+    const cardSession = createCardSession({
+      channel,
+      chatId: ctx.chatId,
+      sendOpts: ctx.sendOpts,
+      log,
+      onMessage: (messageId) => {
+        activeRuns?.update(stopId, { cardMessageId: messageId });
+      },
+    });
     try {
-      await channel.stream(
-        ctx.chatId,
-        {
-          card: {
-            initial: renderCard(state),
-            producer: async (ctrl) => {
-              const update = () => {
-                ctrl.update(renderCard(state)).catch((err) => {
-                  log.warn('卡片更新失败', { error: errorMessage(err) });
-                });
-              };
-              runCtx.updateCard = update;
-              active.updateCard = update;
-              activeRuns?.update(stopId, { cardMessageId: ctrl.messageId });
-              // 顶部计时每秒刷新一次；同时做空闲/整轮超时检查。
-              const timer = setInterval(() => {
-                if (state.terminal) return;
-                const kind = checkTimeout({
-                  now: Date.now(),
-                  startedAt: state.startedAt,
-                  lastActivityAt,
-                  approvalPending: Boolean(state.approvalPending),
-                  peerPending: Boolean(state.peerPending),
-                  stopping: active.stopping,
-                  timeoutKind: active.timeoutKind,
-                  idleMs,
-                  maxTurnMs,
-                });
-                if (kind) triggerTimeout(kind);
-                if (!state.terminal) update();
-              }, 1000);
-
-              let exit;
-              try {
-                const run = runtime.runTask({
-                  task: buildTaskPrompt(ctx, {
-                    cwd,
-                    agentCwd: agentCwd !== cwd ? agentCwd : undefined,
-                  }),
-                  cwd: agentCwd,
-                  sessionId: resumeSession,
-                  role: runCtx.role,
-                  model: scopeModel,
-                  permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
-                  approvalPolicy: ctx.isOwner ? undefined : 'never',
-                  guard: { role: runCtx.role, url: guardUrl, token },
-                  runEnv: {
-                    LARK_BRIDGE_RUN_URL: guardUrl,
-                    LARK_BRIDGE_RUN_TOKEN: token,
-                    LARK_BRIDGE_BIN: BRIDGE_CLI,
-                    LARK_BRIDGE_PROFILE: profile ?? 'default',
-                    LARK_BRIDGE_CWD: cwd,
-                    LARK_BRIDGE_AGENT: runtime.type,
-                  },
-                  pathPrepend: BRIDGE_BIN_DIR,
-                  onEvent: (evt) => {
-                    lastActivityAt = Date.now();
-                    applyDshEvent(state, evt);
-                    if (evt.type === 'session' && evt.sessionId) {
-                      store.patch(ctx.scope, { sessionId: evt.sessionId, cwd, agentType: runtime.type });
-                    }
-                    if (evt.type === 'final' && evt.sessionId && evt.sessionId !== resumeSession) {
-                      store.patch(ctx.scope, { sessionId: evt.sessionId, cwd, agentType: runtime.type });
-                    }
-                    update();
-                  },
-                  onStderr: (line) =>
-                    log.debug(`${runtime.type} stderr`, { line: line.slice(0, 300) }),
-                  log,
-                });
-                active.stop = () => run.stop();
-                if (run.pid) {
-                  activeRuns?.update(stopId, {
-                    pid: run.pid,
-                    cmdHint: runtime.cmdHint,
-                  });
-                }
-                if (active.stopping || active.timeoutKind) run.stop();
-                exit = await run.done;
-              } finally {
-                clearInterval(timer);
-              }
-              applyExit(state, exit, {
-                stopping: active.stopping,
-                timeoutKind: active.timeoutKind,
-                label: runtime.label,
-              });
-              if (
-                typeof exit.code === 'number' &&
-                exit.code !== 0 &&
-                !active.stopping &&
-                !active.timeoutKind
-              ) {
-                log.warn(`${runtime.type} 非零退出`, {
-                  scope: ctx.scope,
-                  code: exit.code,
-                  stderr: String(exit.stderrTail || '').slice(-500),
-                });
-              }
-              await ctrl.update(renderCard(state)).catch((err) => {
-                log.warn('卡片最终更新失败', { error: errorMessage(err) });
-              });
-              runCtx.updateCard = null;
-              active.updateCard = null;
-              if (state.terminal === 'done' && state.finalText.length > CARD_TEXT_LIMIT) {
-                followUp = state.finalText;
-              }
-            },
-          },
-        },
-        ctx.sendOpts,
-      );
+      approvals.registerRun(token, runCtx);
+      stopRuns.set(stopId, runCtx);
+      activeRuns?.add({
+        runId: stopId,
+        pid: null,
+        cmdHint: null,
+        chatId: ctx.chatId,
+        cardMessageId: null,
+        startedAt: state.startedAt,
+        agentLabel: runtime.label,
+      });
+      await cardSession.run(renderCard(state), async ({ update, finish }) => {
+        const updateCard = () => {
+          if (!state.terminal) update(renderCard(state));
+        };
+        runCtx.updateCard = updateCard;
+        active.updateCard = updateCard;
+        await executeTask({
+          active,
+          timeouts: effectiveTimeoutCfg,
+          scope: ctx.scope,
+          label: runtime.label,
+          log,
+          onStarted: (run) => activeRuns?.update(stopId, { pid: run.pid, cmdHint: run.cmdHint }),
+          start: (onEvent) => taskRunner.startTask({
+            ctx, cwd, agentCwd, sessionId: resumeSession, role: runCtx.role, model: scopeModel,
+            permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
+            approvalPolicy: ctx.isOwner ? undefined : 'never',
+            guardUrl, token, profile,
+            task: buildTaskPrompt(ctx, { cwd, agentCwd }),
+            onEvent,
+          }),
+        });
+        await finish(renderCard(state));
+        runCtx.updateCard = null;
+        active.updateCard = null;
+        if (state.terminal === 'done' && state.finalText.length > CARD_TEXT_LIMIT) {
+          followUp = state.finalText;
+        }
+      });
     } catch (err) {
-      log.error('运行失败', { scope: ctx.scope, error: errorMessage(err) });
+      runError = errorMessage(err);
+      log.error('运行失败', { scope: ctx.scope, error: runError });
       try {
         await channel.send(
           ctx.chatId,
-          { markdown: `⚠️ 处理失败：${errorMessage(err)}` },
+          { markdown: `⚠️ 处理失败：${runError}` },
           ctx.sendOpts,
         );
-      } catch {
+      } catch (sendErr) {
+        notificationErrors.push(`处理失败提示发送失败：${errorMessage(sendErr)}`);
         // 这里再失败也没有更稳的出口了。
       }
     } finally {
+      cardSession.close();
+      notificationErrors.push(...cardSession.errors);
       stopRuns.delete(stopId);
-      activeRuns?.remove(stopId);
-      cancelRelayPendingForRun(token);
+      try {
+        activeRuns?.remove(stopId);
+      } catch (err) {
+        log.warn('清理运行记录失败', { error: errorMessage(err) });
+      }
+      getRelay().cancelRelayPendingForRun(token);
       approvals.finishRun(token);
       state.approvalPending = null;
       state.peerPending = null;
@@ -1841,6 +852,7 @@ export function createBridge({
         ctx.linear.finished?.(state);
       } catch (err) {
         log.warn('Linear 状态更新失败', { error: errorMessage(err) });
+        notificationErrors.push(`Linear 状态更新失败：${errorMessage(err)}`);
       }
     }
     log.info(`${runtime.label} 运行结束`, {
@@ -1855,6 +867,7 @@ export function createBridge({
         await channel.send(ctx.chatId, { markdown: followUp }, ctx.sendOpts);
       } catch (err) {
         log.warn('发送完整回复失败', { error: errorMessage(err) });
+        notificationErrors.push(`发送完整回复失败：${errorMessage(err)}`);
       }
     }
 
@@ -1868,24 +881,35 @@ export function createBridge({
         await sendGroupFinishNotification({ channel, ctx, state });
       } catch (err) {
         log.warn('发送群完成通知失败', { scope: ctx.scope, error: errorMessage(err) });
+        notificationErrors.push(`发送群完成通知失败：${errorMessage(err)}`);
       }
     }
 
     if (ctx.peer) {
       try {
-        await sendRelayReply(ctx, state);
+        await getRelay().sendRelayReply(ctx, state);
       } catch (err) {
         log.warn('发送协作回复失败', { scope: ctx.scope, error: errorMessage(err) });
+        notificationErrors.push(`发送协作回复失败：${errorMessage(err)}`);
       }
     }
+
+    return buildTaskResult({
+      state,
+      taskId: stopId,
+      source: ctx.source ?? 'chat',
+      startedAt: state.startedAt,
+      finishedAt: state.finishedAt ?? Date.now(),
+      error: runError ?? undefined,
+      notificationErrors,
+    });
   }
 
   function shutdown() {
     closed = true;
-    for (const st of scopeStates.values()) {
-      cancelQueuedLinear(st);
-      st.queue.length = 0;
-      st.active?.stop?.();
+    for (const st of queues.states()) {
+      queues.cancelPending(st);
+      stopActiveRun(st.active);
     }
   }
 
@@ -1894,7 +918,7 @@ export function createBridge({
     shutdown,
     getOwnerId: () => ownerId,
     recoverActiveRuns,
-    registerRelayPeer,
+    registerRelayPeer: () => getRelay().registerRelayPeer(),
     runCronPrompt,
   };
 }
