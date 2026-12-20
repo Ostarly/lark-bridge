@@ -48,3 +48,19 @@
 - 测试：125 项通过，新增依赖成功/失败、错过策略、统一并发、启动恢复、expectPattern、进程组超时、字段校验测试。
 - 遗留：依赖等待状态仅在内存 pending 中保存（重启后依赖已消费的当次触发不会重跑，符合不盲目重跑原则）；未实现多进程/分布式调度（不在范围）。
 - 偏差：plan 中「prompt 任务级超时」复用 bridge 的 maxTurn/idle 超时判定，未在 scheduler 里再加一层会与 bridge 竞争的计时器。
+
+## P6 全链路验证与文档收尾
+- 验证：
+  - `find src -name '*.js' ... node --check` 全部通过。
+  - `npm test`：125 项全部通过（基线 104 + P1/P3/P4/P5 新增 21）。
+  - `node bin/lark-bridge` CLI 帮助正常输出；未启动/重启任何 launchd 服务。
+  - 用新 `CronStore.readJobs` 只读解析现有 `~/.lark-dsh-bridge` 与 `profiles/claude/cron-jobs.json`：3 个任务全部兼容解析（默认补全 dependsOn=[]、misfirePolicy=latest），无警告。
+  - 检查 `git diff 6d56c08..HEAD -- test`：未删除或弱化任何原有测试断言（仅 import 行新增 readFileSync）。
+- 文档：README 补充 `/cron history`、依赖/错过策略/expectPattern/进程组超时/统一并发/中断恢复/cron-history.json；Agent.md 更新模块目录与状态文件说明。
+- 兼容性：配置字段全部向后兼容；现有 cron-jobs/cron-state 文件格式兼容；session/access/relay/linear 存储格式未改；命令与权限行为保持；原 `src/cron.js` 导出保留。
+- 分支状态：`refactor/core-architecture`，共 5 个阶段提交（2cfe074 / a36cb86 / c86b4b1 / 881dde3 / b88f2e5），尚未合入 main，线上服务未重启；等待切回模型独立审查后再决定上线。
+- 遗留/偏差汇总：
+  - `runOne` 仍负责组织卡片、超时、通知与结果拼装，未再拆成独立编排类（避免超出本轮重构范围）。
+  - prompt 任务级超时复用 bridge 的 maxTurn/idle 超时，不再叠加 scheduler 计时器。
+  - cron 依赖等待 pending 只在内存保存；进程重启后已消费的当次触发不重跑。
+  - 未实现多进程/分布式调度、重试工作流、Cron 管理 UI（方案明确排除）。
