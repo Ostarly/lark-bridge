@@ -401,7 +401,10 @@ export function createCronScheduler({
     try {
       if (job.action === 'prompt') {
         if (typeof runPrompt !== 'function') throw new Error('未配置 prompt 执行器');
-        await runPrompt(job);
+        const result = await runPrompt(job);
+        if (result && result.status && result.status !== 'succeeded') {
+          throw new Error(result.error || `任务未成功（${result.status}）`);
+        }
       } else {
         const result = await runExecJob(job, { workspace, profile });
         if (job.notify === 'always' || (job.notify === 'output' && result.stdout)) {

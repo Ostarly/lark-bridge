@@ -17,3 +17,12 @@
 - 测试：109 项通过。
 - 遗留：无。
 - 偏差：`bridge.js` 仍未完全只做消息接入（队列/执行/卡片在 P3–P4 继续拆）。
+
+## P3 提取任务执行器与统一执行结果
+- 新增 `src/tasks/result.js`：统一终态映射（succeeded/failed/timed_out/cancelled）、耗时、输出、费用与通知错误；通知失败不改变任务状态。
+- 新增 `src/tasks/runner.js`：构建 agent 调用参数、事件转发、session 持久化；可在无卡片情况下独立运行/测试。
+- `bridge.js` 的 runOne 改用 taskRunner 并返回标准结果；`runCronPrompt` 返回结果给调度器；prompt 非 succeeded 时 cron 记录失败并带错误原因。
+- Prompt 任务支持任务级 timeoutMinutes（作用于 maxTurn 超时）。
+- 测试：112 项通过，新增任务结果/执行器单测与真实失败/卡片失败回归。
+- 遗留：卡片生命周期与队列仍在 bridge.js，P4 处理。
+- 偏差：P3 未将 runOne 全部逻辑拆成独立类（卡片驱动仍在 bridge），通过 runner/result 完成执行解耦。

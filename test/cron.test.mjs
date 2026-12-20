@@ -209,6 +209,34 @@ test('调度器：按分钟触发一次、状态持久化、重启后补跑最�
   }
 });
 
+test('调度器：prompt 执行结果非 succeeded 时记录为失败', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-cron-result-'));
+  try {
+    writeJobs(dir, [
+      { id: 'p', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_1', prompt: 'x' },
+    ]);
+    let current = localDate(2026, 12, 20, 9, 59).getTime();
+    const scheduler = createCronScheduler({
+      stateDir: dir,
+      profile: 'test',
+      workspace: dir,
+      log: silentLog,
+      now: () => current,
+      runPrompt: async () => ({ status: 'failed', error: 'agent 退出码 1' }),
+      sendText: async () => {},
+    });
+    scheduler.tick();
+    current = localDate(2026, 12, 20, 10, 0).getTime();
+    scheduler.tick();
+    await scheduler.idle();
+    const st = scheduler.getJobState('p');
+    assert.equal(st.lastStatus, 'error');
+    assert.ok(st.lastError.includes('agent 退出码 1'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('调度器：exec 任务输出发送、非零退出报错、prompt 抛错报错', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lb-cron-exec-'));
   try {

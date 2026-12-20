@@ -4,6 +4,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { log, errorMessage } from './log.js';
 import { legacyDshRuntime } from './agent-runtime.js';
+import { buildTaskResult } from './tasks/result.js';
+import { createTaskRunner } from './tasks/runner.js';
 import { createCommandHandler } from './commands/index.js';
 import { buildScope, buildSendOpts, canStopRun, isBotSender } from './routing.js';
 import {
@@ -193,6 +195,7 @@ export function createBridge({
   const { idleMs, maxTurnMs } = timeoutMs(timeoutCfg);
   const runtime = agent ?? (dsh ? legacyDshRuntime(dsh, config) : null);
   if (!runtime?.runTask) throw new Error('createBridge 缺少 agent runtime');
+  const taskRunner = createTaskRunner({ runtime, store, log });
   let ownerId = config.ownerOpenId;
   let ownerSource = ownerId ? 'config' : 'unknown';
   let closed = false;
@@ -381,7 +384,7 @@ export function createBridge({
    * 内置 cron 的 prompt 动作：以本人身份把任务文本排进目标会话的执行队列，
    * 复用流式卡片与超时逻辑；每次从新会话开始，不创建 Linear issue。
    */
-  async function runCronPrompt({ chatId, chatType = 'p2p', prompt, jobId, jobName }) {
+  async function runCronPrompt({ chatId, chatType = 'p2p', prompt, jobId, jobName, timeoutMinutes }) {
     if (closed) throw new Error('bridge 已关闭');
     if (!ownerId) throw new Error('owner 未确定，无法执行定时任务');
     const scope = `${chatId}:cron:${jobId}`;
@@ -406,15 +409,17 @@ export function createBridge({
       senderId: ownerId,
       senderName,
       text: prompt,
+      source: 'cron',
       skipLinear: true,
       skipGroupFinishNotify: true,
+      ...(Number.isFinite(timeoutMinutes) && timeoutMinutes > 0 ? { timeoutMinutes } : {}),
     };
     const done = new Promise((resolve, reject) => {
       ctx.cronResolve = resolve;
       ctx.cronReject = reject;
     });
     schedulePreparation(getScope(scope), ctx);
-    await done;
+    return done;
   }
 
   async function init() {
@@ -710,10 +715,19 @@ export function createBridge({
       while (st.queue.length > 0 && !closed) {
         const ctx = st.queue.shift();
         if (ctx) {
+          let taskResult;
           try {
-            await runOne(ctx, st);
+            taskResult = await runOne(ctx, st);
+          } catch (err) {
+            log.error('任务执行异常', { scope: ctx.scope, error: errorMessage(err) });
+            taskResult = buildTaskResult({
+              state: { terminal: 'error', startedAt: Date.now(), finishedAt: Date.now() },
+              taskId: ctx.cronTaskId ?? ctx.msg?.messageId,
+              source: ctx.source ?? 'chat',
+              error: errorMessage(err),
+            });
           } finally {
-            ctx.cronResolve?.();
+            ctx.cronResolve?.(taskResult);
           }
         }
       }
@@ -730,6 +744,12 @@ export function createBridge({
   }
 
   async function runOne(ctx, st) {
+    const effectiveTimeoutCfg = ctx.timeoutMinutes
+      ? { ...timeoutCfg, maxTurnMinutes: ctx.timeoutMinutes }
+      : timeoutCfg;
+    const effectiveTimeoutMs = timeoutMs(effectiveTimeoutCfg);
+    const notificationErrors = [];
+    let runError = null;
     const saved = store.get(ctx.scope) ?? {};
     const cwd = saved.cwd || config.workspace;
     const resumeSession =
@@ -754,7 +774,7 @@ export function createBridge({
     let lastActivityAt = Date.now();
     const triggerTimeout = (kind) => {
       if (state.terminal) return;
-      applyTimeout(state, { kind, text: timeoutText(kind, timeoutCfg) });
+      applyTimeout(state, { kind, text: timeoutText(kind, effectiveTimeoutCfg) });
       active.timeoutKind = kind;
       active.stop?.();
       active.updateCard?.();
@@ -857,8 +877,8 @@ export function createBridge({
                   peerPending: Boolean(state.peerPending),
                   stopping: active.stopping,
                   timeoutKind: active.timeoutKind,
-                  idleMs,
-                  maxTurnMs,
+                  idleMs: effectiveTimeoutMs.idleMs,
+                  maxTurnMs: effectiveTimeoutMs.maxTurnMs,
                 });
                 if (kind) triggerTimeout(kind);
                 if (!state.terminal) update();
@@ -866,41 +886,27 @@ export function createBridge({
 
               let exit;
               try {
-                const run = runtime.runTask({
-                  task: buildTaskPrompt(ctx, {
-                    cwd,
-                    agentCwd: agentCwd !== cwd ? agentCwd : undefined,
-                  }),
-                  cwd: agentCwd,
+                const run = taskRunner.startTask({
+                  ctx,
+                  cwd,
+                  agentCwd: agentCwd !== cwd ? agentCwd : undefined,
                   sessionId: resumeSession,
                   role: runCtx.role,
                   model: scopeModel,
                   permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
                   approvalPolicy: ctx.isOwner ? undefined : 'never',
-                  guard: { role: runCtx.role, url: guardUrl, token },
-                  runEnv: {
-                    LARK_BRIDGE_RUN_URL: guardUrl,
-                    LARK_BRIDGE_RUN_TOKEN: token,
-                    LARK_BRIDGE_BIN: BRIDGE_CLI,
-                    LARK_BRIDGE_PROFILE: profile ?? 'default',
-                    LARK_BRIDGE_CWD: cwd,
-                    LARK_BRIDGE_AGENT: runtime.type,
-                  },
-                  pathPrepend: BRIDGE_BIN_DIR,
+                  guardUrl,
+                  token,
+                  profile,
+                  task: buildTaskPrompt(ctx, {
+                    cwd,
+                    agentCwd: agentCwd !== cwd ? agentCwd : undefined,
+                  }),
                   onEvent: (evt) => {
                     lastActivityAt = Date.now();
                     applyDshEvent(state, evt);
-                    if (evt.type === 'session' && evt.sessionId) {
-                      store.patch(ctx.scope, { sessionId: evt.sessionId, cwd, agentType: runtime.type });
-                    }
-                    if (evt.type === 'final' && evt.sessionId && evt.sessionId !== resumeSession) {
-                      store.patch(ctx.scope, { sessionId: evt.sessionId, cwd, agentType: runtime.type });
-                    }
                     update();
                   },
-                  onStderr: (line) =>
-                    log.debug(`${runtime.type} stderr`, { line: line.slice(0, 300) }),
-                  log,
                 });
                 active.stop = () => run.stop();
                 if (run.pid) {
@@ -945,14 +951,16 @@ export function createBridge({
         ctx.sendOpts,
       );
     } catch (err) {
-      log.error('运行失败', { scope: ctx.scope, error: errorMessage(err) });
+      runError = errorMessage(err);
+      log.error('运行失败', { scope: ctx.scope, error: runError });
       try {
         await channel.send(
           ctx.chatId,
-          { markdown: `⚠️ 处理失败：${errorMessage(err)}` },
+          { markdown: `⚠️ 处理失败：${runError}` },
           ctx.sendOpts,
         );
-      } catch {
+      } catch (sendErr) {
+        notificationErrors.push(`处理失败提示发送失败：${errorMessage(sendErr)}`);
         // 这里再失败也没有更稳的出口了。
       }
     } finally {
@@ -971,6 +979,7 @@ export function createBridge({
         ctx.linear.finished?.(state);
       } catch (err) {
         log.warn('Linear 状态更新失败', { error: errorMessage(err) });
+        notificationErrors.push(`Linear 状态更新失败：${errorMessage(err)}`);
       }
     }
     log.info(`${runtime.label} 运行结束`, {
@@ -985,6 +994,7 @@ export function createBridge({
         await channel.send(ctx.chatId, { markdown: followUp }, ctx.sendOpts);
       } catch (err) {
         log.warn('发送完整回复失败', { error: errorMessage(err) });
+        notificationErrors.push(`发送完整回复失败：${errorMessage(err)}`);
       }
     }
 
@@ -998,6 +1008,7 @@ export function createBridge({
         await sendGroupFinishNotification({ channel, ctx, state });
       } catch (err) {
         log.warn('发送群完成通知失败', { scope: ctx.scope, error: errorMessage(err) });
+        notificationErrors.push(`发送群完成通知失败：${errorMessage(err)}`);
       }
     }
 
@@ -1006,8 +1017,19 @@ export function createBridge({
         await getRelay().sendRelayReply(ctx, state);
       } catch (err) {
         log.warn('发送协作回复失败', { scope: ctx.scope, error: errorMessage(err) });
+        notificationErrors.push(`发送协作回复失败：${errorMessage(err)}`);
       }
     }
+
+    return buildTaskResult({
+      state,
+      taskId: stopId,
+      source: ctx.source ?? 'chat',
+      startedAt: state.startedAt,
+      finishedAt: state.finishedAt ?? Date.now(),
+      error: runError ?? undefined,
+      notificationErrors,
+    });
   }
 
   function shutdown() {

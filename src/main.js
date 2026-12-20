@@ -166,6 +166,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
           prompt: job.prompt,
           jobId: job.id,
           jobName: job.name,
+          timeoutMinutes: job.timeoutMinutes,
         });
       },
       sendText: async (chatId, markdown) => {

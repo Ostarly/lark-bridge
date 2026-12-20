@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { AccessStore } from '../src/access.js';
 import { ApprovalManager } from '../src/approvals.js';
 import { createBridge } from '../src/bridge.js';
+import { createCronScheduler } from '../src/cron.js';
 import { SessionStore } from '../src/sessions.js';
 
 const SILENT_LOG = { info() {}, warn() {}, error() {}, debug() {} };
@@ -321,6 +322,73 @@ test('回归：/stop 停止运行并清空同会话排队消息', async () => {
     assert.equal(stopped, true);
     assert.equal(env.channel.streams.length, 1);
     assert.ok(env.channel.sent[0].input.markdown.includes('正在停止'));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('回归：prompt 任务真实失败会传给 cron；卡片更新失败不影响任务成功状态', async () => {
+  let failNext = true;
+  const env = await setup({
+    runTask({ onEvent }) {
+      const sid = 'sid-cron';
+      onEvent({ type: 'session', sessionId: sid });
+      return {
+        pid: null,
+        cmdHint: 'fake',
+        stop() {},
+        done: Promise.resolve().then(() => {
+          if (failNext) return { code: 1, signal: null, stderrTail: 'simulated failure' };
+          onEvent({ type: 'text', text: 'ok' });
+          onEvent({ type: 'final', sessionId: sid, reason: { kind: 'completed' }, text: 'ok' });
+          return { code: 0, signal: null, stderrTail: '' };
+        }),
+      };
+    },
+  });
+  try {
+    writeFileSync(
+      join(env.dir, 'cron-jobs.json'),
+      JSON.stringify({
+        version: 1,
+        jobs: [
+          { id: 'fail', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_dm', prompt: 'x' },
+          { id: 'card-down', schedule: '0 10 * * *', action: 'prompt', chatId: 'oc_dm', prompt: 'y' },
+        ],
+      }),
+    );
+    const cron = createCronScheduler({
+      stateDir: env.dir,
+      profile: 'test',
+      log: SILENT_LOG,
+      runPrompt: (job) =>
+        env.bridge.runCronPrompt({
+          chatId: job.chatId,
+          chatType: job.chatType,
+          prompt: job.prompt,
+          jobId: job.id,
+          jobName: job.name,
+          timeoutMinutes: job.timeoutMinutes,
+        }),
+      sendText: async () => {},
+    });
+    await cron.runNow('fail');
+    const failedState = cron.getJobState('fail');
+    assert.equal(failedState.lastStatus, 'error');
+    assert.ok(failedState.lastError.includes('退出码 1'));
+
+    failNext = false;
+    env.channel.stream = async (_chatId, input) => {
+      await input.card.producer({
+        messageId: 'card-broken',
+        update: async () => {
+          throw new Error('card down');
+        },
+      });
+      return { messageId: 'card-broken' };
+    };
+    await cron.runNow('card-down');
+    assert.equal(cron.getJobState('card-down').lastStatus, 'ok');
   } finally {
     env.cleanup();
   }
