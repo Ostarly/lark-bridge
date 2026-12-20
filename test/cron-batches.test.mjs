@@ -120,3 +120,51 @@ test('exec 通知失败不改变成功状态，不阻塞下游，历史保留通
   assert.equal(f.cron.getHistory('exec')[0].notificationErrors.length, 1);
   assert.deepEqual(f.calls, ['child']);
 });
+
+const twiceDaily = [
+  job('panel', 'sheet', { schedule: '10 10,20 * * *' }),
+  job('sheet', undefined, { schedule: '0 10,20 * * *' }),
+];
+
+test('latest 跨批次重启：跳过上午等待项，晚上新批次接管等待，且只执行一次', async (t) => {
+  const f = fixture(t, twiceDaily);
+  await f.tick(11);
+  assert.equal(f.cron.getJobState('panel').pendingDueAt, base + 11 * 60000);
+  f.restart();
+  await f.tick(611);
+  assert.deepEqual(f.calls, ['sheet', 'sheet']);
+  assert.equal(f.cron.getJobState('panel').pendingDueAt, base + 611 * 60000);
+  f.restart();
+  await f.tick(611.5);
+  await f.tick(612);
+  assert.deepEqual(f.calls, ['sheet', 'sheet', 'panel']);
+  assert.deepEqual(f.cron.getHistory('panel').map((h) => [h.status, h.scheduledAt]), [
+    ['skipped', base + 11 * 60000], ['ok', base + 611 * 60000],
+  ]);
+});
+
+for (const reload of ['热加载', '重启']) {
+  test(`${reload}改计划：失效等待项不执行，新时刻仍能运行`, async (t) => {
+    const f = fixture(t, twiceDaily);
+    await f.tick(11);
+    const jobs = [{ ...twiceDaily[0], schedule: '45 10,20 * * *' }, twiceDaily[1]];
+    writeFileSync(join(f.dir, 'cron-jobs.json'), JSON.stringify({ version: 1, jobs }, null, 2));
+    if (reload === '重启') f.restart();
+    await f.tick(11.5);
+    assert.deepEqual(f.calls, ['sheet']);
+    assert.equal(f.cron.getJobState('panel').pendingDueAt, undefined);
+    assert.equal(f.cron.getHistory('panel')[0].status, 'skipped');
+    assert.match(f.cron.getHistory('panel')[0].error, /计划/);
+    await f.tick(46);
+    assert.deepEqual(f.calls, ['sheet', 'panel']);
+  });
+}
+
+test('并发等待过久：超出七天回看范围的旧批次不执行', async (t) => {
+  const f = fixture(t, [job('a'), job('monthly', undefined, { schedule: '0 10 20 * *' })], { maxConcurrent: 1 });
+  await f.tick(1);
+  await f.tick(8 * 1440 + 1);
+  await f.tick(8 * 1440 + 2);
+  assert.deepEqual(f.calls, ['a', 'a']);
+  assert.equal(f.cron.getHistory('monthly')[0].status, 'skipped');
+});

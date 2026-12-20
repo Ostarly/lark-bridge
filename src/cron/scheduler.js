@@ -1,5 +1,5 @@
 import { errorMessage, log as defaultLog } from '../log.js';
-import { latestDueAt, MAX_LOOKBACK_MS } from './expression.js';
+import { latestDueAt, matchCron, MAX_LOOKBACK_MS } from './expression.js';
 import { CronStore } from './store.js';
 import { runExecJob } from './exec.js';
 
@@ -159,7 +159,7 @@ export function createCronScheduler({
       startedAt: at,
       finishedAt: at,
       durationMs: 0,
-      catchUp: true,
+      catchUp: at - due > MAX_CATCHUP_LAG_MS,
       manual: false,
       error: reason,
     });
@@ -299,12 +299,26 @@ export function createCronScheduler({
         store.patchJobState(job.id, { lastDueAt: at });
         continue;
       }
-      const due = st.pendingDueAt ?? latestDueAt(job.schedule, st.lastDueAt, at);
-      if (due === null) continue;
+      const latest = latestDueAt(job.schedule, st.lastDueAt, at);
+      const pending = st.pendingDueAt;
+      if (pending == null && latest === null) continue;
       if (!job.enabled) {
-        store.patchJobState(job.id, { lastDueAt: due, pendingDueAt: undefined });
+        store.patchJobState(job.id, { lastDueAt: latest ?? pending, pendingDueAt: undefined });
         continue;
       }
+      // 先淘汰不再有效的等待项，再用同一轮检查处理最新批次。
+      if (pending != null) {
+        let reason;
+        if (!matchCron(job.schedule, new Date(pending))) reason = '计划已变更，原等待时刻不再有效';
+        else if (at - pending > MAX_LOOKBACK_MS) reason = '等待已超过 7 天回看范围';
+        else if (latest !== null) reason = '已有更新的计划批次';
+        if (reason) {
+          handleSkipped(job, pending, at, reason);
+          if (latest === null) continue;
+        }
+      }
+      const due = latest ?? pending;
+      if (due > at) continue;
       const misfire = misfireDecision(job, due, at);
       if (misfire.skip) {
         handleSkipped(job, due, at, misfire.reason);
@@ -316,7 +330,7 @@ export function createCronScheduler({
         continue;
       }
       if (deps.status === 'wait' || isAtCapacity()) {
-        if (st.pendingDueAt == null) {
+        if (pending !== due) {
           store.patchJobState(job.id, { lastDueAt: due, pendingDueAt: due });
         }
         continue;
