@@ -164,6 +164,7 @@ export class CronStore {
       const startedAt = raw.lastRunAt ?? now;
       this.patchJobState(id, {
         lastStatus: 'error',
+        ...(raw.lastAutoStatus === 'running' ? { lastAutoStatus: 'interrupted' } : {}),
         lastFinishedAt: now,
         lastError: '进程重启，任务中断',
       });

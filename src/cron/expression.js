@@ -93,10 +93,8 @@ export function latestDueAt(expr, afterMs, nowMs, maxLookbackMs = MAX_LOOKBACK_M
   const compiled = parseCronExpr(expr);
   if (!(nowMs > afterMs)) return null;
   const floor = Math.max(afterMs + 1, nowMs - maxLookbackMs);
-  let t = Math.ceil(floor / 60_000) * 60_000;
-  let latest = null;
-  for (; t <= nowMs; t += 60_000) {
-    if (matchCron(compiled, new Date(t))) latest = t;
+  for (let t = Math.floor(nowMs / 60_000) * 60_000; t >= floor; t -= 60_000) {
+    if (matchCron(compiled, new Date(t))) return t;
   }
-  return latest;
+  return null;
 }

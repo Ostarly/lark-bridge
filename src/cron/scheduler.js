@@ -25,7 +25,6 @@ export function createCronScheduler({
 }) {
   const store = new CronStore(stateDir);
   const running = new Map();
-  const pending = new Map();
   const background = new Set();
   const recovered = store.recoverInterrupted(now());
   if (recovered.length > 0) {
@@ -63,7 +62,10 @@ export function createCronScheduler({
 
   function trackBackground(promise) {
     background.add(promise);
-    promise.finally(() => background.delete(promise));
+    promise.then(() => background.delete(promise), (err) => {
+      background.delete(promise);
+      log.error('记录定时任务阻塞状态失败', { error: errorMessage(err) });
+    });
     return promise;
   }
 
@@ -80,45 +82,47 @@ export function createCronScheduler({
     }
   }
 
-  function checkDependencies(job, jobs, { scheduledAt, prevDue, manual = false }) {
-    for (const depId of job.dependsOn ?? []) {
-      const depJob = jobs.find((item) => item.id === depId);
-      if (!depJob) return { status: 'blocked', reason: `依赖任务 ${depId} 不存在` };
-      if (!depJob.enabled) return { status: 'blocked', reason: `依赖任务 ${depId} 已停用` };
-      if (running.has(depId)) return { status: 'wait', reason: `依赖任务 ${depId} 正在运行` };
-      const depState = store.getJobState(depId);
+  function hasCycle(job, jobs, path = new Set(), checked = new Set()) {
+    if (path.has(job.id)) return true;
+    if (checked.has(job.id)) return false;
+    path.add(job.id);
+    for (const id of job.dependsOn) {
+      const dep = jobs.find((item) => item.id === id);
+      if (dep && hasCycle(dep, jobs, path, checked)) return true;
+    }
+    path.delete(job.id);
+    checked.add(job.id);
+    return false;
+  }
+
+  function checkDependencies(job, jobs, { scheduledAt, manual = false }) {
+    if (!job.dependsOn.length) return { status: 'ok' };
+    if (hasCycle(job, jobs)) return { status: 'blocked', reason: '任务存在循环依赖' };
+    // 按下游两个计划时刻之间的区间匹配上游，不使用首次启动时间或实际完成时间。
+    const floor = scheduledAt - MAX_LOOKBACK_MS - 1;
+    const previous = latestDueAt(job.schedule, floor, scheduledAt - 1) ?? floor;
+    for (const depId of job.dependsOn) {
+      const dep = jobs.find((item) => item.id === depId);
+      if (!dep) return { status: 'blocked', reason: `依赖任务 ${depId} 不存在` };
+      if (!dep.enabled) return { status: 'blocked', reason: `依赖任务 ${depId} 已停用` };
+      const st = store.getJobState(depId);
+      const wait = { status: 'wait', reason: `依赖任务 ${depId} 等待执行或运行中` };
       if (manual) {
-        if (depState.lastStatus !== 'ok') {
-          const detail = depState.lastError ? `（${depState.lastError}）` : '';
-          return { status: 'blocked', reason: `依赖任务 ${depId} 最近未成功${detail}` };
-        }
+        if (running.has(depId) || st.pendingDueAt != null) return wait;
+        if (st.lastStatus !== 'ok') return { status: 'blocked', reason: `依赖任务 ${depId} 最近未成功` };
         continue;
       }
-      const rangeStart = Number.isFinite(prevDue)
-        ? prevDue
-        : scheduledAt - MAX_LOOKBACK_MS - 1;
-      let depDue = null;
-      try {
-        depDue = latestDueAt(depJob.schedule, rangeStart, scheduledAt);
-      } catch {
-        depDue = null;
+      const due = latestDueAt(dep.schedule, previous, scheduledAt);
+      if (due !== null) {
+        if (st.pendingDueAt === due || (st.lastDueAt != null && st.lastDueAt < due)) return wait;
+        // 手动运行只更新 lastStatus，不能为计划批次背书。历史用于跨批次补跑。
+        const status = st.lastScheduledAt === due ? st.lastAutoStatus : undefined;
+        if (status === 'running') return wait;
+        const recorded = status ?? store.history.findLast((item) =>
+          item.jobId === depId && !item.manual && item.scheduledAt === due)?.status;
+        if (recorded === 'ok') continue;
       }
-      const matched =
-        depState.lastStatus === 'ok' &&
-        (depDue !== null
-          ? Number(depState.lastScheduledAt) >= depDue
-          : !Number.isFinite(prevDue) || Number(depState.lastFinishedAt) > prevDue);
-      if (matched) continue;
-      const depPending =
-        depState.lastDueAt !== undefined &&
-        depState.lastDueAt !== null &&
-        latestDueAt(depJob.schedule, depState.lastDueAt, scheduledAt) !== null;
-      if (depPending) return { status: 'wait', reason: `依赖任务 ${depId} 待执行` };
-      const detail =
-        depState.lastStatus === 'error' && depState.lastError
-          ? `（${depState.lastError}）`
-          : '';
-      return { status: 'blocked', reason: `依赖任务 ${depId} 本轮尚未成功${detail}` };
+      return { status: 'blocked', reason: `依赖任务 ${depId} 本轮尚未成功` };
     }
     return { status: 'ok' };
   }
@@ -144,6 +148,7 @@ export function createCronScheduler({
   function handleSkipped(job, due, at, reason) {
     store.patchJobState(job.id, {
       lastDueAt: due,
+      pendingDueAt: undefined,
       lastSkippedAt: at,
       lastSkippedDueAt: due,
     });
@@ -164,6 +169,8 @@ export function createCronScheduler({
     const finishedAt = now();
     store.patchJobState(job.id, {
       lastDueAt: due,
+      pendingDueAt: undefined,
+      lastAutoStatus: 'blocked',
       lastScheduledAt: due,
       lastRunAt: at,
       lastFinishedAt: finishedAt,
@@ -190,7 +197,11 @@ export function createCronScheduler({
       lastRunAt: startedAt,
       lastStatus: 'running',
       lastError: undefined,
-      ...(manual ? {} : { lastScheduledAt: scheduledAt ?? startedAt }),
+      // 接管等待批次和标记 running 必须在同一次原子写入中完成。
+      ...(manual ? {} : {
+        lastDueAt: scheduledAt, lastScheduledAt: scheduledAt,
+        pendingDueAt: undefined, lastAutoStatus: 'running',
+      }),
     });
     log.info('定时任务开始', {
       profile,
@@ -224,6 +235,7 @@ export function createCronScheduler({
       const finishedAt = now();
       store.patchJobState(job.id, {
         lastStatus: 'ok',
+        ...(manual ? {} : { lastAutoStatus: 'ok' }),
         lastFinishedAt: finishedAt,
         lastError: undefined,
       });
@@ -247,6 +259,7 @@ export function createCronScheduler({
       const finishedAt = now();
       store.patchJobState(job.id, {
         lastStatus: 'error',
+        ...(manual ? {} : { lastAutoStatus: 'error' }),
         lastFinishedAt: finishedAt,
         lastError: message.slice(0, 500),
       });
@@ -266,6 +279,9 @@ export function createCronScheduler({
   }
 
   function trigger(job, meta = {}) {
+    if (meta.manual && store.getJobState(job.id).pendingDueAt != null) {
+      throw new Error(`定时任务 ${job.id} 正在等待执行`);
+    }
     if (running.has(job.id)) {
       throw new Error(`定时任务 ${job.id} 正在运行`);
     }
@@ -290,49 +306,18 @@ export function createCronScheduler({
   }
 
   function tick(at = now()) {
-    const { jobs } = store.readJobs(log);
+    const jobs = listJobs();
     for (const job of jobs) {
-      if (pending.has(job.id)) {
-        if (!job.enabled) {
-          pending.delete(job.id);
-          continue;
-        }
-        if (running.has(job.id)) continue;
-        const p = pending.get(job.id);
-        const deps = checkDependencies(job, jobs, {
-          scheduledAt: p.due,
-          prevDue: p.prevDue,
-          manual: false,
-        });
-        if (deps.status === 'wait') continue;
-        pending.delete(job.id);
-        if (deps.status === 'blocked') {
-          trackBackground(handleBlocked(job, p, deps.reason));
-          continue;
-        }
-        if (running.size >= maxConcurrent) {
-          pending.set(job.id, p);
-          log.warn('定时任务并发已满，依赖已就绪的任务等待下一轮', {
-            profile,
-            job: job.id,
-            maxConcurrent,
-          });
-          continue;
-        }
-        const catchUp = at - p.due > MAX_CATCHUP_LAG_MS;
-        triggerFromTick(job, { scheduledAt: p.due, catchUp });
-        continue;
-      }
       if (running.has(job.id)) continue;
       const st = store.getJobState(job.id);
-      if (st.lastDueAt === undefined || st.lastDueAt === null) {
+      if (st.lastDueAt == null) {
         store.patchJobState(job.id, { lastDueAt: at });
         continue;
       }
-      const due = latestDueAt(job.schedule, st.lastDueAt, at);
+      const due = st.pendingDueAt ?? latestDueAt(job.schedule, st.lastDueAt, at);
       if (due === null) continue;
       if (!job.enabled) {
-        store.patchJobState(job.id, { lastDueAt: due });
+        store.patchJobState(job.id, { lastDueAt: due, pendingDueAt: undefined });
         continue;
       }
       const misfire = misfireDecision(job, due, at);
@@ -340,28 +325,18 @@ export function createCronScheduler({
         handleSkipped(job, due, at, misfire.reason);
         continue;
       }
-      if (running.size >= maxConcurrent) {
-        log.warn('定时任务并发已满，本轮跳过', { profile, job: job.id, maxConcurrent });
-        continue;
-      }
-      const deps = checkDependencies(job, jobs, {
-        scheduledAt: due,
-        prevDue: st.lastDueAt,
-        manual: false,
-      });
-      if (deps.status === 'wait') {
-        store.patchJobState(job.id, { lastDueAt: due });
-        pending.set(job.id, { due, prevDue: st.lastDueAt, at });
-        log.info('定时任务等待依赖', { profile, job: job.id, reason: deps.reason });
-        continue;
-      }
-      store.patchJobState(job.id, { lastDueAt: due });
+      const deps = checkDependencies(job, jobs, { scheduledAt: due });
       if (deps.status === 'blocked') {
         trackBackground(handleBlocked(job, { due, at }, deps.reason));
         continue;
       }
-      const catchUp = at - due > MAX_CATCHUP_LAG_MS;
-      triggerFromTick(job, { scheduledAt: due, catchUp });
+      if (deps.status === 'wait' || isAtCapacity()) {
+        if (st.pendingDueAt == null) {
+          store.patchJobState(job.id, { lastDueAt: due, pendingDueAt: due });
+        }
+        continue;
+      }
+      triggerFromTick(job, { scheduledAt: due, catchUp: at - due > MAX_CATCHUP_LAG_MS });
     }
   }
 
@@ -379,8 +354,8 @@ export function createCronScheduler({
   function setEnabled(id, enabled) {
     const job = store.setJobEnabled(id, enabled);
     if (!job) return null;
-    if (job.enabled) store.patchJobState(id, { lastDueAt: now() });
-    else pending.delete(id);
+    if (job.enabled && store.getJobState(id).pendingDueAt == null) store.patchJobState(id, { lastDueAt: now() });
+    if (!job.enabled) store.patchJobState(id, { pendingDueAt: undefined });
     return job;
   }
 

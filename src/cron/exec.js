@@ -52,6 +52,7 @@ export function runExecJob(job, { workspace, profile }) {
       timedOut = true;
       killProcessGroup(child, 'SIGTERM');
       killTimer = setTimeout(() => {
+        killTimer = null;
         killProcessGroup(child, 'SIGKILL');
       }, 2000);
       killTimer.unref?.();
@@ -76,7 +77,11 @@ export function runExecJob(job, { workspace, profile }) {
     });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
+      if (killTimer) {
+        // 父进程已退出不代表整组退出：重定向过 stdio 的后代不会阻止 close。
+        clearTimeout(killTimer);
+        killProcessGroup(child, 'SIGKILL');
+      }
       const stdout = stdoutChunks.join('').trim();
       const stderr = stderrChunks.join('').trim();
       if (timedOut) {
