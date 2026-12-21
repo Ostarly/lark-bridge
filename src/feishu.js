@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const MAX_OUTPUT = 4 * 1024 * 1024;
 export const DOC_CONTENT_LIMIT = 20_000;
@@ -92,19 +94,61 @@ export function runLarkCli(cliPath, args, { timeoutMs = 60_000, signal } = {}) {
   });
 }
 
-function larkError(res) {
-  if (res.error) return res.error;
-  if (res.json && res.json.ok === false) {
-    return res.json.error?.message || 'lark-cli 返回失败';
+function parseJsonText(text) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf('{');
+    if (start >= 0) {
+      try {
+        return JSON.parse(trimmed.slice(start));
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
   }
-  if (res.code !== 0) {
-    const tail = (res.stderr || res.stdout || '').trim().split('\n').pop() || `exit ${res.code}`;
-    return tail.slice(0, 300);
+}
+
+function errorFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  if (typeof payload.error === 'string' && payload.error) return payload.error;
+  if (payload.error && typeof payload.error === 'object') {
+    if (typeof payload.error.message === 'string' && payload.error.message) {
+      return payload.error.message;
+    }
+    if (Array.isArray(payload.error.missing_scopes) && payload.error.missing_scopes.length) {
+      return `缺少飞书权限 scope：${payload.error.missing_scopes.join('、')}`;
+    }
+  }
+  if (payload.ok === false && typeof payload.message === 'string' && payload.message) {
+    return payload.message;
   }
   return null;
 }
 
-/** 从文本里解析飞书云文档链接（docx/docs/wiki/sheets/base/file/slides/...）。 */
+function larkError(res) {
+  if (res.error) return res.error;
+  if (res.json && res.json.ok === false) {
+    return errorFromPayload(res.json) || 'lark-cli 返回失败';
+  }
+  if (res.code !== 0) {
+    const parsed = parseJsonText(res.stderr) ?? parseJsonText(res.stdout);
+    const message = errorFromPayload(parsed);
+    if (message) return message;
+    const lines = String(res.stderr || res.stdout || '')
+      .trim()
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line && line !== '}' && line !== ']');
+    return (lines.at(-1) || `exit ${res.code}`).slice(0, 300);
+  }
+  return null;
+}
+
+/** 从文本里解析飞书云文档链接（docx/doc/docs/wiki/sheets/base/file/slides/...）。 */
 export function parseFeishuDocUrl(input) {
   const text = String(input ?? '').trim();
   if (!text) return null;
@@ -116,7 +160,7 @@ export function parseFeishuDocUrl(input) {
   }
   if (!/(^|\.)(feishu\.cn|larksuite\.com)$/i.test(url.hostname)) return null;
   const m = url.pathname.match(
-    /\/(docx|docs|wiki|sheets|base|file|slides|mindnotes|minutes)\/([A-Za-z0-9_-]+)/,
+    /\/(docx|doc|docs|wiki|sheets|base|file|slides|mindnotes|minutes)\/([A-Za-z0-9_-]+)/,
   );
   if (!m) return null;
   return { url: url.toString(), type: m[1], token: m[2] };
@@ -194,13 +238,54 @@ export async function checkDocSharedWithGroup({ cliPath, url, chatId, log }) {
   return { shared: false, reason: '未发现群协作者或公开链接分享', errors };
 }
 
-/** 以本人 user 身份读取云文档正文（markdown 形态）。 */
-export async function fetchDocContent({ cliPath, url, maxChars = DOC_CONTENT_LIMIT, log }) {
-  const res = await runLarkCli(cliPath, [
+const DOC_KINDS = {
+  docx: 'docx',
+  doc: 'doc',
+  docs: 'doc',
+  wiki: 'wiki',
+  sheet: 'sheet',
+  sheets: 'sheet',
+  base: 'bitable',
+  bitable: 'bitable',
+  slides: 'slides',
+  mindnote: 'mindnote',
+  mindnotes: 'mindnote',
+  minutes: 'minutes',
+  file: 'file',
+};
+
+function canonicalDocKind(type) {
+  return DOC_KINDS[String(type ?? '').toLowerCase()] || '';
+}
+
+function safeUrl(url) {
+  try {
+    return new URL(url);
+  } catch {
+    return null;
+  }
+}
+
+function canonicalUrl(inputUrl, typePath, token) {
+  const u = safeUrl(inputUrl);
+  return u ? `${u.protocol}//${u.host}/${typePath}/${token}` : token;
+}
+
+function cliData(res) {
+  return res.json?.data ?? res.json ?? {};
+}
+
+function asList(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+async function readDocx({ cliPath, url, kind, token, runCli }) {
+  const docRef = canonicalUrl(url, kind === 'doc' ? 'doc' : 'docx', token);
+  const res = await runCli(cliPath, [
     'docs',
     '+fetch',
     '--doc',
-    url,
+    docRef,
     '--as',
     'user',
     '--doc-format',
@@ -209,12 +294,427 @@ export async function fetchDocContent({ cliPath, url, maxChars = DOC_CONTENT_LIM
     'full',
   ]);
   const err = larkError(res);
-  if (err) {
-    log?.warn('读取文档失败', { url, error: err });
-    return { ok: false, error: err };
+  if (err) return { ok: false, error: err };
+  const content = res.json?.data?.document?.content ?? res.json?.data?.content ?? res.stdout ?? '';
+  return {
+    ok: true,
+    content: typeof content === 'string' ? content : JSON.stringify(content, null, 2),
+  };
+}
+
+async function readSheet({ cliPath, url, token, runCli }) {
+  const locator = token ? ['--spreadsheet-token', token] : ['--url', url];
+  const infoRes = await runCli(cliPath, [
+    'sheets',
+    '+workbook-info',
+    ...locator,
+    '--as',
+    'user',
+    '--json',
+  ]);
+  const infoErr = larkError(infoRes);
+  if (infoErr) return { ok: false, error: infoErr };
+  const info = cliData(infoRes);
+  const allSheets = asList(info.sheets).filter((sheet) => sheet && sheet.sheet_id);
+  let sheets = allSheets.filter(
+    (sheet) => !sheet.resource_type || sheet.resource_type === 'sheet',
+  );
+  if (!sheets.length) sheets = allSheets;
+  if (!sheets.length) return { ok: false, error: '表格没有可读取的子表' };
+
+  const u = safeUrl(url);
+  const wantedSheet = u?.searchParams.get('sheet') || u?.searchParams.get('sheetId') || '';
+  const wantedRange = u?.searchParams.get('range') || '';
+  let selected = sheets;
+  if (wantedSheet) {
+    const hit = sheets.find(
+      (sheet) => sheet.sheet_id === wantedSheet || sheet.sheet_name === wantedSheet,
+    );
+    if (hit) {
+      selected = [hit];
+    } else {
+      selected = sheets.filter((sheet) => !sheet.is_hidden);
+    }
+  } else {
+    selected = sheets.filter((sheet) => !sheet.is_hidden);
+    if (!selected.length) selected = sheets;
   }
-  const content = res.json?.data?.document?.content ?? res.stdout;
-  return { ok: true, content: truncate(content, maxChars) };
+
+  const parts = [];
+  for (const sheet of selected) {
+    const args = [
+      'sheets',
+      '+csv-get',
+      ...locator,
+      '--sheet-id',
+      sheet.sheet_id,
+      '--as',
+      'user',
+      '--json',
+    ];
+    if (wantedRange && selected.length === 1) args.push('--range', wantedRange);
+    const res = await runCli(cliPath, args);
+    const err = larkError(res);
+    if (err) return { ok: false, error: err };
+    const data = cliData(res);
+    const csv = data.annotated_csv ?? data.csv ?? '';
+    const title = sheet.sheet_name || sheet.sheet_id;
+    const suffix = data.has_more ? '\n…（该子表内容过长，仅返回部分）' : '';
+    parts.push(`## ${title}\n${csv || '（空表）'}${suffix}`);
+  }
+  return { ok: true, content: parts.join('\n\n') };
+}
+
+function tableList(data) {
+  if (Array.isArray(data)) return data;
+  return asList(data.tables ?? data.items ?? data.data?.tables ?? data.data?.items);
+}
+
+async function readBase({ cliPath, url, token, runCli }) {
+  const listRes = await runCli(cliPath, [
+    'base',
+    '+table-list',
+    '--base-token',
+    token,
+    '--as',
+    'user',
+    '--json',
+  ]);
+  const listErr = larkError(listRes);
+  if (listErr) return { ok: false, error: listErr };
+  const tables = tableList(cliData(listRes)).filter((table) => table && (table.table_id || table.id));
+  if (!tables.length) return { ok: false, error: '多维表格没有可读取的数据表' };
+
+  const u = safeUrl(url);
+  const wantedTable = u?.searchParams.get('table') || '';
+  const viewId = u?.searchParams.get('view') || '';
+  let selected = tables;
+  if (wantedTable) {
+    const hit = tables.filter(
+      (table) =>
+        table.table_id === wantedTable ||
+        table.id === wantedTable ||
+        table.name === wantedTable ||
+        table.table_name === wantedTable,
+    );
+    if (hit.length) selected = hit;
+  }
+
+  const parts = [];
+  for (const table of selected) {
+    const tableId = table.table_id || table.id;
+    const args = [
+      'base',
+      '+record-list',
+      '--base-token',
+      token,
+      '--table-id',
+      tableId,
+      '--limit',
+      '200',
+      '--as',
+      'user',
+      '--json',
+    ];
+    if (viewId) args.push('--view-id', viewId);
+    const res = await runCli(cliPath, args);
+    const err = larkError(res);
+    if (err) return { ok: false, error: err };
+    const data = cliData(res);
+    const title = table.name || table.table_name || tableId;
+    parts.push(`## ${title}\n\`\`\`json\n${JSON.stringify(data, null, 2)}\n\`\`\``);
+  }
+  return { ok: true, content: parts.join('\n\n') };
+}
+
+async function readSlides({ cliPath, url, runCli }) {
+  const res = await runCli(cliPath, [
+    'slides',
+    '+xml-get',
+    '--presentation',
+    url,
+    '--as',
+    'user',
+    '--json',
+  ]);
+  const err = larkError(res);
+  if (err) return { ok: false, error: err };
+  const data = cliData(res);
+  const content =
+    data.xml_presentation?.content ??
+    data.xmlPresentation?.content ??
+    data.slide?.content ??
+    data.content ??
+    data.xml;
+  if (!content) return { ok: false, error: '演示文稿未返回内容' };
+  return {
+    ok: true,
+    content: typeof content === 'string' ? content : JSON.stringify(content, null, 2),
+  };
+}
+
+function richText(items) {
+  if (typeof items === 'string') return items;
+  if (!Array.isArray(items)) return '';
+  return items
+    .map((item) => {
+      if (typeof item === 'string') return item;
+      if (!item || typeof item !== 'object') return '';
+      return item.text?.content ?? item.content ?? item.text ?? '';
+    })
+    .join('');
+}
+
+function formatMindnote(data) {
+  const nodes = Array.isArray(data?.nodes)
+    ? data.nodes
+    : Array.isArray(data?.items)
+      ? data.items
+      : Array.isArray(data)
+        ? data
+        : null;
+  if (!nodes) return JSON.stringify(data, null, 2);
+  const idOf = (node) => node.node_id ?? node.nodeId ?? node.id;
+  const parentOf = (node) => node.parent_id ?? node.parentId;
+  const ids = new Set(nodes.map(idOf).filter(Boolean));
+  const children = new Map();
+  const roots = [];
+  for (const node of nodes) {
+    const parent = parentOf(node);
+    if (parent && ids.has(parent) && parent !== idOf(node)) {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  if (!roots.length) roots.push(...nodes);
+  const lines = [];
+  const seen = new Set();
+  const visit = (node, depth) => {
+    const id = idOf(node);
+    if (id && seen.has(id)) return;
+    if (id) seen.add(id);
+    const text = richText(node.texts);
+    const notes = richText(node.notes);
+    if (text || notes) {
+      lines.push(`${'  '.repeat(depth)}- ${text}${notes ? `（备注：${notes}）` : ''}`);
+    }
+    for (const child of children.get(id) ?? []) visit(child, depth + 1);
+  };
+  for (const node of roots) visit(node, 0);
+  for (const node of nodes) if (!seen.has(idOf(node))) visit(node, 0);
+  return lines.length ? lines.join('\n') : JSON.stringify(data, null, 2);
+}
+
+async function readMindnote({ cliPath, token, runCli }) {
+  const res = await runCli(cliPath, [
+    'mindnotes',
+    'nodes',
+    'list',
+    '--mindnote-id',
+    token,
+    '--as',
+    'user',
+    '--json',
+  ]);
+  const err = larkError(res);
+  if (err) return { ok: false, error: err };
+  return { ok: true, content: formatMindnote(cliData(res)) };
+}
+
+async function readMinutes({ cliPath, token, runCli }) {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-bridge-minutes-'));
+  try {
+    const res = await runCli(cliPath, [
+      'minutes',
+      '+detail',
+      '--minute-tokens',
+      token,
+      '--summary',
+      '--todo',
+      '--chapter',
+      '--keyword',
+      '--transcript',
+      '--output-dir',
+      dir,
+      '--overwrite',
+      '--as',
+      'user',
+      '--json',
+    ]);
+    const err = larkError(res);
+    if (err) return { ok: false, error: err };
+    const data = cliData(res);
+    const minutes = Array.isArray(data.minutes) ? data.minutes : [data];
+    const parts = [];
+    for (const minute of minutes) {
+      if (!minute || typeof minute !== 'object') continue;
+      const artifacts = minute.artifacts ?? minute;
+      const lines = [`# ${minute.title || token}`];
+      for (const [key, label] of [
+        ['summary', '总结'],
+        ['chapters', '章节'],
+        ['todos', '待办'],
+        ['keywords', '关键词'],
+      ]) {
+        const value = artifacts[key];
+        if (value === undefined || value === null || value === '') continue;
+        const text =
+          typeof value === 'string'
+            ? value
+            : Array.isArray(value) && key === 'keywords'
+              ? value.join('、')
+              : JSON.stringify(value, null, 2);
+        lines.push(`## ${label}\n${text}`);
+      }
+      const transcriptFile = artifacts.transcript_file;
+      if (transcriptFile) {
+        try {
+          lines.push(`## 逐字稿\n${readFileSync(transcriptFile, 'utf8')}`);
+        } catch {
+          // 逐字稿文件缺失时保留其它产物
+        }
+      } else if (typeof artifacts.transcript === 'string' && artifacts.transcript) {
+        lines.push(`## 逐字稿\n${artifacts.transcript}`);
+      }
+      parts.push(lines.join('\n\n'));
+    }
+    return { ok: true, content: parts.join('\n\n---\n\n') || JSON.stringify(data, null, 2) };
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
+async function readFileDoc({ cliPath, url, runCli }) {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-bridge-file-'));
+  try {
+    const listRes = await runCli(cliPath, [
+      'drive',
+      '+preview',
+      '--url',
+      url,
+      '--list-only',
+      '--as',
+      'user',
+      '--json',
+    ]);
+    const listErr = larkError(listRes);
+    if (listErr) return { ok: false, error: listErr };
+    const listData = cliData(listRes);
+    const candidates = asList(listData.candidates);
+    const chosen =
+      candidates.find((c) => c?.downloadable && c.type === 'text') ||
+      candidates.find((c) => c?.downloadable && c.type === 'html') ||
+      candidates.find((c) => c?.downloadable && c.type === 'source_file');
+    if (!chosen) {
+      const available = candidates.map((c) => `${c.type || '?'}:${c.status || '?'}`).join('、');
+      return { ok: false, error: `该文件没有可用文本预览${available ? `（候选：${available}）` : ''}` };
+    }
+    const outPath = join(dir, 'preview');
+    const res = await runCli(cliPath, [
+      'drive',
+      '+preview',
+      '--url',
+      url,
+      '--type',
+      chosen.type,
+      '--output',
+      outPath,
+      '--if-exists',
+      'overwrite',
+      '--as',
+      'user',
+      '--json',
+    ]);
+    const err = larkError(res);
+    if (err) return { ok: false, error: err };
+    const data = cliData(res);
+    const actualPath = data.output_path || data.outputPath || outPath;
+    let content;
+    try {
+      content = readFileSync(actualPath, 'utf8');
+    } catch {
+      content = JSON.stringify(data, null, 2);
+    }
+    if (content.includes('\u0000')) {
+      return { ok: false, error: '该文件是二进制格式，无法按文本读取' };
+    }
+    return { ok: true, content };
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
+/** 以本人 user 身份读取飞书云文档正文；按链接 / 知识库底层类型分流。 */
+export async function fetchDocContent({
+  cliPath,
+  url,
+  maxChars = DOC_CONTENT_LIMIT,
+  log,
+  runCli = runLarkCli,
+}) {
+  const fail = (error) => {
+    log?.warn('读取文档失败', { url, error });
+    return { ok: false, error };
+  };
+  const doc = parseFeishuDocUrl(url);
+  if (!doc) return fail('不是有效的飞书文档链接');
+  let kind = canonicalDocKind(doc.type);
+  let token = doc.token;
+  const originalUrl = doc.url;
+
+  if (kind === 'wiki') {
+    const res = await runCli(cliPath, [
+      'wiki',
+      '+node-get',
+      '--node-token',
+      originalUrl,
+      '--as',
+      'user',
+      '--json',
+    ]);
+    const err = larkError(res);
+    if (err) return fail(err);
+    const raw = cliData(res);
+    const node = raw.node ?? raw;
+    const objType = node.obj_type ?? node.objType;
+    const objToken = node.obj_token ?? node.objToken;
+    kind = canonicalDocKind(objType);
+    if (!kind || !objToken) {
+      return fail(`知识库节点未返回可读取的文档类型：${objType || '未知'}`);
+    }
+    token = objToken;
+  }
+
+  let result;
+  if (kind === 'docx' || kind === 'doc') {
+    result = await readDocx({ cliPath, url: originalUrl, kind, token, runCli });
+  } else if (kind === 'sheet') {
+    result = await readSheet({ cliPath, url: originalUrl, token, runCli });
+  } else if (kind === 'bitable') {
+    result = await readBase({ cliPath, url: originalUrl, token, runCli });
+  } else if (kind === 'slides') {
+    result = await readSlides({ cliPath, url: originalUrl, runCli });
+  } else if (kind === 'mindnote') {
+    result = await readMindnote({ cliPath, token, runCli });
+  } else if (kind === 'minutes') {
+    result = await readMinutes({ cliPath, token, runCli });
+  } else if (kind === 'file') {
+    result = await readFileDoc({ cliPath, url: originalUrl, runCli });
+  } else {
+    result = { ok: false, error: `暂不支持的飞书文档类型：${doc.type}` };
+  }
+  if (!result.ok) return fail(result.error);
+  return { ok: true, content: truncate(result.content, maxChars) };
 }
 
 function formatSearchResult(data) {
