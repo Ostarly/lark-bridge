@@ -120,11 +120,13 @@ export function createClaudeTranslator() {
       for (const part of parts) {
         for (const key of Object.keys(totals)) totals[key] += part[key];
       }
-      const hasUsage = evt.usage && Object.keys(evt.usage).some((key) => key.endsWith('_tokens'));
-      const usage = hasUsage ? usageFrom(evt.usage) : totals;
-      const incomplete = parts.length
-        ? Object.keys(totals).some((key) => totals[key] !== usage[key])
-        : !hasUsage;
+      const hasModelUsage = parts.length > 0 && Object.keys(totals).some((key) => totals[key] > 0);
+      const hasUsage = Boolean(
+        evt.usage && Object.keys(evt.usage).some((key) => key.endsWith('_tokens')),
+      );
+      // Claude Code 的 usage 与 modelUsage 口径并不总是一致；有按模型明细时以明细为准计费。
+      const usage = hasModelUsage ? totals : hasUsage ? usageFrom(evt.usage) : usageFrom();
+      const incomplete = !hasModelUsage && !hasUsage;
       out.push({ type: 'status', phase: 'step_end', usage, modelUsage, model: actualModel, incomplete });
       // Claude Code 的 total_cost_usd 对非 Anthropic 模型会按 Opus 档兜底计价；
       // 费用统一改用 Magpie /v1/models 单价 × token usage（与 DSH 同一口径）。
