@@ -124,10 +124,8 @@ test('同一会话使用模型按钮切换，执行参数与费用同时切换',
 });
 
 
-test('缺用量或明细不完整时不把费用误报成零或部分金额', () => {
-  for (const extra of [{}, { usage: {} }, {
-    usage: { input_tokens: 200 }, modelUsage: { 'gateway/b': { inputTokens: 100 } },
-  }]) {
+test('usage 与 modelUsage 不一致时以 modelUsage 计费，两者都缺失才显示暂不可用', () => {
+  for (const extra of [{}, { usage: {} }]) {
     const state = createRunState({ model: 'gateway/a', pricing: rates['gateway/a'] });
     state.priceForModel = lookup;
     for (const event of createClaudeTranslator()({ type: 'result', result: 'OK', ...extra })) {
@@ -136,6 +134,20 @@ test('缺用量或明细不完整时不把费用误报成零或部分金额', ()
     assert.equal(buildTaskResult({ state }).usage.costUsd, null);
     assert.match(JSON.stringify(renderCard(state)), /暂不可用/);
   }
+  // 当前 Claude Code 会返回两套不完全相等的 token 统计；以按模型明细为准。
+  const state = createRunState({ model: 'gateway/a', pricing: rates['gateway/a'] });
+  state.priceForModel = lookup;
+  for (const event of createClaudeTranslator()({
+    type: 'result', result: 'OK',
+    usage: { input_tokens: 200, output_tokens: 50 },
+    modelUsage: { 'gateway/b': { inputTokens: 100, outputTokens: 20 } },
+  })) {
+    applyDshEvent(state, event);
+  }
+  assert.equal(buildTaskResult({ state }).usage.tokens.inputTokens, 100);
+  assert.equal(buildTaskResult({ state }).usage.tokens.outputTokens, 20);
+  assert.equal(prices.formatUsd(buildTaskResult({ state }).usage.costUsd), '$0.000380');
+  assert.match(JSON.stringify(renderCard(state)), /\$0\.000380/);
 });
 
 test('仅有明细或仅有实际模型和汇总用量时按实际模型计费', () => {
