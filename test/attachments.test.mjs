@@ -79,6 +79,7 @@ test('guard /attachment：本人可发图片/文件与说明，访客被拒，�
     const ownerRun = {
       role: 'owner',
       chatId: 'oc_test',
+      chatType: 'p2p',
       sendOpts: { replyTo: 'om_trigger', replyInThread: true },
       cwd: dir,
       scope: 'oc_test',
@@ -140,6 +141,68 @@ test('guard /attachment：本人可发图片/文件与说明，访客被拒，�
     });
     assert.equal(tooMany.ok, false);
     assert.ok(tooMany.error.includes('最多发送 10 个'));
+  } finally {
+    await guard.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('guard /attachment：本人在群聊发文件需先授权，本轮允许后不再弹卡', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-att-'));
+  const channel = new FakeChannel();
+  const approvals = new ApprovalManager({
+    channel,
+    getOwnerId: () => 'ou_owner',
+    timeoutMs: 2000,
+  });
+  const guard = await startGuardServer({
+    approvals,
+    config: { larkCli: '/bin/true', attachments: { maxOutboundMb: 50, maxPerMessage: 10 } },
+    channel,
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+  });
+  try {
+    const file = join(dir, 'group-report.txt');
+    writeFileSync(file, 'report');
+    approvals.registerRun('group-token', {
+      role: 'owner',
+      chatId: 'oc_group',
+      chatType: 'group',
+      groupName: '测试群',
+      sendOpts: { replyInThread: true },
+      cwd: dir,
+      scope: 'oc_group',
+      guest: { openId: 'ou_owner', name: '本人' },
+      roundAllowed: new Set(),
+      onPendingChange: () => {},
+    });
+
+    const first = post(guard.url, '/attachment', {
+      token: 'group-token',
+      files: [file],
+      caption: '群文件说明',
+    });
+    const cardMsg = await channel.nextSend();
+    const content = cardMsg.input.card.body.elements[0].content;
+    assert.ok(content.includes('发起人'));
+    assert.ok(content.includes('在群内发送文件'));
+    assert.ok(content.includes('group-report.txt'));
+    assert.equal(channel.sent.length, 1);
+    const id = approvalIdFromCard(cardMsg.input.card);
+    assert.ok(id);
+    assert.equal(approvals.decide(id, 'round', 'ou_owner').ok, true);
+    const firstRes = await first;
+    assert.equal(firstRes.ok, true);
+    assert.equal(firstRes.sent.length, 2);
+    assert.equal(channel.sent.length, 3);
+
+    const second = await post(guard.url, '/attachment', {
+      token: 'group-token',
+      files: [file],
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.sent.length, 1);
+    assert.equal(channel.sent.length, 4);
   } finally {
     await guard.close();
     rmSync(dir, { recursive: true, force: true });

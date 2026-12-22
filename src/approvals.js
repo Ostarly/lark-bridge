@@ -25,11 +25,12 @@ function approvalCard({ id, run, title, detail, status, timeoutSec }) {
     'denied-round': { template: 'red', icon: 'close_outlined', color: 'red', text: '❌ 已拒绝（本轮）' },
     timeout: { template: 'grey', icon: 'time_outlined', color: 'grey', text: '⌛ 已超时' },
   }[status];
+  const requester = run.role === 'owner' ? '发起人' : '访客';
   const elements = [
     {
       tag: 'markdown',
       content: [
-        `**访客**：${run.guest.name || '未知'}（${maskId(run.guest.openId)}）`,
+        `**${requester}**：${run.guest?.name || '未知'}（${maskId(run.guest?.openId)}）`,
         `**群聊**：${run.groupName || run.chatId}`,
         `**请求**：${truncate(run.requestText, 200)}`,
         `**操作**：${title}`,
@@ -48,7 +49,7 @@ function approvalCard({ id, run, title, detail, status, timeoutSec }) {
     elements.push({
       tag: 'markdown',
       text_size: 'notation',
-      content: '允许本次 / 拒绝本次只作用于这一次；本轮都允许按访问类型（文件读取 / 飞书文档 / 消息搜索）分别生效；本轮拒绝会拒绝本轮后续所有访问请求，不再弹卡。',
+      content: '允许本次 / 拒绝本次只作用于这一次；本轮都允许按访问类型（文件读取 / 飞书文档 / 消息搜索 / 群内发文件）分别生效；本轮拒绝会拒绝本轮后续所有访问请求，不再弹卡。',
     });
     elements.push({
       tag: 'button',
@@ -147,10 +148,10 @@ export class ApprovalManager {
     }
   }
 
-  async request({ token, kind, title, detail }) {
+  async request({ token, kind, title, detail, force = false }) {
     const run = this.runs.get(token);
     if (!run) return 'deny';
-    if (run.role === 'owner') return 'once';
+    if (run.role === 'owner' && !force) return 'once';
     if (run.roundDenied) return 'deny';
     if (run.roundAllowed?.has(kind)) return 'round';
     const ownerId = this.getOwnerId();

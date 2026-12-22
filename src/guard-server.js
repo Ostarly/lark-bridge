@@ -189,6 +189,37 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
             errors.push(`文件不存在或无法读取：${item.input}`);
           }
         }
+        if (run.chatType === 'group' && prepared.length > 0 && !run.roundAllowed?.has('attachment')) {
+          const names = prepared.map((item) => basename(item.fullPath)).join('、');
+          const imageCount = prepared.filter((item) => item.kind === 'image').length;
+          const fileCount = prepared.filter((item) => item.kind === 'file').length;
+          const detail = truncate(
+            [
+              `图片 ${imageCount} 个，文件 ${fileCount} 个`,
+              names ? `附件：${names}` : '',
+              caption ? `说明：${caption}` : '',
+            ]
+              .filter(Boolean)
+              .join('；'),
+            500,
+          );
+          const decision = await approvals.request({
+            token: body.token,
+            kind: 'attachment',
+            title: '在群内发送文件',
+            detail,
+            force: true,
+          });
+          if (decision === 'deny') {
+            log.info('群内发送文件未授权', {
+              scope: run.scope,
+              images: imageCount,
+              files: fileCount,
+            });
+            sendJson(res, 200, { ok: false, error: '本人未授权在群内发送文件' });
+            return;
+          }
+        }
         const sent = [];
         if (caption && (prepared.length > 0 || items.length === 0)) {
           try {

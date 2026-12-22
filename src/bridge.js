@@ -94,6 +94,7 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
           '如需把生成的图片/文件发回当前聊天（群聊会发在当前话题），调用 send_attachment 工具（若可用），或在 shell 运行：',
           `  ${BRIDGE_CLI} send --image <绝对路径> --file <绝对路径> [--caption "说明"]`,
           '多个文件重复 --image/--file；路径必须为本机已存在文件。',
+          '在群聊中发图片/文件会先向本人私聊发授权卡，本人确认后才发送。',
           '</bridge_tools>',
           '',
         ]
