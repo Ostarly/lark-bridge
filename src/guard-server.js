@@ -74,6 +74,15 @@ function isOwnAttachmentRead(tool, input, run) {
   return isPathInside(run.attachmentDir, fullPath);
 }
 
+function isAutoApprovedGuest(run, config) {
+  if (run?.role !== 'guest') return false;
+  const openId = run.guest?.openId;
+  if (!openId) return false;
+  const rules = config?.guest?.autoApprove;
+  if (!Array.isArray(rules) || rules.length === 0) return false;
+  return rules.some((item) => item?.chatId === run.chatId && item?.openId === openId);
+}
+
 /** 访客在自己消息里发出的飞书文档链接：只读查看免本人授权。 */
 function isOwnDocLink(doc, run) {
   const text = String(run?.requestText || '');
@@ -299,6 +308,11 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
           sendJson(res, 200, { decision: 'deny', reason: `访客只读模式：不允许使用工具 ${tool}` });
           return;
         }
+        if (isAutoApprovedGuest(run, config)) {
+          log.info('访客免审放行', { tool, scope: run.scope });
+          sendJson(res, 200, { decision: 'allow' });
+          return;
+        }
         if (GUEST_AUTO_ALLOW.has(tool)) {
           sendJson(res, 200, { decision: 'allow' });
           return;
@@ -332,7 +346,7 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
           sendJson(res, 200, { ok: false, error: '不是有效的飞书文档链接（支持 docx/docs/wiki/sheets/base 等）' });
           return;
         }
-        if (run.role === 'guest' && !run.roundAllowed?.has('doc')) {
+        if (run.role === 'guest' && !run.roundAllowed?.has('doc') && !isAutoApprovedGuest(run, config)) {
           if (isOwnDocLink(doc, run)) {
             log.info('访客自己发送的文档链接，免授权读取', { url: doc.url, scope: run.scope });
           } else {
@@ -375,7 +389,7 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
           return;
         }
         const limit = Math.min(20, Math.max(1, Number.parseInt(String(body.limit ?? 10), 10) || 10));
-        if (run.role === 'guest' && !run.roundAllowed?.has('messages')) {
+        if (run.role === 'guest' && !run.roundAllowed?.has('messages') && !isAutoApprovedGuest(run, config)) {
           const decision = await approvals.request({
             token: body.token,
             kind: 'messages',
