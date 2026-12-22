@@ -1,4 +1,4 @@
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createLarkChannel } from '@larksuite/channel';
@@ -133,7 +133,12 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       },
       safety: { chatQueue: { enabled: false } },
       resolveSenderNames: true,
-      outbound: { streamThrottleMs: 400 },
+      outbound: {
+        streamThrottleMs: 400,
+        // 发送本地附件（guard /attachment）时必须配置；该端点已限定仅本人可用，
+        // 所以默认放行本人目录与临时目录，/etc、/proc、/sys、/dev 仍由库内置黑名单拦截。
+        allowedFileDirs: [homedir(), config.workspace, stateDir, tmpdir(), '/tmp', '/private/tmp'],
+      },
       handshakeTimeoutMs: 8_000,
       httpTimeoutMs: 30_000,
       respectProxyEnv: true,
