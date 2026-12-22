@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { prepareClaudeAgent } from './claude.js';
-import { prepareDshHome, resolveDsh, runDshTask } from './dsh.js';
+import { listDshModels, prepareDshHome, resolveDsh, runDshTask } from './dsh.js';
 
 /** 构造一个 agent runtime（DSH / Claude Code），由 profile 的 agent 配置决定。 */
 export function resolveAgentRuntime({ config, stateDir }) {
@@ -15,6 +15,8 @@ export function resolveAgentRuntime({ config, stateDir }) {
     provider: dsh.provider,
     model: dsh.model,
     modelLabel: `${dsh.provider}/${dsh.model}`,
+    supportsModelSwitch: true,
+    listModels: () => listDshModels(dsh),
     ownerPermissionLabel: config.permissionMode,
     guestCwd: null,
     cmdHint: join(dsh.installDir, 'lib', 'bin.js'),
@@ -32,6 +34,8 @@ export function legacyDshRuntime(dsh, config) {
     provider: dsh.provider,
     model: dsh.model,
     modelLabel: `${dsh.provider}/${dsh.model}`,
+    supportsModelSwitch: true,
+    listModels: () => listDshModels(dsh),
     ownerPermissionLabel: config?.permissionMode,
     guestCwd: null,
     cmdHint: join(dsh.installDir, 'lib', 'bin.js'),

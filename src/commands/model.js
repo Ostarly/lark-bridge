@@ -9,7 +9,10 @@ export async function handleModel(ctx, _arg, deps) {
     return true;
   }
   const saved = store.get(ctx.scope) ?? {};
-  const card = buildModelCard({ scope: ctx.scope, currentModel: saved.model || runtime.modelLabel });
+  const card = buildModelCard({
+    scope: ctx.scope,
+    currentModel: saved.model || runtime.model || runtime.modelLabel,
+  });
   await channel.send(ctx.chatId, { card }, ctx.sendOpts);
   return true;
 }

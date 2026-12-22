@@ -213,14 +213,15 @@ export function createBridge({
   function modelChoices() {
     const list = typeof runtime.listModels === 'function' ? runtime.listModels() : [];
     const out = list.map((item) => ({ model: item.model, label: item.label || item.model }));
-    if (runtime.modelLabel && runtime.modelLabel !== 'default' && !out.some((item) => item.model === runtime.modelLabel)) {
-      out.unshift({ model: runtime.modelLabel, label: runtime.modelLabel });
+    const fallback = runtime.model || runtime.modelLabel;
+    if (fallback && fallback !== 'default' && !out.some((item) => item.model === fallback)) {
+      out.unshift({ model: fallback, label: runtime.modelLabel || fallback });
     }
     return out;
   }
 
   function buildModelCard({ scope, currentModel, settled = false }) {
-    const current = currentModel || runtime.modelLabel;
+    const current = currentModel || runtime.model || runtime.modelLabel;
     if (settled) {
       return {
         schema: '2.0',
