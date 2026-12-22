@@ -89,10 +89,25 @@ test('loadConfig：attachments / notify 默认值与显式值', () => {
     assert.equal(cfg.attachments.maxPerMessage, 10);
     assert.equal(cfg.notify.groupOnFinish, 'all');
     assert.equal(cfg.guest.openAllGroups, true);
+    assert.deepEqual(cfg.guest.autoApprove, []);
 
     dir = withConfig({ guest: { openAllGroups: false } });
     dirs.push(dir);
     assert.equal(loadConfig(dir).guest.openAllGroups, false);
+
+    dir = withConfig({
+      guest: {
+        autoApprove: [
+          { chatId: 'oc_meta', openId: 'ou_cao', label: '曹博' },
+          { chatId: 'oc_meta' },
+          { openId: 'ou_cao' },
+        ],
+      },
+    });
+    dirs.push(dir);
+    assert.deepEqual(loadConfig(dir).guest.autoApprove, [
+      { chatId: 'oc_meta', openId: 'ou_cao', label: '曹博' },
+    ]);
   } finally {
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
     if (prevConfig !== undefined) process.env.LARK_DSH_BRIDGE_CONFIG = prevConfig;

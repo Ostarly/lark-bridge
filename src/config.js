@@ -55,12 +55,22 @@ export function loadConfig(stateDir) {
 
   const guestRaw = raw.guest && typeof raw.guest === 'object' ? raw.guest : {};
   const approvalTimeoutMs = Number(guestRaw.approvalTimeoutMs);
+  const autoApproveRaw = Array.isArray(guestRaw.autoApprove) ? guestRaw.autoApprove : [];
+  const autoApprove = autoApproveRaw
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => ({
+      chatId: typeof item.chatId === 'string' ? item.chatId.trim() : '',
+      openId: typeof item.openId === 'string' ? item.openId.trim() : '',
+      label: typeof item.label === 'string' ? item.label.trim() : '',
+    }))
+    .filter((item) => item.chatId && item.openId);
   const guest = {
     approvalTimeoutMs:
       Number.isFinite(approvalTimeoutMs) && approvalTimeoutMs > 0 ? approvalTimeoutMs : 120_000,
     // 默认所有群允许访客只读使用（新 profile 也默认开放）；显式设 false 时恢复逐群开关，
     // 单个群始终可用 /revoke group 加入不可读例外。
     openAllGroups: guestRaw.openAllGroups !== false,
+    autoApprove,
   };
 
   const attachmentsRaw = raw.attachments && typeof raw.attachments === 'object' ? raw.attachments : {};

@@ -300,6 +300,70 @@ test('guard server：访客工具白名单、逐次授权、本轮放行、文�
   }
 });
 
+test('guard server：guest.autoApprove 命中的访客在指定群免审，其它访客仍需授权', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-auto-approve-'));
+  const channel = new FakeChannel();
+  const approvals = new ApprovalManager({
+    channel,
+    getOwnerId: () => 'ou_owner',
+    timeoutMs: 2000,
+  });
+  const guard = await startGuardServer({
+    approvals,
+    config: {
+      larkCli: fakeLarkCli(dir),
+      guest: { autoApprove: [{ chatId: 'oc_meta', openId: 'ou_cao', label: '曹博' }] },
+    },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+  });
+  try {
+    approvals.registerRun(
+      'auto-token',
+      guestRun({ chatId: 'oc_meta', scope: 'oc_meta', guest: { openId: 'ou_cao', name: '曹博' } }),
+    );
+    approvals.registerRun(
+      'other-token',
+      guestRun({
+        chatId: 'oc_meta',
+        scope: 'oc_meta',
+        guest: { openId: 'ou_other', name: '其它访客' },
+      }),
+    );
+
+    assert.equal(
+      (await post(guard.url, '/guard', { token: 'auto-token', tool: 'read', input: { path: '/tmp/a' } }))
+        .decision,
+      'allow',
+    );
+    const doc = await post(guard.url, '/feishu/doc', {
+      token: 'auto-token',
+      url: 'https://presence.feishu.cn/docx/anytoken',
+    });
+    assert.equal(doc.ok, true);
+    const msgs = await post(guard.url, '/feishu/messages', { token: 'auto-token', query: 'meta' });
+    assert.equal(msgs.ok, true);
+    assert.equal(
+      (await post(guard.url, '/guard', { token: 'auto-token', tool: 'bash', input: {} })).decision,
+      'deny',
+    );
+    assert.equal(channel.sent.length, 0);
+
+    const req = post(guard.url, '/guard', {
+      token: 'other-token',
+      tool: 'read',
+      input: { path: '/tmp/a' },
+    });
+    const msg = await channel.nextSend();
+    const id = approvalIdFromCard(msg.input.card);
+    assert.ok(id);
+    assert.equal(approvals.decide(id, 'deny', 'ou_owner').ok, true);
+    assert.equal((await req).decision, 'deny');
+  } finally {
+    await guard.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('ApprovalManager：拒绝本次 / 本轮拒绝；本轮拒绝后不再弹卡', async () => {
   const channel = new FakeChannel();
   const approvals = new ApprovalManager({ channel, getOwnerId: () => 'ou_owner', timeoutMs: 2000 });
