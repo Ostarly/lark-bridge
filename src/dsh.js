@@ -1,12 +1,165 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_PROVIDER = 'magpie';
 export const DEFAULT_MODEL = 'nag-lumosolo/deepseek-flash';
+
+function parseYamlScalar(raw) {
+  const value = String(raw ?? '').trim();
+  if (!value) return '';
+  if (value.startsWith('"')) {
+    let end = -1;
+    for (let i = 1; i < value.length; i += 1) {
+      if (value[i] === '"' && value[i - 1] !== '\\') {
+        end = i;
+        break;
+      }
+    }
+    if (end > 0) {
+      const quoted = value.slice(0, end + 1);
+      try {
+        return JSON.parse(quoted);
+      } catch {
+        return quoted.slice(1, -1);
+      }
+    }
+  }
+  if (value.startsWith("'")) {
+    let end = -1;
+    for (let i = 1; i < value.length; i += 1) {
+      if (value[i] === "'") {
+        if (value[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        end = i;
+        break;
+      }
+    }
+    if (end > 0) return value.slice(1, end).replace(/''/g, "'");
+  }
+  return value.replace(/\s+#.*$/, '').trim();
+}
+
+/**
+ * 读取 DSH settings.yaml 中某个 provider 的模型列表（只识别 block 形式的 id/name）。
+ * 最多用来给 /model 提供可选项；解析失败返回空数组，不阻塞主流程。
+ */
+export function parseProviderModels(settingsText, provider) {
+  const lines = String(settingsText ?? '').split('\n');
+  let providersIndent = -1;
+  let providerIndent = -1;
+  let providerStart = -1;
+  let providerEnd = lines.length;
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    if (!raw.trim() || raw.trim().startsWith('#')) continue;
+    const indent = raw.length - raw.trimStart().length;
+    if (providersIndent < 0) {
+      if (/^\s*providers:\s*(?:#.*)?$/.test(raw)) providersIndent = indent;
+      continue;
+    }
+    if (providerStart < 0) {
+      if (indent <= providersIndent) break;
+      const m = /^(\s*)([A-Za-z0-9_.-]+):\s*(?:#.*)?$/.exec(raw);
+      if (m && m[2] === provider) {
+        providerStart = i;
+        providerIndent = m[1].length;
+      }
+      continue;
+    }
+    if (indent <= providerIndent) {
+      providerEnd = i;
+      break;
+    }
+  }
+  if (providerStart < 0) return [];
+
+  let modelsIndent = -1;
+  let itemIndent = -1;
+  const items = [];
+  let current = null;
+  const pushCurrent = () => {
+    if (current?.id) items.push(current);
+    current = null;
+  };
+  for (let i = providerStart + 1; i < providerEnd; i += 1) {
+    const raw = lines[i];
+    if (!raw.trim() || raw.trim().startsWith('#')) continue;
+    const indent = raw.length - raw.trimStart().length;
+    if (modelsIndent < 0) {
+      if (indent > providerIndent && /^\s*models:\s*(?:#.*)?$/.test(raw)) {
+        modelsIndent = indent;
+      }
+      continue;
+    }
+    if (indent <= modelsIndent) break;
+    const itemMatch = /^(\s*)-\s*(.*)$/.exec(raw);
+    if (itemMatch && (itemIndent < 0 || itemMatch[1].length === itemIndent)) {
+      if (itemIndent < 0) itemIndent = itemMatch[1].length;
+      pushCurrent();
+      current = {};
+      const rest = itemMatch[2].trim();
+      const prop = /^([A-Za-z0-9_.-]+):\s*(.*)$/.exec(rest);
+      if (prop && prop[1] === 'id') current.id = parseYamlScalar(prop[2]);
+      else if (prop && prop[1] === 'name') current.name = parseYamlScalar(prop[2]);
+      else if (rest) current.id = parseYamlScalar(rest);
+      continue;
+    }
+    if (!current || itemIndent < 0 || indent < itemIndent) continue;
+    const prop = /^(\s*)([A-Za-z0-9_.-]+):\s*(.*)$/.exec(raw);
+    if (!prop || prop[1].length !== itemIndent + 2) continue;
+    if (prop[2] === 'id') current.id = parseYamlScalar(prop[3]);
+    else if (prop[2] === 'name') current.name = parseYamlScalar(prop[3]);
+  }
+  pushCurrent();
+  const seen = new Set();
+  return items.filter((item) => {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+    return true;
+  });
+}
+
+/** 读取桥 DSH_HOME 或桌面 ~/.dsh 的当前 settings.yaml 文本。 */
+export function readDshSettingsText(dsh) {
+  const candidates = [
+    ...(dsh?.home
+      ? [join(dsh.home, 'settings.yaml'), join(dsh.home, 'settings.yaml.imported')]
+      : []),
+    join(homedir(), '.dsh', 'settings.yaml'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      return readFileSync(candidate, 'utf8');
+    } catch {
+      // 尝试下一个候选路径。
+    }
+  }
+  return null;
+}
+
+/** 列出当前 DSH provider 下配置的模型，供 /model 选择。 */
+export function listDshModels(dsh) {
+  const text = readDshSettingsText(dsh);
+  if (!text) return [];
+  return parseProviderModels(text, dsh.provider).map((item) => ({
+    model: item.id,
+    label: item.name || item.id,
+  }));
+}
 
 const APP_DIR_CANDIDATES = [
   '/Applications/DeepSeek Harness.app',
@@ -96,6 +249,7 @@ export function runDshTask(dsh, opts) {
     task,
     cwd,
     sessionId,
+    model,
     permissionMode,
     approvalPolicy,
     guard,
@@ -105,7 +259,25 @@ export function runDshTask(dsh, opts) {
     onStderr,
     log,
   } = opts;
-  const args = ['--profile', 'headless', '--json'];
+  const activeModel = typeof model === 'string' && model.trim() ? model.trim() : dsh.model;
+  let patchDir = null;
+  let patchPath = null;
+  if (activeModel && activeModel !== dsh.model) {
+    patchDir = mkdtempSync(join(tmpdir(), 'lark-dsh-model-'));
+    patchPath = join(patchDir, 'model.patch.yml');
+    const patch = [
+      '# generated by lark-dsh-bridge — per-run model override',
+      '- id: agent-default-model',
+      '  config:',
+      `    provider: ${JSON.stringify(dsh.provider)}`,
+      `    model: ${JSON.stringify(activeModel)}`,
+      '',
+    ].join('\n');
+    writeFileSync(patchPath, patch, { mode: 0o600 });
+  }
+  const args = ['--profile', 'headless'];
+  if (patchPath) args.push('--patch', patchPath);
+  args.push('--json');
   if (sessionId) args.push('--session-id', sessionId);
   if (permissionMode) args.push('--permission-mode', permissionMode);
   if (approvalPolicy) args.push('--approval-policy', approvalPolicy);
@@ -127,16 +299,30 @@ export function runDshTask(dsh, opts) {
   if (runEnv && typeof runEnv === 'object') Object.assign(env, runEnv);
   if (pathPrepend) env.PATH = env.PATH ? `${pathPrepend}:${env.PATH}` : pathPrepend;
 
-  const child = spawn(
-    dsh.executable,
-    [join(dsh.installDir, 'lib', 'bin.js'), ...args],
-    {
-      cwd,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32',
-    },
-  );
+  const cleanupPatch = () => {
+    if (!patchDir) return;
+    try {
+      rmSync(patchDir, { recursive: true, force: true });
+    } catch {
+      // 临时文件清理失败不影响任务。
+    }
+  };
+  let child;
+  try {
+    child = spawn(
+      dsh.executable,
+      [join(dsh.installDir, 'lib', 'bin.js'), ...args],
+      {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      },
+    );
+  } catch (err) {
+    cleanupPatch();
+    throw err;
+  }
   // 子进程可能早退，stdin 写入的 EPIPE 不应变成未捕获异常。
   child.stdin.on('error', () => {});
   child.stdin.end(task);
@@ -178,10 +364,12 @@ export function runDshTask(dsh, opts) {
   const done = new Promise((resolve) => {
     child.on('error', (err) => {
       exited = true;
+      cleanupPatch();
       resolve({ code: null, signal: null, stderrTail: stderrLines.join('\n'), spawnError: err.message });
     });
     child.on('close', (code, signal) => {
       exited = true;
+      cleanupPatch();
       if (stopTimer) clearTimeout(stopTimer);
       if (stderrBuf.trim()) {
         stderrLines.push(stderrBuf.trim());

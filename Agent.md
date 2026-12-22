@@ -34,7 +34,7 @@ src/
   agent-process.js JSONL 子进程管理（stdin 任务、stderr、进程组停止）
   agent-utils.js   agent CLI 可执行文件定位与 shell 转义
   claude.js         Claude Code 适配（stream-json、session 续接、费用、干净访客配置）
-  dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装）
+  dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装、模型列表与按任务 --patch 切换模型）
   card.js        卡片 2.0 状态与渲染（agent 标签、streaming_mode、费用、停止按钮）
   cron.js        内置定时任务兼容导出入口
   cron/          定时任务模块：expression（表达式/调度时刻）、store（配置/状态/历史/中断恢复）、exec（进程组超时）、scheduler（依赖/错过策略/并发/历史）
