@@ -232,7 +232,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 
 - **本人**：全量读写，与私聊一致。
 - **访客**：只读；DSH 以 `read-only` 沙箱运行，Claude 用干净配置+PreToolUse hook；两者都禁止 Bash/shell 与写/改/执行类工具。
-- **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image` 时，读取访客自己消息里发送的附件（下载到本轮附件目录）免授权；其它本机文件会向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝本次 / 本轮拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号> [round]`、`/deny <编号> [round]`。本轮放行按类型独立生效（读文件 / 读文档 / 搜消息互不连带）；**本轮拒绝**会拒绝本轮后续所有数据访问请求，不再生成授权卡，并让其它挂起的授权卡失效。
+- **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image` 时，读取访客自己消息里发送的附件（下载到本轮附件目录）免授权；其它本机文件会向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝本次 / 本轮拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号> [round]`、`/deny <编号> [round]`。本轮放行按类型独立生效（读文件 / 读文档 / 搜消息 / 群内发文件互不连带）；**本轮拒绝**会拒绝本轮后续所有数据访问请求，不再生成授权卡，并让其它挂起的授权卡失效。
 - **飞书文档**：访客通过 `feishu_read_doc` 工具（DSH 插件或桥 MCP）读取。支持 `docx` / `doc` / `wiki`（自动解包底层类型）/ `sheets`（支持 `?sheet=` 与 `?range=`）/ `base` / `slides` / `mindnotes` / `minutes` / `file` 链接；访客在自己消息里发出的文档链接、文档协作者包含该群、或链接分享为组织内可读/公开可读时自动放行；否则向本人发起授权。判断用本机 `lark-cli` 的本人 user 身份查询。
 - **飞书消息**：访客通过 `feishu_search_messages` 工具（DSH 插件或桥 MCP）搜索本人消息，需本人授权（同样支持本轮放行）。
 - **会话隔离**：访客会话按「群 + 话题 + 用户」独立，不与本人共用上下文；卡片顶部带「访客只读」标签，等待授权时状态变为「等待本人授权」。
@@ -246,7 +246,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 
 - **接收附件**：本人或群访客发来的图片/文件会下载到 profile 的 `media/<scope>/<messageId>/`，并在任务的 `<attachments>` 里给出本机绝对路径；DSH 可用 `read_image`/`read`，Claude 可用 Read 查看。默认单文件 50MB、单消息 10 个、总量 100MB，超限/失败只在 prompt 里说明并给用户一句提示，不阻塞任务。
 - **访客附件**：访客可以发自己的材料；本次 run 的附件读取自动放行，其它本地文件仍要本人授权。访客不能主动发文件。
-- **主动发文件/图片**：本人任务里，DSH 可调用 `send_attachment` 工具；Claude 通过桥 MCP 的 `send_attachment` 或 `lark-bridge send --image <路径> --file <路径> [--caption "说明"]`；文件发到当前聊天，群聊中发在当前话题。单次最多 10 个，单文件 50MB。访客不能主动发文件。
+- **主动发文件/图片**：本人任务里，DSH 可调用 `send_attachment` 工具；Claude 通过桥 MCP 的 `send_attachment` 或 `lark-bridge send --image <路径> --file <路径> [--caption "说明"]`；文件发到当前聊天，群聊中发在当前话题。**群聊中发图片/文件会先向本人私聊发授权卡，本人允许后才发送（私聊直接发送）。** 单次最多 10 个，单文件 50MB。访客不能主动发文件。
 - **完成通知**：任务在群聊结束（done/error/timeout/interrupted）后，会向当前话题发一条 text 消息，并**固定 @ 触发这条任务的人**（本人任务 @ 本人，访客任务 @ 访客）；私聊不发额外通知，斜杠命令不触发。可用 `notify.groupOnFinish` 调整。
 
 卡片使用飞书 Card 2.0：
