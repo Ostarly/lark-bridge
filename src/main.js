@@ -16,6 +16,7 @@ import { createLinearService } from './linear.js';
 import { errorMessage, initLog, log } from './log.js';
 import { appendNotice } from './notices.js';
 import { createPricingCatalog } from './pricing.js';
+import { createPlugins } from './plugins/loader.js';
 import { ensureRelaySecret } from './relay.js';
 import { resolveProfile } from './profiles.js';
 import { SessionStore } from './sessions.js';
@@ -60,6 +61,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
   let channel;
   let guard;
   let bridge;
+  let pluginRegistry = null;
   try {
     initLog(join(stateDir, 'logs'));
     const cleanedMedia = cleanupOldMedia(join(stateDir, 'media'), config.attachments.ttlDays);
@@ -145,6 +147,20 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       respectProxyEnv: true,
     });
 
+    try {
+      pluginRegistry = createPlugins({
+        rootDir: profileInfo.rootDir,
+        stateDir,
+        profile: profileInfo.name,
+        appId: config.appId,
+        channel,
+        log,
+      });
+    } catch {
+      log.warn('初始化插件加载失败，插件功能已禁用', { profile: profileInfo.name });
+      pluginRegistry = null;
+    }
+
     let bridgeRef = null;
     const cron = createCronScheduler({
       stateDir,
@@ -181,7 +197,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       getOwnerId: () => bridge?.getOwnerId() ?? config.ownerOpenId,
       timeoutMs: config.guest?.approvalTimeoutMs,
     });
-    guard = await startGuardServer({ approvals, config, log, channel, stateDir });
+    guard = await startGuardServer({ approvals, config, log, channel, stateDir, pluginRegistry });
     bridge = createBridge({
       config,
       channel,
@@ -199,6 +215,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       rootDir: profileInfo.rootDir,
       linear,
       cron,
+      pluginRegistry,
     });
     bridgeRef = bridge;
     await bridge.init();
@@ -234,6 +251,15 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       bot: channel.botIdentity?.name ?? '未知',
     });
 
+    if (pluginRegistry) {
+      void pluginRegistry.start().then(
+        (started) => {
+          if (started) log.info('插件已启动', { profile: profileInfo.name });
+        },
+        () => log.warn('插件启动失败', { profile: profileInfo.name }),
+      );
+    }
+
     try {
       await bridge.registerRelayPeer?.();
     } catch (err) {
@@ -255,6 +281,13 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       log.info('正在退出', { profile: profileInfo.name, signal });
       cron.stop();
       bridge.shutdown();
+      if (pluginRegistry) {
+        try {
+          await pluginRegistry.stop();
+        } catch {
+          log.warn('停止插件失败', { profile: profileInfo.name });
+        }
+      }
       try {
         await channel.disconnect();
       } catch {
@@ -295,8 +328,15 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
     process.on('unhandledRejection', (err) => {
       log.error('unhandledRejection', { profile: profileInfo.name, error: errorMessage(err) });
     });
-    return { bridge, channel, guard, cron, stateDir, profile: profileInfo.name };
+    return { bridge, channel, guard, cron, pluginRegistry, stateDir, profile: profileInfo.name };
   } catch (err) {
+    if (pluginRegistry) {
+      try {
+        await pluginRegistry.stop();
+      } catch {
+        // 尽力而为。
+      }
+    }
     try {
       await guard?.close?.();
     } catch {

@@ -29,11 +29,60 @@ import {
 import { normalizeTimeouts } from './timeouts.js';
 import { downloadInboundAttachments } from './media.js';
 import { createRelayService, normalizeIssueRef } from './relay/service.js';
+import { parsePluginTools } from '../dsh-plugin/lark-dsh-guard-shared.mjs';
 
 export { buildTaskPrompt };
+const MAX_PLUGIN_TOOL_BYTES = 64 * 1024;
 function maskId(id) {
   if (!id) return '?';
   return id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id;
+}
+
+function trustedText(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function buildTrustedMentions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const mention = {};
+    if (typeof item.openId === 'string' && item.openId) mention.openId = item.openId;
+    if (typeof item.name === 'string' && item.name) mention.name = item.name;
+    mention.isBot = Boolean(item.isBot);
+    if (mention.openId || mention.name) out.push(Object.freeze(mention));
+  }
+  return Object.freeze(out);
+}
+
+/** 仅真实直接用户群消息生成插件可信上下文（字段白名单，不含 token/凭据）。 */
+function buildPluginRunContext(ctx) {
+  const msg = ctx?.msg;
+  if (!ctx?.pluginSource || ctx.pluginSource !== 'user') return null;
+  if (ctx.source === 'cron' || ctx.source === 'relay' || ctx.peer) return null;
+  if (!msg || msg.chatType !== 'group' || msg.senderType !== 'user' || isBotSender(msg)) {
+    return null;
+  }
+  const chatId = trustedText(ctx.chatId) ? ctx.chatId : msg.chatId;
+  const senderId = trustedText(ctx.senderId) ? ctx.senderId : msg.senderId;
+  const messageId = trustedText(msg.messageId) ? msg.messageId : '';
+  if (!trustedText(chatId) || !trustedText(senderId) || !messageId) return null;
+  const rootId = trustedText(msg.rootId) ? msg.rootId : messageId;
+  const threadId = trustedText(msg.threadId) ? msg.threadId : null;
+  const text = typeof msg.content === 'string' ? msg.content : '';
+  return Object.freeze({
+    source: 'user',
+    chatType: 'group',
+    chatId,
+    senderId,
+    messageId,
+    rootId,
+    threadId,
+    text,
+    mentions: buildTrustedMentions(msg.mentions),
+    role: ctx.isOwner ? 'owner' : 'guest',
+  });
 }
 
 export function groupFinishText(state) {
@@ -120,6 +169,7 @@ export function createBridge({
   rootDir,
   linear,
   cron,
+  pluginRegistry,
 }) {
   const mediaRootDir = stateDir ? join(stateDir, 'media') : null;
   const chatNameCache = new Map();
@@ -788,6 +838,9 @@ export function createBridge({
         senderId: msg.senderId,
         senderName: msg.senderName,
       };
+      if (msg.chatType === 'group' && msg.senderType === 'user' && !isBotSender(msg)) {
+        ctx.pluginSource = 'user';
+      }
       const text = (msg.content ?? '').trim();
       ctx.text = text;
       // 只在本人直接发来的群消息入口记录，不能从引用、定时任务或协作任务推断授权。
@@ -987,6 +1040,62 @@ export function createBridge({
     let followUp = null;
     active.lastActivityAt = Date.now();
     const token = randomBytes(16).toString('hex');
+    const pluginContext = buildPluginRunContext(ctx);
+    let pluginTools = [];
+    const acceptPluginTools = (list) => {
+      if (!Array.isArray(list) || list.length === 0) return [];
+      try {
+        const serialized = JSON.stringify(list);
+        if (
+          typeof serialized !== 'string' ||
+          Buffer.byteLength(serialized, 'utf8') > MAX_PLUGIN_TOOL_BYTES
+        ) {
+          return [];
+        }
+        const filtered = parsePluginTools(serialized);
+        if (filtered.length === 0) return [];
+        const safeSerialized = JSON.stringify(filtered);
+        if (
+          typeof safeSerialized === 'string' &&
+          Buffer.byteLength(safeSerialized, 'utf8') <= MAX_PLUGIN_TOOL_BYTES
+        ) {
+          return JSON.parse(safeSerialized);
+        }
+      } catch {
+        return [];
+      }
+      return [];
+    };
+    if (
+      pluginContext?.role === 'owner' &&
+      pluginRegistry &&
+      typeof pluginRegistry.toolsForRun === 'function'
+    ) {
+      try {
+        pluginTools = acceptPluginTools(pluginRegistry.toolsForRun(pluginContext));
+      } catch {
+        log.warn('获取插件工具描述失败', { scope: ctx.scope });
+        pluginTools = [];
+      }
+    } else if (
+      pluginContext?.role === 'guest' &&
+      pluginContext.source === 'user' &&
+      pluginContext.chatType === 'group' &&
+      ctx.msg?.chatType === 'group' &&
+      ctx.msg?.senderType === 'user' &&
+      !isBotSender(ctx.msg) &&
+      typeof access?.isGroupEnabled === 'function' &&
+      access.isGroupEnabled(ctx.chatId) === true &&
+      pluginRegistry &&
+      typeof pluginRegistry.guestToolsForRun === 'function'
+    ) {
+      try {
+        pluginTools = acceptPluginTools(pluginRegistry.guestToolsForRun(pluginContext));
+      } catch {
+        log.warn('获取成员插件工具描述失败', { scope: ctx.scope });
+        pluginTools = [];
+      }
+    }
     const runCtx = {
       token,
       stopId,
@@ -1013,6 +1122,19 @@ export function createBridge({
       startedAt: state.startedAt,
       directAttachmentRequest: ctx.directAttachmentRequest,
       requestText: (ctx.taskText ?? ctx.msg.content ?? '').trim().slice(0, 20000),
+      pluginContext,
+      pluginTools,
+      guestAccessCheck: () => {
+        try {
+          return Boolean(
+            access &&
+              typeof access.isGroupEnabled === 'function' &&
+              access.isGroupEnabled(ctx.chatId) === true,
+          );
+        } catch {
+          return false;
+        }
+      },
       roundAllowed: new Set(),
       updateCard: null,
       requestStop: () => {
@@ -1084,6 +1206,7 @@ export function createBridge({
           onStarted: (run) => activeRuns?.update(stopId, { pid: run.pid, cmdHint: run.cmdHint }),
           start: (onEvent) => taskRunner.startTask({
             ctx, cwd, agentCwd, sessionId: resumeSession, role: runCtx.role, model: runModel,
+            pluginTools,
             permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
             approvalPolicy: ctx.isOwner ? undefined : 'never',
             guardUrl, token, profile,

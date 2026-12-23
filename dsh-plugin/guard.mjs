@@ -8,6 +8,9 @@ import {
   formatAttachmentResult,
   formatPeersResult,
   formatAskPeersResult,
+  resolvePluginGuardEnv,
+  resolvePluginTools,
+  invokePluginTool,
 } from './lark-dsh-guard-shared.mjs';
 
 export const name = 'lark-dsh-guard';
@@ -94,6 +97,7 @@ async function post(path, payload, signal) {
 }
 
 export function apply(ctx) {
+  const registeredGuestPluginTools = new Set();
   function register(name, execute) {
     ctx.tools.register(
       defineTool({
@@ -204,11 +208,53 @@ export function apply(ctx) {
     }
   });
 
+  // 按本轮环境动态注册插件工具：owner 或明确受信当轮 guest 且 guard URL/token 有效时注册。
+  // 单个工具转换/注册失败隔离，保证其他工具与 pre-execute 守卫仍安装。
+  try {
+    const pluginGuard = resolvePluginGuardEnv(process.env);
+    const pluginTools = pluginGuard ? resolvePluginTools(process.env) : [];
+    for (const tool of pluginTools) {
+      try {
+        const schema = tool.inputSchema;
+        const parameters = toDshParameters({
+          properties: schema.properties ?? {},
+          required: Array.isArray(schema.required) ? schema.required : [],
+        });
+        const spec = defineTool({
+          name: tool.name,
+          description: tool.description,
+          parameters,
+          output: {
+            schema: { type: 'string' },
+            render: (_args, value) => [{ type: 'text', text: String(value) }],
+          },
+          execute: async (args, exec) => {
+            const r = await invokePluginTool({
+              guardUrl: pluginGuard.guardUrl,
+              guardToken: pluginGuard.guardToken,
+              tool: tool.name,
+              args,
+              signal: exec?.signal,
+            });
+            return r.text;
+          },
+        });
+        ctx.tools.register(spec);
+        if (pluginGuard.role === 'guest') registeredGuestPluginTools.add(tool.name);
+      } catch {
+        // 忽略该动态工具失败。
+      }
+    }
+  } catch {
+    // 插件工具环境异常不阻断 pre-execute 守卫安装。
+  }
+
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (role() !== 'guest') return next();
     if (exec.signal?.aborted) return { kind: 'cancel' };
     const tool = exec.name;
     if (AUTO_ALLOW.has(tool)) return next();
+    if (registeredGuestPluginTools.has(tool)) return next();
     if (!APPROVAL_TOOLS.has(tool)) {
       return { kind: 'deny', reason: `访客只读模式：不允许使用工具 ${tool}` };
     }
