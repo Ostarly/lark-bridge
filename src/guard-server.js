@@ -10,9 +10,11 @@ import {
   searchFeishuMessages,
 } from './feishu.js';
 import { normalizeUpdateInput, updateFeishuDoc } from './feishu-doc-write.js';
+import { evaluateGuestReadRisk } from './guest-risk.js';
 import { errorMessage, log as defaultLog } from './log.js';
 import { formatBytes } from './media.js';
 import { listRecentNotices } from './notices.js';
+import { auditSearchResults } from './outbound-audit.js';
 
 const GUEST_AUTO_ALLOW = new Set([
   'web_search',
@@ -134,7 +136,14 @@ function sendJson(res, status, body) {
  * 本地 127.0.0.1 HTTP 服务：给桥专用 DSH 里的 guard 插件回调。
  * 只接受携带本次 run token 的请求；token 在 spawn 时通过环境变量注入。
  */
-export async function startGuardServer({ approvals, config, log = defaultLog, channel, stateDir }) {
+export async function startGuardServer({
+  approvals,
+  config,
+  log = defaultLog,
+  channel,
+  stateDir,
+  outboundAudit = auditSearchResults,
+}) {
   const cliPath = resolveLarkCliPath(config);
 
   const server = createServer(async (req, res) => {
@@ -333,6 +342,18 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
           sendJson(res, 200, { decision: 'allow' });
           return;
         }
+        const risk = evaluateGuestReadRisk({
+          tool,
+          input: body.input,
+          baseCwd: run.cwd || config.workspace,
+          workspace: config.workspace,
+          native: Boolean(body.native),
+        });
+        if (risk.low) {
+          log.info('访客低风险读取自动放行', { tool, scope: run.scope });
+          sendJson(res, 200, { decision: 'allow' });
+          return;
+        }
         if (run.roundAllowed?.has('tool')) {
           sendJson(res, 200, { decision: 'allow' });
           return;
@@ -475,25 +496,74 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
           return;
         }
         const limit = Math.min(20, Math.max(1, Number.parseInt(String(body.limit ?? 10), 10) || 10));
-        if (run.role === 'guest' && !run.roundAllowed?.has('messages') && !isAutoApprovedGuest(run, config)) {
-          const decision = await approvals.request({
-            token: body.token,
-            kind: 'messages',
-            title: '搜索本人飞书消息',
-            detail: `关键词：${truncate(query, 200)}`,
-          });
-          if (decision === 'deny') {
-            log.info('访客消息检索被拒绝', { scope: run.scope });
-            sendJson(res, 200, { ok: false, error: '本人未授权访问飞书消息' });
-            return;
-          }
-        }
         const result = await searchFeishuMessages({ cliPath, query, limit, log });
         if (!result.ok) {
           sendJson(res, 200, { ok: false, error: `搜索飞书消息失败：${result.error}` });
           return;
         }
-        sendJson(res, 200, { ok: true, content: result.content });
+        if (run.role !== 'guest') {
+          sendJson(res, 200, { ok: true, content: result.content });
+          return;
+        }
+        let audit;
+        try {
+          audit = await outboundAudit({
+            content: result.content,
+            requestText: run.requestText,
+            query,
+            log,
+          });
+        } catch (err) {
+          audit = {
+            decision: 'ask',
+            content: result.content,
+            passContent: '',
+            masked: false,
+            flagged: [],
+            reason: `出口审计异常：${errorMessage(err)}`,
+          };
+        }
+        if (audit.decision === 'ask' && !run.roundAllowed?.has('messages')) {
+          const flaggedSummary =
+            Array.isArray(audit.flagged) && audit.flagged.length > 0
+              ? `命中 ${audit.flagged.length} 条：${audit.flagged
+                  .map((item) => `#${item.index + 1} ${item.reason}`)
+                  .join('；')}`
+              : '';
+          const detail = truncate(
+            [`关键词：${query}`, audit.reason || '', flaggedSummary].filter(Boolean).join('；'),
+            500,
+          );
+          const decision = await approvals.request({
+            token: body.token,
+            kind: 'messages',
+            title: '搜索本人飞书消息（含敏感内容）',
+            detail,
+          });
+          if (decision === 'deny') {
+            log.info('访客敏感消息检索被拒绝', {
+              scope: run.scope,
+              flagged: audit.flagged?.length ?? 0,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              content: audit.passContent || '（已过滤：搜索结果涉及未授权的敏感信息）',
+            });
+            return;
+          }
+        }
+        let content = audit.content || result.content;
+        const notes = [];
+        if (audit.masked) notes.push('部分敏感信息已脱敏');
+        if (audit.decision === 'ask') notes.push('经本人授权返回');
+        if (notes.length > 0) content = `${content}\n\n（${notes.join('；')}）`;
+        log.info('访客消息搜索出口审计', {
+          scope: run.scope,
+          decision: audit.decision,
+          masked: Boolean(audit.masked),
+          flagged: audit.flagged?.length ?? 0,
+        });
+        sendJson(res, 200, { ok: true, content });
         return;
       }
 

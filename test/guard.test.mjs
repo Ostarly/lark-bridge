@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -93,6 +93,15 @@ out({ ok: false, error: { message: 'fake lark-cli unsupported: ' + args.join(' '
   return file;
 }
 
+const passAudit = async ({ content }) => ({
+  decision: 'pass',
+  content,
+  passContent: content,
+  masked: false,
+  flagged: [],
+  reason: '',
+});
+
 async function post(base, path, body) {
   const res = await fetch(base + path, {
     method: 'POST',
@@ -164,6 +173,7 @@ test('guard server：访客工具白名单、逐次授权、本轮放行、文�
     approvals,
     config: { larkCli: fakeLarkCli(dir) },
     log: { info() {}, warn() {}, error() {}, debug() {} },
+    outboundAudit: passAudit,
   });
   try {
     approvals.registerRun('owner-token', { role: 'owner', guest: {}, onPendingChange: () => {} });
@@ -274,18 +284,15 @@ test('guard server：访客工具白名单、逐次授权、本轮放行、文�
     assert.equal(priv2.ok, true);
     assert.equal(channel.sent.length, sentBefore2);
 
-    // 消息搜索仍需单独授权
-    reqPromise = post(guard.url, '/feishu/messages', {
+    // 消息搜索自动通过，出口审计 pass 时直接返回
+    const msgs = await post(guard.url, '/feishu/messages', {
       token: 'guest-token',
       query: 'hello',
       limit: 3,
     });
-    msg = await channel.nextSend();
-    assert.ok(msg.input.card.body.elements[0].content.includes('搜索本人飞书消息'));
-    assert.equal(approvals.decide(approvalIdFromCard(msg.input.card), 'once', 'ou_owner').ok, true);
-    const msgs = await reqPromise;
     assert.equal(msgs.ok, true);
     assert.ok(msgs.content.includes('hello search'));
+    assert.equal(channel.sent.length, sentBefore2);
 
     // 无效 token 被拒绝
     const bad = await post(guard.url, '/guard', {
@@ -315,6 +322,7 @@ test('guard server：guest.autoApprove 命中的访客在指定群免审，其�
       guest: { autoApprove: [{ chatId: 'oc_meta', openId: 'ou_cao', label: '曹博' }] },
     },
     log: { info() {}, warn() {}, error() {}, debug() {} },
+    outboundAudit: passAudit,
   });
   try {
     approvals.registerRun(
@@ -398,4 +406,118 @@ test('ApprovalManager：拒绝本次 / 本轮拒绝；本轮拒绝后不再弹�
     'deny',
   );
   assert.equal(channel.sent.length, sentBefore);
+});
+
+test('guard server：访客低风险只读自动通过，敏感/原生搜索/工作区外仍需授权', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-risk-'));
+  const workspace = join(dir, 'workspace');
+  mkdirSync(join(workspace, 'docs'), { recursive: true });
+  mkdirSync(join(workspace, '.claude'), { recursive: true });
+  writeFileSync(join(workspace, 'docs', 'a.md'), 'hello');
+  writeFileSync(join(workspace, '.env'), 'TOKEN=abc');
+  const channel = new FakeChannel();
+  const approvals = new ApprovalManager({
+    channel,
+    getOwnerId: () => 'ou_owner',
+    timeoutMs: 1000,
+  });
+  const guard = await startGuardServer({
+    approvals,
+    config: { larkCli: fakeLarkCli(dir), workspace },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+    outboundAudit: passAudit,
+  });
+  try {
+    approvals.registerRun('guest-token', guestRun({ cwd: workspace }));
+    // 工作区内普通文件：自动通过
+    let r = await post(guard.url, '/guard', {
+      token: 'guest-token',
+      tool: 'read',
+      input: { path: join(workspace, 'docs', 'a.md') },
+    });
+    assert.equal(r.decision, 'allow');
+    assert.equal(channel.sent.length, 0);
+
+    // MCP grep/glob（可过滤敏感文件）：自动通过
+    r = await post(guard.url, '/guard', {
+      token: 'guest-token',
+      tool: 'grep',
+      input: { pattern: 'hello', path: workspace },
+    });
+    assert.equal(r.decision, 'allow');
+    assert.equal(channel.sent.length, 0);
+
+    // 原生 grep 无法过滤敏感文件：仍需授权
+    let req = post(guard.url, '/guard', {
+      token: 'guest-token',
+      tool: 'grep',
+      native: true,
+      input: { pattern: 'hello', path: workspace },
+    });
+    let msg = await channel.nextSend();
+    assert.ok(msg.input.card.body.elements[0].content.includes('搜索本地文件内容'));
+    assert.equal(approvals.decide(approvalIdFromCard(msg.input.card), 'deny', 'ou_owner').ok, true);
+    assert.equal((await req).decision, 'deny');
+
+    // 敏感文件与工作区外路径：仍需授权
+    for (const path of [join(workspace, '.env'), '/etc/hosts', join(workspace, '.claude', 'settings.json')]) {
+      req = post(guard.url, '/guard', { token: 'guest-token', tool: 'read', input: { path } });
+      msg = await channel.nextSend();
+      assert.equal(approvals.decide(approvalIdFromCard(msg.input.card), 'once', 'ou_owner').ok, true);
+      assert.equal((await req).decision, 'allow');
+    }
+  } finally {
+    await guard.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('guard server：消息搜索出口审计命中敏感时转本人授权，拒绝只返回通过项', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-audit-'));
+  const channel = new FakeChannel();
+  const approvals = new ApprovalManager({
+    channel,
+    getOwnerId: () => 'ou_owner',
+    timeoutMs: 1000,
+  });
+  let mode = 'ask';
+  const guard = await startGuardServer({
+    approvals,
+    config: { larkCli: fakeLarkCli(dir) },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+    outboundAudit: async ({ content }) => {
+      if (mode === 'ask') {
+        return {
+          decision: 'ask',
+          content: `${content}\n（脱敏后）`,
+          passContent: '部分安全结果',
+          masked: true,
+          flagged: [{ index: 0, reason: '含与任务无关的财务信息', preview: 'x' }],
+          reason: '含与任务无关的财务信息',
+        };
+      }
+      return { decision: 'pass', content, passContent: content, masked: false, flagged: [], reason: '' };
+    },
+  });
+  try {
+    approvals.registerRun('guest-token', guestRun());
+    let req = post(guard.url, '/feishu/messages', { token: 'guest-token', query: 'meta' });
+    let msg = await channel.nextSend();
+    assert.ok(msg.input.card.body.elements[0].content.includes('敏感内容'));
+    assert.equal(approvals.decide(approvalIdFromCard(msg.input.card), 'deny', 'ou_owner').ok, true);
+    let res = await req;
+    assert.equal(res.ok, true);
+    assert.equal(res.content, '部分安全结果');
+
+    mode = 'ask';
+    req = post(guard.url, '/feishu/messages', { token: 'guest-token', query: 'meta' });
+    msg = await channel.nextSend();
+    assert.equal(approvals.decide(approvalIdFromCard(msg.input.card), 'once', 'ou_owner').ok, true);
+    res = await req;
+    assert.ok(res.content.includes('hello search'));
+    assert.ok(res.content.includes('经本人授权返回'));
+  } finally {
+    await guard.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

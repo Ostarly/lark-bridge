@@ -100,7 +100,11 @@ async function main() {
     return;
   }
   try {
-    const r = await post('/guard', { tool: mapped, input: normalizeHookInput(input.tool_input ?? null) });
+    const r = await post('/guard', {
+      tool: mapped,
+      input: normalizeHookInput(input.tool_input ?? null),
+      native: true,
+    });
     if (r.decision === 'allow') {
       emit('allow');
       return;

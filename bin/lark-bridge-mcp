@@ -6,6 +6,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isSensitivePath } from '../src/guest-risk.js';
 
 const ROLE = process.env.LARK_DSH_GUARD_ROLE || '';
 const SERVER_NAME = 'lark_bridge';
@@ -249,9 +250,9 @@ function formatDocUpdateResult(r) {
 async function readFileTool(args) {
   const inputPath = String(args?.path ?? '');
   if (!inputPath.trim()) throw new Error('path 不能为空');
-  const g = await guard('read', { path: inputPath });
-  if (!g.ok) return `无法读取：${g.error}`;
   const file = resolveToolPath(inputPath);
+  const g = await guard('read', { path: file });
+  if (!g.ok) return `无法读取：${g.error}`;
   const info = await stat(file);
   if (!info.isFile()) return `无法读取：不是文件 ${file}`;
   const buf = await readFile(file);
@@ -312,6 +313,7 @@ async function walkFiles(root, onFile) {
       if (entry.name === '.git' || entry.name === 'node_modules') continue;
       const relPath = rel ? `${rel}/${entry.name}` : entry.name;
       const fullPath = join(dir, entry.name);
+      if (isSensitivePath(fullPath)) continue;
       if (entry.isDirectory()) await walk(fullPath, relPath);
       else if (entry.isFile()) {
         if ((await onFile(fullPath, relPath)) === false) return;
@@ -330,9 +332,9 @@ async function walkFiles(root, onFile) {
 async function globTool(args) {
   const pattern = typeof args?.pattern === 'string' ? args.pattern.trim() : '';
   if (!pattern) throw new Error('pattern 不能为空');
-  const g = await guard('glob', { pattern, path: args?.path });
-  if (!g.ok) return `无法搜索：${g.error}`;
   const root = resolveToolPath(args?.path);
+  const g = await guard('glob', { pattern, path: root });
+  if (!g.ok) return `无法搜索：${g.error}`;
   const re = globToRegExp(pattern);
   const byBasename = !pattern.includes('/');
   const matches = [];
@@ -352,9 +354,9 @@ async function globTool(args) {
 async function grepTool(args) {
   const pattern = typeof args?.pattern === 'string' ? args.pattern : '';
   if (!pattern) throw new Error('pattern 不能为空');
-  const g = await guard('grep', { pattern, path: args?.path });
-  if (!g.ok) return `无法搜索：${g.error}`;
   const root = resolveToolPath(args?.path);
+  const g = await guard('grep', { pattern, path: root });
+  if (!g.ok) return `无法搜索：${g.error}`;
   let re;
   try {
     re = new RegExp(pattern);
