@@ -151,6 +151,14 @@ function executeOperation(op) {
   }
   const stmt = db.prepare(op.sql);
   if (method === 'run') return normalizeRunInfo(stmt.run(...params));
+  if (method === 'assertChange') {
+    const info = normalizeRunInfo(stmt.run(...params));
+    const expected = op.changes === undefined ? 1 : op.changes;
+    if (info.changes !== expected) {
+      throw new Error(op.message || `事务条件不满足：期望变更 ${expected} 行，实际 ${info.changes} 行`);
+    }
+    return info;
+  }
   if (method === 'get') return rowObject(stmt.get(...params));
   if (method === 'all') return stmt.all(...params).map(rowObject);
   throw new Error(`未知数据库操作：${method}`);

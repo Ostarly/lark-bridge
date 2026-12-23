@@ -26,7 +26,7 @@ test('SQLite 运行在专用 Worker Thread：WAL、外键、超时与同步级�
   assert.equal(isMainThread, true);
   assert.equal(typeof client.workerThreadId, 'number');
   assert.notEqual(client.workerThreadId, threadId);
-  assert.deepEqual(client.migration, { fromVersion: 0, toVersion: 1, backups: [] });
+  assert.deepEqual(client.migration, { fromVersion: 0, toVersion: 3, backups: [] });
 
   const pragma = async (name) => Object.values(await client.get(`PRAGMA ${name}`))[0];
   assert.equal(String(await pragma('journal_mode')).toLowerCase(), 'wal');
@@ -65,20 +65,20 @@ test('迁移记录版本并可重复打开，新增迁移前创建可恢复的�
 
   const reopened = await openDatabase({ dbPath, backupDir });
   closeLater(t, reopened);
-  assert.equal(reopened.migration.fromVersion, 1);
-  assert.equal(reopened.migration.toVersion, 1);
+  assert.equal(reopened.migration.fromVersion, 3);
+  assert.equal(reopened.migration.toVersion, 3);
   assert.equal((await reopened.get('SELECT value FROM db_metadata WHERE key = ?', ['team'])).value, 'presence');
   await reopened.close();
 
-  const v2 = [{
-    version: 2,
-    name: 'add_projects',
-    statements: ['CREATE TABLE projects (id TEXT PRIMARY KEY, team_id TEXT NOT NULL)'],
+  const v4 = [{
+    version: 4,
+    name: 'add_upgrade_marker',
+    statements: ['CREATE TABLE upgrade_marker (id TEXT PRIMARY KEY, note TEXT NOT NULL)'],
   }];
-  const upgraded = await openDatabase({ dbPath, backupDir, migrations: [...MIGRATIONS, ...v2] });
+  const upgraded = await openDatabase({ dbPath, backupDir, migrations: [...MIGRATIONS, ...v4] });
   closeLater(t, upgraded);
-  assert.equal(upgraded.migration.fromVersion, 1);
-  assert.equal(upgraded.migration.toVersion, 2);
+  assert.equal(upgraded.migration.fromVersion, 3);
+  assert.equal(upgraded.migration.toVersion, 4);
   const backups = readdirSync(backupDir).filter((name) => name.endsWith('.db'));
   assert.equal(backups.length, 1, '升级前应生成一份备份');
 
@@ -87,11 +87,11 @@ test('迁移记录版本并可重复打开，新增迁移前创建可恢复的�
   closeLater(t, restored);
   assert.deepEqual(
     await restored.all('SELECT version FROM schema_migrations ORDER BY version'),
-    [{ version: 1 }],
+    [{ version: 1 }, { version: 2 }, { version: 3 }],
   );
   assert.equal((await restored.get('SELECT value FROM db_metadata WHERE key = ?', ['team'])).value, 'presence');
-  await assert.rejects(restored.get('SELECT * FROM projects'), /no such table/i);
-  assert.equal((await upgraded.get('SELECT count(*) AS count FROM projects')).count, 0);
+  await assert.rejects(restored.get('SELECT * FROM upgrade_marker'), /no such table/i);
+  assert.equal((await upgraded.get('SELECT count(*) AS count FROM upgrade_marker')).count, 0);
 });
 
 test('多个实例同时初始化迁移：只有一个实际执行，不重复建表，不丢版本', async (t) => {
@@ -100,7 +100,7 @@ test('多个实例同时初始化迁移：只有一个实际执行，不重复�
   const migrations = [
     ...MIGRATIONS,
     {
-      version: 2,
+      version: 4,
       name: 'concurrent',
       statements: [
         'CREATE TABLE concurrent_table (id INTEGER PRIMARY KEY, note TEXT NOT NULL)',
@@ -120,7 +120,9 @@ test('多个实例同时初始化迁移：只有一个实际执行，不重复�
   const [a, b, c] = await Promise.all([open(), open(), open()]);
   assert.deepEqual(await a.all('SELECT version, name FROM schema_migrations ORDER BY version'), [
     { version: 1, name: 'init_metadata' },
-    { version: 2, name: 'concurrent' },
+    { version: 2, name: 'teams_and_bots' },
+    { version: 3, name: 'workflow_and_outbox' },
+    { version: 4, name: 'concurrent' },
   ]);
   assert.equal((await b.get('SELECT count(*) AS count FROM concurrent_table')).count, 1);
   assert.equal((await c.get("SELECT note FROM concurrent_table")).note, 'once');
@@ -136,7 +138,7 @@ test('迁移失败整体回滚，数据库保持原版本且备份可用', async
   await first.close();
 
   const bad = [{
-    version: 2,
+    version: 4,
     name: 'broken',
     statements: [
       'CREATE TABLE should_rollback (id INTEGER PRIMARY KEY)',
@@ -152,7 +154,7 @@ test('迁移失败整体回滚，数据库保持原版本且备份可用', async
 
   const reopened = await openDatabase({ dbPath, backupDir });
   closeLater(t, reopened);
-  assert.deepEqual(await reopened.all('SELECT version FROM schema_migrations'), [{ version: 1 }]);
+  assert.deepEqual(await reopened.all('SELECT version FROM schema_migrations'), [{ version: 1 }, { version: 2 }, { version: 3 }]);
   await assert.rejects(reopened.get('SELECT * FROM should_rollback'), /no such table/i);
   assert.equal((await reopened.get('SELECT value FROM db_metadata WHERE key = ?', ['k'])).value, 'v');
 });
