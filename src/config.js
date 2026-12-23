@@ -182,6 +182,32 @@ export function loadConfig(stateDir) {
     maxTaskChars: positiveInt(relayRaw.maxTaskChars, 1_500),
   };
 
+  const collabRaw = raw.collaboration && typeof raw.collaboration === 'object' ? raw.collaboration : {};
+  const stringList = (value) =>
+    Array.isArray(value)
+      ? [...new Set(value.map((item) => (typeof item === 'string' ? item.trim() : '')).filter(Boolean))]
+      : [];
+  const optionalPath = (value) =>
+    typeof value === 'string' && value.trim() ? expandHome(value.trim()) : undefined;
+  const optionalText = (value) =>
+    typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  const collaboration = {
+    enabled: collabRaw.enabled === true,
+    tenantId: optionalText(collabRaw.tenantId) || 'default',
+    botId: optionalText(collabRaw.botId),
+    displayName: optionalText(collabRaw.displayName),
+    dbPath: optionalPath(collabRaw.dbPath),
+    artifactsDir: optionalPath(collabRaw.artifactsDir),
+    allowedUsers: stringList(collabRaw.allowedUsers),
+    allowedChats: stringList(collabRaw.allowedChats),
+    allowedBotIds: stringList(collabRaw.allowedBotIds),
+    maxConcurrency: positiveInt(collabRaw.maxConcurrency, 2),
+    allowWrites: collabRaw.allowWrites === true,
+    isolatedWorkspaceRoot: optionalPath(collabRaw.isolatedWorkspaceRoot),
+    pollIntervalMs: positiveInt(collabRaw.pollIntervalMs, 2000),
+    capabilities: stringList(collabRaw.capabilities),
+  };
+
   const claudeRaw = raw.claude && typeof raw.claude === 'object' ? raw.claude : {};
   const claude = {
     executable:
@@ -216,6 +242,7 @@ export function loadConfig(stateDir) {
     notify: { groupOnFinish },
     relay,
     linear,
+    collaboration,
     dsh: raw.dsh && typeof raw.dsh === 'object' ? raw.dsh : {},
     timeouts: normalizeTimeouts(raw.timeouts),
   };

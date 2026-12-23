@@ -1,5 +1,6 @@
 import { log as defaultLog } from '../log.js';
 import { handleAllowRevoke, handleApproval } from './access.js';
+import { handleCollaboration } from './collaboration.js';
 import { handleCron } from './cron.js';
 import { handleHelp } from './help.js';
 import { handleLinear } from './linear.js';
@@ -18,6 +19,7 @@ const COMMANDS = {
   approve: { ownerOnly: true, run: (ctx, arg, deps) => handleApproval(ctx, arg, deps, 'approve') },
   deny: { ownerOnly: true, run: (ctx, arg, deps) => handleApproval(ctx, arg, deps, 'deny') },
   linear: { ownerOnly: true, run: handleLinear },
+  collab: { ownerOnly: true, run: handleCollaboration },
   model: { ownerOnly: true, run: handleModel },
   cron: { ownerOnly: true, run: handleCron },
 };

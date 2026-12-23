@@ -83,6 +83,7 @@ chmod 600 ~/.lark-dsh-bridge/config.json
 - 可选 `attachments`：入站/出站单文件上限（默认 50MB）、入站单消息总量上限（默认 100MB）、单消息最多附件数（默认 10）、附件保留天数（默认 7）。
 - 可选 `notify.groupOnFinish`：`all`（默认，done/error/timeout/interrupted 都通知）、`success`（仅成功）、`off`。
 - `relay`：bot 间协作（见下文）。默认开启；`peers` 可选（bot 名称白名单或 `["*"]`），不填时自动使用本机 `relay-peers/` 注册表里其它桥 bot 的名称。`secretFile` 可选，默认 `<根目录>/relay.secret`（多机部署时复制同一个 secret）。
+- `collaboration`：多 Bot 团队协作（见下文「多 Bot 团队协作」）。默认关闭；启用后才创建/打开协作 SQLite、Runner 与 Outbox 投递。
 - `linear`：Linear issue 同步（见下文）。不配置即关闭；每个 profile 配置自己的 `team` / `project`（或 ID），同一团队下每个 bot 一个 Project。API key 放 `~/.lark-dsh-bridge/linear.secret`（600）或环境变量 `LINEAR_API_KEY`（密钥不写入仓库）。
 - **多 bot / profile**：默认 profile 使用 `~/.lark-dsh-bridge/`；其它 bot 使用 `~/.lark-dsh-bridge/profiles/<name>/`（独立 config、会话、群访客开关、日志、dsh-home，可各自选 agent）。启动时用 `--profile <name>`（或环境变量 `LARK_BRIDGE_PROFILE`）选择；`default` 保持现有状态目录不动。
 
@@ -137,6 +138,32 @@ Claude owner 和访客都由同一个 stdio MCP server 提供工具：
 - **调用方式**：本人可在 DSH 的工具里使用 bridge 插件，在 Claude 里使用桥 MCP，或 shell 运行 `lark-bridge relay ask --to <bot 名> --message "..."`；`lark-bridge relay peers` 查看可协作列表。Claude 优先用 MCP 工具，Bash 工具有 120 秒超时。
 - **方向与权限**：两边 bot 都在同一群且都有 `include_bot` 后，双向都可协作；但每次都要以目标 bot 所在群已 `/allow group` 为前提。`/revoke group` 可关闭访客使用。
 - 协作请求是本人会话的延伸，不会递归超过两层；每个协作任务的卡片会带「协作」标签。
+
+## 多 Bot 团队协作
+
+`collaboration.enabled` 默认 `false`。启用后各 profile 共享同一个协作 SQLite（默认 `<状态目录>/collaboration/collab.db`），注册本机 Bot，并由后台 Runner 领取本 Bot 的 Worker/Reviewer Job、通过独立会话执行，Outbox 按分片顺序投递到原话题。
+
+```jsonc
+"collaboration": {
+  "enabled": true,
+  "tenantId": "default",
+  "botId": "worker-a",                 // 可选；默认为 profile 名
+  "displayName": "Worker A",           // 可选
+  "allowedUsers": ["ou_owner"],        // 部署级白名单，支持 tenant:userId 或 *
+  "allowedChats": ["oc_xxx"],          // 部署级白名单，支持 tenant:chatId 或 *
+  "allowedBotIds": ["bot-a", "bot-b"], // 允许加入团队的本机 Bot
+  "allowWrites": false,                // Worker 写入需同时配置 isolatedWorkspaceRoot
+  "isolatedWorkspaceRoot": "~/.lark-dsh-bridge/collaboration/workspaces",
+  "maxConcurrency": 2,
+  "pollIntervalMs": 2000
+}
+```
+
+团队由群内 `/collab create manager=<bot> workers=<a,b> reviewers=<c,d>` 预览，创建者本人 `/collab confirm <proposalId> <token>` 确认；Owner 唯一且不可变，Manager 单选，Worker/Reviewer 多选，可按群独立配置。派单使用 `/collab dispatch <需求>`（Manager 生成计划）或 `/collab plan <JSON>`（受校验计划）；`/collab status`、`pause`、`resume`、`cancel` 管理项目。
+
+- 隔离门禁：Claude 需要 `guestCwd`，DSH 需要 `guardUrl` 与 `dsh.installDir`；Worker 写入还要求 `allowWrites` 与 `isolatedWorkspaceRoot`。隔离不达标时 Job 失败，不调用模型。
+- 成果冻结：Worker 产出按团队/项目/工作项/尝试冻结并校验 sha256；Reviewer 只读校验后给出 `PASS / REWORK / BLOCKED`，全部主张通过后才 `ACCEPTED`。
+- 交付：项目验收后按 `chunkText` 分片写入 Outbox；仅必要分片全部确认后才标记 `DELIVERED`。未知回包保留 `unknown` 等待对账，不盲目重发；重启只补投未确认分片，不重跑已冻结成果。
 
 ## Linear 连接器（P5）
 

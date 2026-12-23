@@ -1,0 +1,402 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { CollabError } from './errors.js';
+import { isolationForRole } from './isolation.js';
+
+const VERDICTS = new Set(['PASS', 'REWORK', 'BLOCKED']);
+
+function parseJsonText(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidates = [trimmed, fenced?.[1]?.trim()].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      // 尝试下一个候选
+    }
+  }
+  return null;
+}
+
+function normalizeReviewResult(result) {
+  let verdict = result?.verdict;
+  let findings = result?.findings;
+  let evidence = result?.evidence;
+  if (!VERDICTS.has(verdict)) {
+    const parsed = parseJsonText(result?.text);
+    if (parsed && VERDICTS.has(parsed.verdict)) {
+      verdict = parsed.verdict;
+      findings = parsed.findings ?? findings;
+      evidence = parsed.evidence ?? evidence;
+    }
+  }
+  if (!VERDICTS.has(verdict)) {
+    return {
+      verdict: 'BLOCKED',
+      findings: [{ issue: 'review_result_unparseable', priority: 'high' }],
+      evidence: { raw: typeof result?.text === 'string' ? result.text.slice(0, 500) : null },
+    };
+  }
+  const normalizedFindings = Array.isArray(findings) ? findings : [];
+  if (verdict === 'REWORK' && normalizedFindings.length === 0) {
+    return {
+      verdict: 'BLOCKED',
+      findings: [{ issue: 'REWORK 缺少问题清单', priority: 'high' }],
+      evidence: evidence && typeof evidence === 'object' ? evidence : {},
+    };
+  }
+  return {
+    verdict,
+    findings: normalizedFindings,
+    evidence: evidence && typeof evidence === 'object' ? evidence : {},
+  };
+}
+
+function resolveActualCost(result, job) {
+  const value = Number(result?.costUsd);
+  if (result?.costUsd !== null && result?.costUsd !== undefined && Number.isFinite(value) && value >= 0) {
+    return value;
+  }
+  const estimate = Number(job?.estimatedCostUsd);
+  return Number.isFinite(estimate) && estimate >= 0 ? estimate : 0;
+}
+
+function buildWorkerPrompt({ contract, workItem, job }) {
+  const lines = [
+    '你是协作团队中的 Worker。请严格按合同完成工作并给出可冻结的成果。',
+    `工作项：${workItem.title}`,
+    `目标：${contract.objective || workItem.objective}`,
+  ];
+  if (contract.repository) lines.push(`仓库：${contract.repository}`);
+  if (contract.baseRevision) lines.push(`基线版本：${contract.baseRevision}`);
+  if (Array.isArray(contract.allowedPaths) && contract.allowedPaths.length) {
+    lines.push(`允许写入范围：${contract.allowedPaths.join('、')}`);
+  }
+  if (Array.isArray(contract.constraints) && contract.constraints.length) {
+    lines.push(`约束：${contract.constraints.join('；')}`);
+  }
+  if (Array.isArray(contract.acceptance) && contract.acceptance.length) {
+    lines.push('验收标准：');
+    for (const item of contract.acceptance) lines.push(`- ${item}`);
+  }
+  const findings = job?.payload?.findings;
+  if (Array.isArray(findings) && findings.length) {
+    lines.push(`整改意见：${JSON.stringify(findings)}`);
+  }
+  return lines.join('\n');
+}
+
+function buildReviewerPrompt({ contract, workItem, artifacts, job, excerpts = [] }) {
+  const lines = [
+    '你是协作团队中的独立 Reviewer。请只读检查冻结成果，独立给出 PASS / REWORK / BLOCKED 结论。',
+    `工作项：${workItem.title}`,
+    `目标：${contract.objective || workItem.objective}`,
+  ];
+  if (Array.isArray(contract.acceptance) && contract.acceptance.length) {
+    lines.push('验收标准：');
+    for (const item of contract.acceptance) lines.push(`- ${item}`);
+  }
+  lines.push('冻结成果：');
+  for (const artifact of artifacts) {
+    lines.push(`- [${artifact.kind} v${artifact.version}] ${artifact.location} (${artifact.checksum})`);
+  }
+  for (const excerpt of excerpts) {
+    if (!excerpt.text) continue;
+    lines.push(`--- ${excerpt.kind} v${excerpt.version} 内容摘录 ---`);
+    lines.push(excerpt.text);
+    lines.push('--- 摘录结束 ---');
+  }
+  const reworkFindings = job.payload?.findings;
+  if (Array.isArray(reworkFindings) && reworkFindings.length) {
+    lines.push(`历史整改意见：${JSON.stringify(reworkFindings)}`);
+  }
+  lines.push('请输出 JSON：{"verdict":"PASS|REWORK|BLOCKED","findings":[],"evidence":{}}');
+  return lines.join('\n');
+}
+
+/**
+ * 本机 Job Runner：只领取当前 Bot 的 Job，在独立 session key 下调用受限 Runtime，
+ * 冻结成果后交给 WorkflowService 推进审查/整改。IPC 只提示有工作，权限仍由 DB 复核。
+ */
+export class CollaborationRunner {
+  constructor({
+    workflow, db, botId, execute, artifactStore, isolation,
+    notify = () => {}, log = null, pollIntervalMs = 2000, workRoot = null,
+  } = {}) {
+    if (!workflow || !db || !botId || typeof execute !== 'function' || !artifactStore) {
+      throw new CollabError('CollaborationRunner 参数不完整', 'invalid_config');
+    }
+    this.workflow = workflow;
+    this.db = db;
+    this.botId = botId;
+    this.execute = execute;
+    this.artifactStore = artifactStore;
+    this.isolation = isolation || { readOnlyReady: false, writeReady: false, reason: '未评估隔离状态' };
+    this.notify = notify;
+    this.log = log;
+    this.pollIntervalMs = pollIntervalMs;
+    this.workRoot = workRoot || join(artifactStore.rootDir, 'work');
+    this.stopped = true;
+    this.timer = null;
+    this.running = false;
+    this._again = false;
+  }
+
+  start() {
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.timer = setInterval(() => {
+      void this.tick().catch((err) => this._log('warn', '协作 Runner tick 失败', { error: err.message }));
+    }, this.pollIntervalMs);
+    this.timer.unref?.();
+    void this.tick().catch((err) => this._log('warn', '协作 Runner 启动 tick 失败', { error: err.message }));
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  async wake() {
+    if (this.stopped) return null;
+    return this.tick();
+  }
+
+  _log(level, message, fields = {}) {
+    if (this.log && typeof this.log[level] === 'function') {
+      this.log[level](message, { botId: this.botId, ...fields });
+    }
+  }
+
+  async _notifyRole(workItemId, jobType) {
+    try {
+      const rows = await this.db.all(
+        `SELECT target_bot_id FROM jobs
+         WHERE work_item_id = ? AND job_type = ? AND status = 'pending'`,
+        [workItemId, jobType],
+      );
+      for (const row of rows) {
+        if (row.target_bot_id === this.botId) {
+          this._again = true;
+        } else {
+          try {
+            await this.notify(row.target_bot_id, { workItemId, jobType });
+          } catch (err) {
+            this._log('warn', '通知目标 Bot 失败，等待轮询补偿', {
+              targetBotId: row.target_bot_id, error: err.message,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      this._log('warn', '查询待通知 Job 失败', { workItemId, error: err.message });
+    }
+  }
+
+  async tick() {
+    if (this.running) {
+      this._again = true;
+      return null;
+    }
+    this.running = true;
+    let processed = 0;
+    try {
+      while (true) {
+        let job;
+        try {
+          job = await this.workflow.claimJob({ botId: this.botId });
+        } catch (err) {
+          this._log('warn', '领取 Job 失败', { error: err.message });
+          break;
+        }
+        if (!job) break;
+        processed += 1;
+        await this.runJob(job);
+      }
+      return { processed };
+    } finally {
+      this.running = false;
+    }
+  }
+
+  async runJob(job) {
+    if (job.jobType === 'worker') return this._runWorker(job);
+    if (job.jobType === 'reviewer') return this._runReviewer(job);
+    return this._fail(job, `不支持的 Job 类型：${job.jobType}`);
+  }
+
+  async _fail(job, reason, actualCostUsd = 0) {
+    try {
+      await this.workflow.failJob({
+        jobId: job.jobId,
+        botId: this.botId,
+        leaseGeneration: job.leaseGeneration,
+        reason,
+        actualCostUsd,
+      });
+    } catch (err) {
+      this._log('debug', '标记 Job 失败时租约已变化', { jobId: job.jobId, error: err.message });
+    }
+    return { jobId: job.jobId, status: 'failed', reason };
+  }
+
+  _sessionKey(job, role, attemptId) {
+    return `collab:${job.teamId}:${job.projectId}:${job.workItemId}:${attemptId}:${role}:${this.botId}`;
+  }
+
+  async _runWorker(job) {
+    const gate = isolationForRole(this.isolation, 'worker');
+    if (!gate.ok) return this._fail(job, `isolation_not_ready:${gate.reason}`);
+    const view = await this.workflow.getWorkItemView(job.workItemId);
+    if (!view || view.status !== 'RUNNING') {
+      return this._fail(job, 'work_item_not_running');
+    }
+    const contract = view.contract || {};
+    const workdir = join(
+      this.workRoot,
+      String(job.projectId).replace(/[^A-Za-z0-9._-]/g, '_'),
+      String(job.workItemId).replace(/[^A-Za-z0-9._-]/g, '_'),
+      String(job.attemptId).replace(/[^A-Za-z0-9._-]/g, '_'),
+    );
+    mkdirSync(workdir, { recursive: true });
+    const sessionKey = this._sessionKey(job, 'worker', job.attemptId);
+    let result;
+    try {
+      result = await this.execute({
+        role: 'worker',
+        job,
+        workItem: view,
+        contract,
+        sessionKey,
+        workdir,
+        permissionMode: gate.permissionMode,
+        approvalPolicy: gate.approvalPolicy,
+        prompt: buildWorkerPrompt({ contract, workItem: view, job }),
+        timeoutMs: Number(contract.maxExecutionMinutes || 30) * 60_000,
+      });
+    } catch (err) {
+      return this._fail(job, `worker_execute_failed:${err.message}`);
+    }
+    if (!result || typeof result !== 'object') return this._fail(job, 'worker_empty_result');
+    const cost = resolveActualCost(result, job);
+    let frozen;
+    try {
+      frozen = this.artifactStore.freeze({
+        teamId: job.teamId,
+        projectId: job.projectId,
+        workItemId: job.workItemId,
+        attemptId: job.attemptId,
+        artifacts: result.artifacts,
+        fallbackText: result.text,
+      });
+      for (const artifact of frozen) {
+        this.artifactStore.verify(artifact.location, artifact.checksum);
+      }
+    } catch (err) {
+      return this._fail(job, `artifact_freeze_failed:${err.message}`, cost);
+    }
+    try {
+      await this.workflow.submitJob({
+        jobId: job.jobId,
+        botId: this.botId,
+        leaseGeneration: job.leaseGeneration,
+        artifacts: frozen,
+        actualCostUsd: cost,
+      });
+    } catch (err) {
+      return { jobId: job.jobId, status: 'submit_failed', reason: err.message };
+    }
+    await this._notifyRole(job.workItemId, 'reviewer');
+    return {
+      jobId: job.jobId,
+      status: 'submitted',
+      artifacts: frozen.length,
+      costUsd: cost,
+      sessionKey,
+    };
+  }
+
+  async _runReviewer(job) {
+    const gate = isolationForRole(this.isolation, 'reviewer');
+    if (!gate.ok) return this._fail(job, `isolation_not_ready:${gate.reason}`);
+    const view = await this.workflow.getWorkItemView(job.workItemId);
+    if (!view || view.status !== 'REVIEWING') {
+      return this._fail(job, 'work_item_not_reviewing');
+    }
+    let artifacts;
+    const excerpts = [];
+    try {
+      artifacts = await this.workflow.listArtifacts(job.attemptId);
+      if (artifacts.length === 0) throw new CollabError('没有可审查的冻结成果', 'artifact_missing');
+      for (const artifact of artifacts) {
+        this.artifactStore.verify(artifact.location, artifact.checksum);
+        excerpts.push({
+          kind: artifact.kind,
+          version: artifact.version,
+          text: this.artifactStore.readText(artifact.location, 6000),
+        });
+      }
+    } catch (err) {
+      return this._fail(job, `artifact_verify_failed:${err.message}`);
+    }
+    const contract = view.contract || {};
+    const sessionKey = this._sessionKey(job, 'reviewer', job.attemptId);
+    const workdir = join(
+      this.workRoot,
+      String(job.projectId).replace(/[^A-Za-z0-9._-]/g, '_'),
+      String(job.workItemId).replace(/[^A-Za-z0-9._-]/g, '_'),
+      `${String(job.attemptId).replace(/[^A-Za-z0-9._-]/g, '_')}-review`,
+    );
+    mkdirSync(workdir, { recursive: true });
+    let result;
+    try {
+      result = await this.execute({
+        role: 'reviewer',
+        job,
+        workItem: view,
+        contract,
+        artifacts,
+        sessionKey,
+        workdir,
+        permissionMode: gate.permissionMode,
+        approvalPolicy: gate.approvalPolicy,
+        prompt: buildReviewerPrompt({ contract, workItem: view, artifacts, job, excerpts }),
+        timeoutMs: Number(contract.maxExecutionMinutes || 30) * 60_000,
+      });
+    } catch (err) {
+      return this._fail(job, `reviewer_execute_failed:${err.message}`);
+    }
+    const cost = resolveActualCost(result, job);
+    const review = normalizeReviewResult(result);
+    try {
+      await this.workflow.submitReview({
+        jobId: job.jobId,
+        botId: this.botId,
+        leaseGeneration: job.leaseGeneration,
+        verdict: review.verdict,
+        findings: review.findings,
+        evidence: {
+          ...review.evidence,
+          artifacts: artifacts.map((a) => ({
+            kind: a.kind, version: a.version, checksum: a.checksum,
+          })),
+        },
+        actualCostUsd: cost,
+      });
+    } catch (err) {
+      return { jobId: job.jobId, status: 'submit_failed', reason: err.message };
+    }
+    await this._notifyRole(job.workItemId, 'worker');
+    return {
+      jobId: job.jobId,
+      status: 'reviewed',
+      verdict: review.verdict,
+      costUsd: cost,
+      sessionKey,
+    };
+  }
+}

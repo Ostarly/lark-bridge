@@ -6,6 +6,7 @@ import { AccessStore } from './access.js';
 import { ActiveRunStore } from './active-runs.js';
 import { ApprovalManager } from './approvals.js';
 import { createBridge } from './bridge.js';
+import { createCollaborationService } from './collaboration/service.js';
 import { expandHome, loadConfig } from './config.js';
 import { createCronScheduler } from './cron.js';
 import { resolveAgentRuntime } from './agent-runtime.js';
@@ -63,6 +64,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
   let guard;
   let bridge;
   let pluginRegistry = null;
+  let collaboration = null;
   try {
     initLog(join(stateDir, 'logs'));
     const cleanedMedia = cleanupOldMedia(join(stateDir, 'media'), config.attachments.ttlDays);
@@ -199,6 +201,15 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       timeoutMs: config.guest?.approvalTimeoutMs,
     });
     guard = await startGuardServer({ approvals, config, log, channel, stateDir, pluginRegistry });
+    try {
+      collaboration = await createCollaborationService({
+        config, agent, channel, approvals, guardUrl: guard.url,
+        profileInfo, stateDir, profile: profileInfo.name, log,
+      });
+    } catch (err) {
+      log.warn('初始化协作引擎失败，协作功能已禁用', { error: errorMessage(err) });
+      collaboration = null;
+    }
     bridge = createBridge({
       config,
       channel,
@@ -217,6 +228,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       linear,
       cron,
       pluginRegistry,
+      collaboration,
     });
     bridgeRef = bridge;
     await bridge.init();
@@ -247,6 +259,23 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
     }
 
     await channel.connect();
+    if (collaboration) {
+      try {
+        collaboration.start();
+        log.info('协作引擎已启动', {
+          botId: collaboration.localBotId,
+          dbPath: collaboration.dbPath,
+          isolation: {
+            readOnlyReady: collaboration.isolation.readOnlyReady,
+            writeReady: collaboration.isolation.writeReady,
+          },
+        });
+      } catch (err) {
+        log.warn('启动协作引擎失败，协作功能已禁用', { error: errorMessage(err) });
+        await collaboration.stop().catch(() => {});
+        collaboration = null;
+      }
+    }
     log.info('飞书长连接已建立', {
       profile: profileInfo.name,
       bot: channel.botIdentity?.name ?? '未知',
@@ -278,6 +307,13 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       log.info('正在退出', { profile: profileInfo.name, signal });
       cron.stop();
       bridge.shutdown();
+      if (collaboration) {
+        try {
+          await collaboration.stop();
+        } catch (err) {
+          log.warn('停止协作引擎失败', { error: errorMessage(err) });
+        }
+      }
       if (pluginRegistry) {
         try {
           await pluginRegistry.stop();
@@ -327,6 +363,13 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
     });
     return { bridge, channel, guard, cron, pluginRegistry, stateDir, profile: profileInfo.name };
   } catch (err) {
+    if (collaboration) {
+      try {
+        await collaboration.stop();
+      } catch {
+        // 尽力而为。
+      }
+    }
     if (pluginRegistry) {
       try {
         await pluginRegistry.stop();
