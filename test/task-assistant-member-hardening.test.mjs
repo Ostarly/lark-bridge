@@ -340,7 +340,7 @@ test('群权限撤销：排队后、GET 后写前均失效；成员插件获得�
     assert.equal(patches.length, 0);
     assert.equal(liveTask.completed_at, '0');
 
-    // 排队中的调用：持锁的查询因撤权结束，后续排队调用获得锁后复核拒绝且不发 GRE
+    // 持锁查询的首批 GET 已发出；撤权后等在途结束，排队的更新不能另发 GET
     allowed = true;
     const firstPromise = env.plugin.handleTool(
       guestRun({ messageId: 'om_q_hold', guestAccessCheck: () => allowed }),
@@ -359,7 +359,8 @@ test('群权限撤销：排队后、GET 后写前均失效；成员插件获得�
       { taskGuid: 'task-multi', action: 'feedback', progress: '排队后撤权' },
     );
     allowed = false;
-    gates[2].resolve({ code: 0, data: { task: liveTask } });
+    const inFlight = gates.slice(2);
+    for (const gate of inFlight) gate.resolve({ code: 0, data: { task: liveTask } });
     const [firstRes, queuedRes] = await Promise.all([firstPromise, queuedPromise]);
     assert.equal(firstRes.ok, false);
     assert.equal(firstRes.code, 'disabled');
@@ -368,7 +369,10 @@ test('群权限撤销：排队后、GET 后写前均失效；成员插件获得�
     const getUrls = env.channel.requests
       .filter((req) => req.method === 'GET')
       .map((req) => req.url);
-    assert.equal(getUrls.includes('/open-apis/task/v2/tasks/task-multi'), false);
+    assert.equal(firstRes.tasks, undefined);
+    assert.equal(inFlight.length, 4);
+    assert.equal(getUrls.length, 2 + inFlight.length);
+    assert.equal(getUrls.filter(url => url.endsWith('/task-multi')).length, 1);
     assert.equal(patches.length, 0);
     assert.equal(env.channel.sent, 0);
   } finally {

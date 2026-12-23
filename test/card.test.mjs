@@ -19,6 +19,24 @@ const TOOL_CALL_EVENT = {
   input: { command: 'pwd' },
 };
 
+test('任务卡只展示最终答复，进行中保留停止，错误保留提示，计费数据不丢失', () => {
+  const state = createRunState({ taskOnly: true, agentLabel: '任务助手', model: 'dev-model', pricing: null, stopId: 'stop' });
+  applyDshEvent(state, { type: 'text', text: '中间步骤' });
+  applyDshEvent(state, { ...TOOL_CALL_EVENT, tool: 'task_query' });
+  const running = JSON.stringify(renderCard(state));
+  assert.doesNotMatch(running, /中间步骤|本轮执行|费用|dev-model|task_query/);
+  assert.match(running, /停止/);
+  applyDshEvent(state, { type: 'final', reason: { kind: 'completed' }, text: '已创建测试任务' });
+  const done = JSON.stringify(renderCard(state));
+  assert.doesNotMatch(done, /中间步骤|本轮执行|费用|dev-model|task_query|停止/);
+  assert.match(done, /已创建测试任务/);
+  assert.equal(state.model, 'dev-model');
+  assert.equal(state.tools.length, 1);
+  const failed = JSON.stringify(renderCard({ ...state, terminal: 'error', error: '操作未确认' }));
+  assert.match(failed, /操作未确认/);
+  assert.doesNotMatch(failed, /中间步骤|已创建测试任务/);
+});
+
 test('运行中顶部蓝色+计时，完成后绿色+总用时，文本不重复', () => {
   const state = createRunState({ cwd: '/tmp', model: 'magpie/x' });
   applyDshEvent(state, { type: 'session', sessionId: 'session-abc', cwd: '/tmp' });

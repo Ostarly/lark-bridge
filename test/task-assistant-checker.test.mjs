@@ -83,6 +83,7 @@ function makeHarness({
       now,
       canSend: overrides.canSend ?? canSend ?? (() => true),
       save: overrides.save ?? save,
+      history: overrides.history,
       readTask: overrides.readTask ?? readTask,
       sendThread: overrides.sendThread ?? sendThread,
     });
@@ -828,4 +829,44 @@ test('checker：无效显式时区零读取零发送；日报时间必须落在�
   });
   await defaultZone.run(ms('2026-12-23T18:30:00+08:00'));
   assert.equal(defaultZone.calls.sends.length, 1);
+});
+
+test('巡检：历史完成降频，日报不跳过，到期复查能识别重新打开', async () => {
+  const now = ms('2026-12-23T10:00:00+08:00');
+  const h = makeHarness({ tasks: { 'guid-1': makeTask({ completed_at: String(now - 86400000) }) } });
+  const history = new Map();
+  await h.run(now, { history });
+  await h.run(now + 300000, { history });
+  assert.equal(h.calls.read.length, 1);
+  h.groupConfig.report = { time: '10:10', chatId: 'oc_g1', rootMessageId: 'om_daily' };
+  await h.run(now + 600000, { history });
+  assert.equal(h.calls.read.length, 2);
+  delete h.groupConfig.report;
+  await h.run(now + 1500000, { history, readTask: async () => makeTask() });
+  assert.equal(h.calls.sends.length, 1);
+  assert.equal(history.size, 0);
+});
+
+test('巡检：并行只预读，催前完成、改派、读取失败都以二次核实为准', async () => {
+  const now = ms('2026-12-23T10:00:00+08:00');
+  const ids = ['done', 'changed', 'failed', 'later', 'stopped'];
+  const associations = Object.fromEntries(ids.map(taskGuid => [taskGuid, makeAssociation({ taskGuid })]));
+  associations.stopped.followupStopped = true;
+  const seen = new Set();
+  let active = 0, peak = 0;
+  const h = makeHarness({ associations, tasks: async guid => {
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    if (!seen.has(guid)) { seen.add(guid); return makeTask({ guid }); }
+    if (guid === 'done') return makeTask({ guid, completed_at: String(now) });
+    if (guid === 'failed') throw new Error('offline');
+    if (guid === 'later') return makeTask({ guid, due: { timestamp: String(now + 10000) } });
+    return makeTask({ guid, members: [{ role: 'assignee', type: 'user', id: 'ou_new' }] });
+  } });
+  await h.run(now);
+  assert.equal(peak, 4);
+  assert.equal(seen.has('stopped'), false);
+  assert.equal(h.calls.sends.length, 1);
+  assert.equal(h.calls.sends[0].mentions[0].openId, 'ou_new');
 });

@@ -134,7 +134,7 @@ function gatedRunTaskFactory(calls, releases) {
   };
 }
 
-async function setupBridge({ pluginRegistry, runTaskFactory, relaySecret = null } = {}) {
+async function setupBridge({ pluginRegistry, runTaskFactory, relaySecret = null, groupOnFinish = 'off' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'lb-plugin-bridge-'));
   const channel = new FakeChannel();
   const store = new SessionStore(join(dir, 'sessions.json'));
@@ -151,7 +151,7 @@ async function setupBridge({ pluginRegistry, runTaskFactory, relaySecret = null 
       permissionMode: 'workspace-write',
       guest: { approvalTimeoutMs: 500 },
       attachments: { maxInboundMb: 50, maxOutboundMb: 50, maxTotalMb: 100, maxPerMessage: 10, ttlDays: 7 },
-      notify: { groupOnFinish: 'off' },
+      notify: { groupOnFinish },
       relay: { enabled: Boolean(relaySecret) },
       timeouts: { idleMinutes: 0, maxTurnMinutes: 0 },
     },
@@ -1253,4 +1253,56 @@ test('群验收：汇总仅调用一次插件，停用不退回模型；建任�
   available = true;
   await send('帮我开发任务插件');
   assert.deepEqual(JSON.parse(env.calls[3].runEnv.LARK_BRIDGE_PLUGIN_TOOLS).map((t) => t.name), ['other_tool']);
+});
+
+test('任务卡：短成功只发结果，普通对话、失败、终态更新失败仍通知', async (t) => {
+  let ok = true, failUpdate = false, slow = false;
+  const clock = Date.now;
+  let elapsed = 0;
+  t.mock.method(Date, 'now', () => clock() + elapsed);
+  const registry = {
+    taskConfigured: () => true,
+    toolsForRun: () => ['task_summary', 'task_create'].map(name => ({ name, description: name, inputSchema: VALID_SCHEMA })),
+    handleTool: async () => {
+      if (slow) elapsed += 60_000;
+      return { ok, text: '今日完成 1' };
+    },
+  };
+  const env = await setupBridge({ pluginRegistry: registry, groupOnFinish: 'all' });
+  t.after(env.cleanup);
+  const cards = [];
+  env.channel.stream = async (chatId, input) => {
+    cards.push(input.card.initial);
+    const promise = input.card.producer({ messageId: 'om_card', async update(card) {
+      if (failUpdate && !card.config.streaming_mode) throw new Error('update failed');
+      cards.push(card);
+    } });
+    env.channel.streams.push(promise);
+    return promise;
+  };
+  let count = 0;
+  async function send(content) {
+    env.channel.handlers.message(groupMsg({ content, messageId: `om_card_${++count}` }));
+    await env.channel.waitForStreams(count);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await send('总结今日任务');
+  await send('创建一个测试任务');
+  assert.equal(env.channel.sent.length, 0);
+  assert.match(JSON.stringify(cards), /今日完成 1/);
+  assert.ok(cards.every(card => card.header.title.content.startsWith('任务助手')));
+  assert.doesNotMatch(JSON.stringify(cards), /预估费用|本次费用|本轮执行/);
+  await send('排查任务插件日志');
+  assert.match(env.channel.sent[0].input.text, /跑完了/);
+  ok = false;
+  await send('总结今日任务');
+  assert.match(env.channel.sent[1].input.text, /出错了/);
+  ok = true;
+  failUpdate = true;
+  await send('总结今日任务');
+  assert.match(env.channel.sent[2].input.text, /跑完了/);
+  failUpdate = false;
+  slow = true;
+  await send('总结今日任务');
+  assert.match(env.channel.sent[3].input.text, /跑完了/);
 });
