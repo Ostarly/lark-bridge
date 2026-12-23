@@ -112,4 +112,21 @@ test('buildTaskPrompt：peers 列表与协作上下文', () => {
   assert.ok(prompt.includes('- bot3'));
   assert.ok(prompt.includes('ask_peer'));
   assert.ok(prompt.includes('lark-bridge relay ask'));
+  assert.ok(prompt.includes('直接用 ask_peer 把任务和验收标准发给它'));
+});
+
+test('buildTaskPrompt：群聊本人消息带 chatId、身份校验与读群历史指引', () => {
+  const ctx = {
+    guest: false,
+    isOwner: true,
+    scope: 'oc_group:om_root',
+    chatId: 'oc_group',
+    msg: { chatType: 'group', senderName: '谭淦荣', content: '按群里确认的方案执行' },
+    taskText: '按群里确认的方案执行',
+    attachments: [],
+  };
+  const prompt = buildTaskPrompt(ctx, { cwd: '/tmp' });
+  assert.ok(prompt.includes('聊天类型：飞书群聊（chatId=oc_group）'));
+  assert.ok(prompt.includes('已由桥校验为本人'));
+  assert.ok(prompt.includes('lark-cli im +chat-messages-list --chat-id oc_group'));
 });
