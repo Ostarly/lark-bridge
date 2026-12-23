@@ -723,6 +723,23 @@ function messageContent(item) {
     : item?.content?.text ?? item?.body?.content ?? item?.summary ?? '';
 }
 
+function messageLinkMeta(item) {
+  const link = item.message_app_link;
+  if (item.deleted || typeof link !== 'string') return '';
+  if (!/^https:\/\/applink\.(feishu\.cn|larksuite\.com)\/[^\s\]]+$/.test(link)) return '';
+  return `[message_app_link=${link}]`;
+}
+
+function truncateMessage(content) {
+  // 截断点落在原链内时整段省略，避免丢失定位参数后跳到错误的消息。
+  let end = MESSAGE_CONTENT_LIMIT;
+  if (content.length > end) {
+    const start = content.lastIndexOf('[message_app_link=', end);
+    if (start >= 0 && content.indexOf(']', start) >= end) end = start;
+  }
+  return truncate(content, end);
+}
+
 function formatSearchResult(data) {
   const items =
     (Array.isArray(data?.items) && data.items) ||
@@ -738,8 +755,9 @@ function formatSearchResult(data) {
     const time = item.create_time || item.createTime || '';
     const messageId = item.message_id || item.messageId || '';
     const content = messageContent(item);
+    const meta = [messageId && `[message_id=${messageId}]`, messageLinkMeta(item)].filter(Boolean).join(' ');
     lines.push(
-      `- [${chat}] ${sender}${time ? ` (${time})` : ''}${messageId ? ` [message_id=${messageId}]` : ''}: ${truncate(String(content).replace(/\s+/g, ' '), 400)}`,
+      `- [${chat}] ${sender}${time ? ` (${time})` : ''}${meta ? ` ${meta}` : ''}: ${truncate(String(content).replace(/\s+/g, ' '), 400)}`,
     );
   }
   return lines.join('\n');
@@ -751,7 +769,7 @@ function formatMessageBlock(item, indent = '') {
   const time = item.create_time || item.createTime || '';
   const messageId = item.message_id || item.messageId || '';
   const content = String(messageContent(item)).trim();
-  const meta = [chat && `群聊：${chat}`, time && `时间：${time}`, messageId && `message_id：${messageId}`]
+  const meta = [chat && `群聊：${chat}`, time && `时间：${time}`, messageId && `message_id：${messageId}`, messageLinkMeta(item)]
     .filter(Boolean)
     .join(' · ');
   const lines = [`${indent}【${sender}】${meta ? `\n${indent}${meta}` : ''}`];
@@ -807,8 +825,8 @@ export async function searchFeishuMessages({ cliPath, query, limit = 10, log }) 
   }
   const data = res.json?.data ?? res.json;
   const pretty = formatSearchResult(data);
-  const content = pretty || truncate(JSON.stringify(data ?? res.stdout, null, 2), MESSAGE_CONTENT_LIMIT);
-  return { ok: true, content: truncate(content, MESSAGE_CONTENT_LIMIT) };
+  const content = pretty || JSON.stringify(data ?? res.stdout, null, 2);
+  return { ok: true, content: truncateMessage(content) };
 }
 
 /** 按 message_id 读取完整消息正文（含展开的卡片文本、话题回复等）。 */
@@ -831,6 +849,6 @@ export async function readFeishuMessage({ cliPath, messageId, log }) {
   }
   const data = res.json?.data ?? res.json;
   const pretty = formatMessageDetail(data);
-  const content = pretty || truncate(JSON.stringify(data ?? res.stdout, null, 2), MESSAGE_CONTENT_LIMIT);
-  return { ok: true, content: truncate(content, MESSAGE_CONTENT_LIMIT) };
+  const content = pretty || JSON.stringify(data ?? res.stdout, null, 2);
+  return { ok: true, content: truncateMessage(content) };
 }

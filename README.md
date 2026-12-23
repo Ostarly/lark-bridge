@@ -237,7 +237,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 - **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image` 时，读取访客自己消息里发送的附件（下载到本轮附件目录）免授权；其它本机读取按路径和工具判断，工作区普通文件等低风险请求可自动放行，其余向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝本次 / 本轮拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号> [round]`、`/deny <编号> [round]`。本轮放行按类型独立生效（读文件 / 读文档 / 改文档 / 消息检索及全文 / 群内发文件互不连带）；**本轮拒绝**会拒绝本轮后续所有数据访问请求，不再生成授权卡，并让其它挂起的授权卡失效。
 - **飞书文档**：访客通过 `feishu_read_doc` 工具（DSH 插件或桥 MCP）读取。支持 `docx` / `doc` / `wiki`（自动解包底层类型）/ `sheets`（支持 `?sheet=` 与 `?range=`）/ `base` / `slides` / `mindnotes` / `minutes` / `file` 链接；访客在自己消息里发出的文档链接、文档协作者包含该群、或链接分享为组织内可读/公开可读时自动放行；否则向本人发起授权。判断用本机 `lark-cli` 的本人 user 身份查询。
 - **飞书文档修改**：`feishu_update_doc` 仅支持 docx 或指向 docx 的 wiki。`title` 单独更新页面根块；`replacements` 只匹配原始正文，不跨提及等非文本元素。重叠取最靠前、同起点最长的原文。正文分页异常时不写入，已写入部分块时报告部分完成。访客自己发来或已向群开放的文档免单独审批，其它文档默认需本人批准修改。
-- **飞书消息**：`feishu_search_messages` 返回摘要和消息 ID；`feishu_read_message` 按 ID 展开正文及话题回复。访客结果脱敏并做出口审计，敏感或无法完整审计时转本人授权。`get_recent_notices` 按需读取当前聊天最近 7 天的定时通报（最多 3 条）。
+- **飞书消息**：`feishu_search_messages` 返回摘要和消息 ID；`feishu_read_message` 按 ID 展开正文及话题回复。引用历史消息只可原样使用该条消息的 `message_app_link`（保留全部参数），不按 ID 拼接，不用正文链接或父消息链接代替。摘要缺链接时在权限内按 ID 回查；已删除、无权或仍缺链接则注明「未取得原消息链接」，只列可公开的群名、时间、发送人和检索关键词。访客结果脱敏并做出口审计，敏感或无法完整审计时转本人授权。`get_recent_notices` 按需读取当前聊天最近 7 天的定时通报（最多 3 条）。
 - **会话隔离**：访客会话按「群 + 话题 + 用户」独立，不与本人共用上下文；卡片顶部带「访客只读」标签，等待授权时状态变为「等待本人授权」。
 - **前置授权**：本机 `lark-cli` 需绑定本人 user 身份并授权以下 scope：`docs:permission.member:retrieve`、`docs:permission.setting:read`、`search:message`；文档读取另需 `docx:document:readonly`、`sheets:spreadsheet:read`、`wiki:node:retrieve`（`base` / `slides` / `minutes` / `mindnotes` / `file` 按 CLI 返回的 missing scope 补授权）。命令：
   ```bash

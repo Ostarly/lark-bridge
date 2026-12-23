@@ -51,6 +51,7 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
       : [
           '如果用户消息里有「这个/它/刚才/上面」等指代、而你没有看到上文，先调用 get_recent_notices 查看当前聊天最近的定时任务通报，再回答；正常问题不需要调用。',
         ]),
+    '引用飞书历史消息只用该条消息元数据的 message_app_link，原样保留全部参数。禁止拼接、猜测、改写链接，不能用正文或父消息的链接代替。摘要缺链接时，在权限内按 message_id 调用 feishu_read_message 回查并逐条核对；已删除、无权读取、链接被脱敏或截断、仍无原链时，注明「未取得原消息链接」，仅列可公开的群名、时间、发送人和检索关键词。',
     '</bridge_context>',
     '',
     ...(ctx.quotedMessage

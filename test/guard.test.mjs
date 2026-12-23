@@ -84,10 +84,16 @@ if (args[0] === 'docs' && args[1] === '+fetch') {
   out({ ok: true, data: { document: { content: '# 测试文档 ' + (flag('--doc') || '') } } });
 }
 if (args[0] === 'im' && args[1] === '+messages-search') {
-  out({ ok: true, data: { items: [{ message_id: 'om_search_1', chat_name: '产品群', sender: { name: '张三' }, create_time: '123', content: 'hello search' }] } });
+  out({ ok: true, data: { items: [{ message_id: 'om_search_1', message_app_link: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_test&position=4&extra=a%2Fb', chat_name: '产品群', sender: { name: '张三' }, create_time: '123', content: 'hello search' }] } });
 }
 if (args[0] === 'im' && args[1] === '+messages-mget') {
-  out({ ok: true, data: { messages: [{ message_id: flag('--message-ids'), chat_name: '产品群', sender: { name: '张三' }, create_time: '123', content: '完整正文', thread_replies: [{ message_id: 'om_reply', sender: { name: '李四' }, content: '话题结论' }] }] } });
+  const id = flag('--message-ids');
+  out({ ok: true, data: { messages: [{
+    message_id: id, chat_name: '产品群', sender: { name: '张三' }, create_time: '123',
+    content: id === 'om_long' ? '文'.repeat(19870) : '完整正文',
+    thread_replies: [{ message_id: 'om_reply', sender: { name: '李四' }, content: '话题结论',
+      message_app_link: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_test&position=456&extra=a%2Fb' }],
+  }] } });
 }
 out({ ok: false, error: { message: 'fake lark-cli unsupported: ' + args.join(' ') } });
 `,
@@ -519,6 +525,7 @@ test('guard server：消息搜索出口审计命中敏感时转本人授权，�
     res = await req;
     assert.ok(res.content.includes('hello search'));
     assert.ok(res.content.includes('message_id=om_search_1'));
+    assert.ok(res.content.includes('[message_app_link=https://applink.feishu.cn/client/chat/open?openChatId=oc_test&position=4&extra=a%2Fb]'));
     assert.ok(res.content.includes('经本人授权返回'));
   } finally {
     await guard.close();
@@ -552,7 +559,13 @@ test('guard server：按 message_id 读取完整消息，访客同样走出口�
     assert.ok(res.content.includes('完整正文'));
     assert.ok(res.content.includes('话题结论'));
     assert.ok(res.content.includes('om_search_1'));
+    assert.ok(res.content.includes('message_id：om_reply · [message_app_link=https://applink.feishu.cn/client/chat/open?openChatId=oc_test&position=456&extra=a%2Fb]'));
     assert.equal(auditCalls, 0);
+
+    // 详情总长度限制落在回复的原链中间时，保留 ID 便于回查，不暴露残缺链接。
+    res = await post(guard.url, '/feishu/message', { token: 'owner-token', messageId: 'om_long' });
+    assert.match(res.content, /om_reply.*\n…（内容过长，已截断）/);
+    assert.doesNotMatch(res.content, /message_app_link|https:/);
 
     // 访客需要审计
     approvals.registerRun('guest-token', guestRun());

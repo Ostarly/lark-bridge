@@ -9,7 +9,7 @@ export const TOOL_SPECS = {
   },
   feishu_search_messages: {
     description:
-      '以本人身份按关键词搜索飞书消息（只读，不会发送消息）。返回摘要、发送人、群聊、时间与 message_id；需要完整正文或卡片内容时，用返回的 message_id 调用 feishu_read_message。本人直接可用，访客结果会自动脱敏并做出口审计，命中敏感内容需本人授权。',
+      '以本人身份按关键词搜索飞书消息（只读，不会发送消息）。返回摘要、发送人、群聊、时间、message_id 和可用的原文链接 message_app_link；缺少原链或需要完整正文时，用返回的 message_id 调用 feishu_read_message。本人直接可用，访客结果会自动脱敏并做出口审计，命中敏感内容需本人授权。',
     properties: {
       query: { type: 'string', description: '搜索关键词' },
       limit: { type: 'number', description: '返回条数（默认 10，最大 20）' },
@@ -18,7 +18,7 @@ export const TOOL_SPECS = {
   },
   feishu_read_message: {
     description:
-      '按 message_id 读取一条飞书消息的完整正文（含交互卡片展开文本、话题回复等）。可配合 feishu_search_messages 返回的 message_id 使用。本人直接可用，访客结果会自动脱敏并做出口审计，命中敏感内容需本人授权。',
+      '按 message_id 读取一条飞书消息的完整正文（含交互卡片展开文本、话题回复等）。可按搜索返回的 message_id 回查，原文链接仅使用对应消息的 message_app_link（如有），不得自行拼接。本人直接可用，访客结果会自动脱敏并做出口审计，命中敏感内容需本人授权。',
     properties: {
       message_id: { type: 'string', description: '飞书消息 message_id（om_ 开头）' },
     },
