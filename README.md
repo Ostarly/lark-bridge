@@ -78,8 +78,7 @@ chmod 600 ~/.lark-dsh-bridge/config.json
 - 可选 `guest.approvalTimeoutMs`：授权卡等待时长（毫秒，默认 120000）。
 - 可选 `guest.openAllGroups`：默认 `true`，所有群默认开启访客只读（无需逐群 `/allow group`）；可用 `/revoke group` 把单个群加入不可读例外，设为 `false` 可恢复逐群开关。
 - 可选 `guest.autoApprove`：按「群 + 访客 openId」免授权的白名单数组（字段 `chatId`、`openId`、`label`）。命中后该访客在该群的本地文件读取、飞书文档读取与修改免单独审批；飞书消息仍走出口审计。不能写本地文件或发送附件。
-- `dsh-home` 自动创建在 `~/.lark-dsh-bridge/dsh-home/`，软链 `~/.dsh/settings.yaml`、`~/.dsh/.env`，
-  并生成 headless profile 的模型 patch。
+- `dsh-home` 自动创建在对应 profile 的状态目录下。首次启动链接 `~/.dsh/settings.yaml` 和 `~/.dsh/.env`；DSH 导入设置后会生成 `settings.yaml.imported`，桥不再重复链接旧设置。重启仅维护 headless patch 里的默认模型和桥守卫，保留 DSH 写入的供应商及其他配置。无法解析已有 patch 时停止启动，不覆盖原文件。
 - 可选 `timeouts`：`idleMinutes`（无 agent 输出多久算卡住，默认 30）与 `maxTurnMinutes`（整轮上限，默认 240）；`0` 关闭对应超时。触发后卡片显示“已超时”，并继续处理排队消息；等待本人授权时暂停空闲计时。
 - 可选 `attachments`：入站/出站单文件上限（默认 50MB）、入站单消息总量上限（默认 100MB）、单消息最多附件数（默认 10）、附件保留天数（默认 7）。
 - 可选 `notify.groupOnFinish`：`all`（默认，done/error/timeout/interrupted 都通知）、`success`（仅成功）、`off`。
