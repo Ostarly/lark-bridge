@@ -38,6 +38,17 @@ test('buildTaskPrompt：附件路径与本人 CLI 工具说明；访客不带 CL
   assert.ok(!gp.includes('send_attachment'));
 });
 
+test('历史消息原链约束覆盖本人和访客的群聊、私聊', () => {
+  for (const isOwner of [true, false]) {
+    for (const chatType of ['group', 'p2p']) {
+      const prompt = buildTaskPrompt({ isOwner, guest: !isOwner, msg: { chatType, content: '查原话' } });
+      assert.match(prompt, /message_app_link.*原样.*禁止拼接/);
+      assert.match(prompt, /message_id.*feishu_read_message.*未取得原消息链接/);
+      if (!isOwner) assert.doesNotMatch(prompt, /lark-cli/);
+    }
+  }
+});
+
 test('群完成通知：状态文案、开关与 @ 触发人', async () => {
   assert.equal(groupFinishText({ terminal: 'done' }), '✅ 这轮跑完了');
   assert.ok(groupFinishText({ terminal: 'error' }).includes('出错'));

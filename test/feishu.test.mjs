@@ -213,6 +213,22 @@ test('多维表格、演示文稿、思维笔记、妙记和云盘文件按类�
   assert.equal(file.content, '文件文本内容');
 });
 
+test('消息原链只取本条元数据，回复不继承，已删除或缺字段时不拼接', () => {
+  const root = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_a&position=5&extra=a%2Fb';
+  const reply = 'https://applink.larksuite.com/client/chat/open?openChatId=oc_b&position=8';
+  const text = formatMessageDetail({ messages: [{
+    message_id: 'om_root', message_app_link: root, content: '主消息',
+    thread_replies: [
+      { message_id: 'om_reply', message_app_link: reply, content: '回复' },
+      { message_id: 'om_missing', chat_id: 'oc_a', message_position: 9, content: 'https://example.com/doc' },
+      { message_id: 'om_deleted', deleted: true, message_app_link: root },
+    ],
+  }] });
+  assert.deepEqual(text.match(/https:\/\/applink\.[^\s\]]+/g), [root, reply]);
+  assert.equal(text.match(/message_app_link/g)?.length, 2);
+  assert.ok(text.includes('https://example.com/doc'));
+});
+
 test('formatMessageDetail 展示话题回复及未展开标记', () => {
   const text = formatMessageDetail({
     messages: [
