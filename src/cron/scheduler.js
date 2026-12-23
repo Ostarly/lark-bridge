@@ -72,7 +72,7 @@ export function createCronScheduler({
   async function deliver(job, text, errors) {
     try {
       if (typeof sendText !== 'function') throw new Error('未配置消息发送器');
-      await sendText(job.chatId, text);
+      await sendText(job.chatId, text, job);
     } catch (err) {
       errors.push(errorMessage(err).slice(0, 500));
       log.warn('定时任务通知失败', { profile, job: job.id });

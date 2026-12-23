@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { log, errorMessage } from './log.js';
+import { appendNotice } from './notices.js';
 import { legacyDshRuntime } from './agent-runtime.js';
 import { buildTaskResult } from './tasks/result.js';
 import { executeTask } from './tasks/execution.js';
@@ -54,8 +55,18 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
     `用户：${ctx.displaySenderName || ctx.msg.senderName || '用户'}`,
     `工作目录：${cwd}`,
     `时间：${now}`,
+    '如果用户消息里有「这个/它/刚才/上面」等指代、而你没有看到上文，先调用 get_recent_notices 查看当前聊天最近的定时任务通报，再回答；正常问题不需要调用。',
     '</bridge_context>',
     '',
+    ...(ctx.quotedMessage
+      ? [
+          '<quoted_message>',
+          `用户回复了 ${ctx.quotedMessage.sender || '一条消息'} 的消息：`,
+          ctx.quotedMessage.content,
+          '</quoted_message>',
+          '',
+        ]
+      : []),
     ...(ctx.attachments?.length
       ? [
           '<attachments>',
@@ -402,7 +413,21 @@ export function createBridge({
       ctx.onTaskReject = reject;
     });
     queues.schedulePreparation(scope, ctx);
-    return done;
+    const result = await done;
+    try {
+      if (result?.output) {
+        appendNotice(stateDir, {
+          chatId,
+          jobId,
+          jobName,
+          text: result.output,
+          sentAt: Date.now(),
+        });
+      }
+    } catch (err) {
+      log.warn('保存定时任务通报失败', { job: jobId, error: errorMessage(err) });
+    }
+    return result;
   }
 
   async function init() {
@@ -537,6 +562,25 @@ export function createBridge({
       };
       const text = (msg.content ?? '').trim();
       ctx.text = text;
+
+      const quotedId =
+        msg.replyToMessageId ||
+        (msg.rootId && msg.rootId !== msg.messageId ? msg.rootId : undefined);
+      if (quotedId && typeof channel.fetchMessage === 'function') {
+        try {
+          const quoted = await channel.fetchMessage(quotedId);
+          const quotedText = String(quoted?.content ?? '').trim();
+          if (quotedText) {
+            const maxLen = 8000;
+            ctx.quotedMessage = {
+              sender: quoted.senderName || (quoted.senderIsBot ? '机器人' : '用户'),
+              content: quotedText.length > maxLen ? `${quotedText.slice(0, maxLen)}…` : quotedText,
+            };
+          }
+        } catch (err) {
+          log.debug('读取被回复消息失败', { messageId: quotedId, error: errorMessage(err) });
+        }
+      }
 
       if (text.startsWith('/') && (await handleCommand(ctx, text))) return;
 

@@ -74,6 +74,21 @@ test('群完成通知：状态文案、开关与 @ 触发人', async () => {
   });
 });
 
+test('buildTaskPrompt：回复消息时带上被回复内容', () => {
+  const ctx = {
+    guest: true,
+    isOwner: false,
+    scope: 'oc_1:om_root:guest:ou_g',
+    msg: { senderName: '访客', content: '我需要手动去创建吗' },
+    quotedMessage: { sender: '小多助手', content: ' Hannah 1.0 过审 → 应建「iOS 多包1.1」工作项' },
+  };
+  const prompt = buildTaskPrompt(ctx, { cwd: '/tmp' });
+  assert.ok(prompt.includes('<quoted_message>'));
+  assert.ok(prompt.includes('小多助手'));
+  assert.ok(prompt.includes('Hannah 1.0 过审'));
+  assert.ok(prompt.indexOf('<quoted_message>') < prompt.indexOf('我需要手动去创建吗'));
+});
+
 test('buildTaskPrompt：peers 列表与协作上下文', () => {
   const ctx = {
     guest: false,

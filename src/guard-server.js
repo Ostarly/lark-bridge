@@ -12,6 +12,7 @@ import {
 import { normalizeUpdateInput, updateFeishuDoc } from './feishu-doc-write.js';
 import { errorMessage, log as defaultLog } from './log.js';
 import { formatBytes } from './media.js';
+import { listRecentNotices } from './notices.js';
 
 const GUEST_AUTO_ALLOW = new Set([
   'web_search',
@@ -21,6 +22,7 @@ const GUEST_AUTO_ALLOW = new Set([
   'feishu_read_doc',
   'feishu_search_messages',
   'feishu_update_doc',
+  'get_recent_notices',
 ]);
 const GUEST_APPROVAL_TOOLS = new Set(['read', 'read_image', 'glob', 'grep']);
 const GUEST_ALLOWED_TOOLS = new Set([...GUEST_AUTO_ALLOW, ...GUEST_APPROVAL_TOOLS]);
@@ -132,7 +134,7 @@ function sendJson(res, status, body) {
  * 本地 127.0.0.1 HTTP 服务：给桥专用 DSH 里的 guard 插件回调。
  * 只接受携带本次 run token 的请求；token 在 spawn 时通过环境变量注入。
  */
-export async function startGuardServer({ approvals, config, log = defaultLog, channel }) {
+export async function startGuardServer({ approvals, config, log = defaultLog, channel, stateDir }) {
   const cliPath = resolveLarkCliPath(config);
 
   const server = createServer(async (req, res) => {
@@ -264,6 +266,14 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
           errors: errors.length,
         });
         sendJson(res, 200, { ok: errors.length === 0, sent, errors });
+        return;
+      }
+
+      if (pathname === '/notices') {
+        const notices = stateDir
+          ? listRecentNotices(stateDir, run.chatId, { limit: body.limit })
+          : [];
+        sendJson(res, 200, { ok: true, notices });
         return;
       }
 

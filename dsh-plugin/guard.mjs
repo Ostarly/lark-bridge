@@ -12,6 +12,7 @@ const AUTO_ALLOW = new Set([
   'feishu_read_doc',
   'feishu_search_messages',
   'feishu_update_doc',
+  'get_recent_notices',
 ]);
 const APPROVAL_TOOLS = new Set(['read', 'read_image', 'glob', 'grep']);
 
@@ -131,6 +132,43 @@ export function apply(ctx) {
           return r.content || '（没有找到消息）';
         } catch (err) {
           return `无法搜索消息：${err.message}`;
+        }
+      },
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'get_recent_notices',
+      description:
+        '查看当前聊天最近由定时任务自动推送的通报/报告（默认最近 3 条，7 天内）。当用户说「这个/它/刚才那个」等指代、而消息里没有引用上文时，先调用它补齐上下文再回答；正常问题不需要调用。',
+      parameters: {
+        limit: { type: 'number', description: '返回条数（默认 3，最大 3）' },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value) }],
+      },
+      async execute(args, exec) {
+        try {
+          const r = await post('/notices', { limit: args?.limit }, exec.signal);
+          if (!r.ok) return `无法读取最近通报：${r.error || '未知错误'}`;
+          const list = Array.isArray(r.notices) ? r.notices : [];
+          if (list.length === 0) return '当前聊天最近 7 天没有定时任务推送的通报。';
+          return list
+            .map((notice) => {
+              const time = notice?.sentAt
+                ? new Date(notice.sentAt).toLocaleString('zh-CN', {
+                    timeZone: 'Asia/Shanghai',
+                    hour12: false,
+                  })
+                : '未知时间';
+              const title = notice?.jobName || notice?.jobId || '定时任务';
+              return `【${time} · ${title}】\n${notice?.text || ''}`;
+            })
+            .join('\n\n');
+        } catch (err) {
+          return `无法读取最近通报：${err.message}`;
         }
       },
     }),
