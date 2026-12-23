@@ -145,11 +145,28 @@ Claude owner 和访客都由同一个 stdio MCP server 提供工具：
 
 `lark-bridge linear discover` 可列出可用的 team/project；`lark-bridge linear test` 测连通性。未终态 issue 存在 `linear-pending.json`，桥重启后会对账；卡片和写入 Linear 的 footer 费用同样来自 Magpie / provider 单价。
 
+## GitHub 仓库凭据
+
+`bin/lark-bridge-github` 按仓库匹配 token，配置保存在 `~/.lark-dsh-bridge/github-tokens.json`（600，不入库）。规则支持 `<owner>/<repo>`（优先）、`<owner>/*`、`*`。
+
+```bash
+bin/lark-bridge-github set Ostarly/lark-bridge --token-file ~/.lark-dsh-bridge/github.token
+bin/lark-bridge-github list
+bin/lark-bridge-github resolve --repo Ostarly/lark-bridge     # 只显示命中的规则，不打印 token
+bin/lark-bridge-github whoami --repo Ostarly/lark-bridge
+bin/lark-bridge-github gh --repo Ostarly/lark-bridge -- pr view 38
+```
+
+- `--repo` 省略时从当前目录的 git origin 识别。
+- `gh` 子命令自动把对应 token 注入 `GH_TOKEN` / `GITHUB_TOKEN` 环境变量并设置 `GH_REPO`，不把 token 写到命令行或输出；`gh` 可执行文件查找顺序：`LARK_BRIDGE_GH` 环境变量、`~/.lark-dsh-bridge/bin/gh`、常见 PATH 位置。
+- 本人任务的 prompt 已内置该工具用法，切换模型后也不需要重新寻找 token。
+
 ## 常驻运行（macOS launchd）
 
 ```bash
 node bin/lark-bridge service install [--profile <name>]        # 安装并启动（加 --dry-run 只打印 plist）
 node bin/lark-bridge service start|stop|status|uninstall [--profile <name>]
+node bin/lark-bridge service restart [--profile <name>] [--delay 8]
 node bin/lark-bridge service logs [--profile <name>] [-n 80]
 ```
 
@@ -157,6 +174,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 - **安装前必须停掉手动运行的同 profile 桥**（例如当前 `node src/main.js` 或 DSH 后台任务）：飞书长连接是集群模式，同一 app 两个连接会分流事件。每个 profile 有 `bridge.lock` 单实例锁防止双开。
 - 多 bot 时每个 bot 一个 profile + 一个 launchd 服务，互不影响。
 - 运行时会把正在执行的 run 写入 `active-runs.json`；桥崩溃/重启后会清理遗留 agent 进程，并尽量把旧卡片更新为“任务已中止（桥重启）”。
+- **重启用 `service restart`**：它起一个 detached 的短命 shell，延迟若干秒后执行一次 `launchctl kickstart -k`，先让当前回复发出去。不要用 `launchctl submit` 安排重启：`submit` 创建的任务会被 launchd 保活，反复执行 kickstart 会让桥陷入重启循环。
 
 ## 命令
 
@@ -292,6 +310,8 @@ npm test
 | `~/.lark-dsh-bridge/relay-peers/` | 本机各桥 profile 注册的 bot 名称（用于自动发现） |
 | `~/.lark-dsh-bridge/linear.secret` | Linear personal API key（600，用户提供） |
 | `~/.lark-dsh-bridge/linear-pending.json` | 未终态 Linear issue 记录（重启对账用） |
+| `~/.lark-dsh-bridge/github-tokens.json` | GitHub 仓库 → token 规则（600） |
+| `~/.lark-dsh-bridge/bin/gh` | 桥使用的 gh 可执行文件（存在时优先于 PATH） |
 | `~/.lark-dsh-bridge/cron-jobs.json` | 内置定时任务定义（用户维护，600） |
 | `~/.lark-dsh-bridge/cron-state.json` | 定时任务最近运行状态与调度基线（600） |
 | `~/.lark-dsh-bridge/cron-history.json` | 定时任务执行历史（最近 200 条，600） |

@@ -1087,7 +1087,7 @@ export function createBridge({
             permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
             approvalPolicy: ctx.isOwner ? undefined : 'never',
             guardUrl, token, profile,
-            task: buildTaskPrompt(ctx, { cwd, agentCwd }),
+            task: buildTaskPrompt(ctx, { cwd, agentCwd, profile: profile || 'default' }),
             onEvent,
           }),
         });

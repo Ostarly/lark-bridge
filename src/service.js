@@ -1,9 +1,10 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 export const SERVICE_PREFIX = 'com.ostarly.lark-bridge';
+export const DEFAULT_RESTART_DELAY_SEC = 8;
 
 export function serviceLabel(profile) {
   return `${SERVICE_PREFIX}.${profile}`;
@@ -179,6 +180,50 @@ export function startService({ profile, homeDir = homedir() } = {}) {
   if (!existsSync(file)) throw new Error(`未找到 launchd plist：${file}，先执行 service install`);
   const boot = runLaunchctl(['bootstrap', domain, file]);
   return { label, started: true, output: boot.stdout };
+}
+
+/**
+ * 构造一次性延迟重启命令：detached 的 sh 睡够延迟后直接 kickstart，
+ * 而不是 launchctl submit（submit 创建的任务会被 launchd 保活，反复触发重启）。
+ */
+export function restartServiceCommand({
+  profile,
+  delaySec = DEFAULT_RESTART_DELAY_SEC,
+  uid = process.getuid?.(),
+} = {}) {
+  if (!/^[A-Za-z0-9._-]+$/.test(String(profile ?? ''))) {
+    throw new Error('profile 名称不合法');
+  }
+  const delay = delaySec === undefined ? DEFAULT_RESTART_DELAY_SEC : Number(delaySec);
+  if (!Number.isInteger(delay) || delay < 0 || delay > 300) {
+    throw new Error('--delay 需为 0–300 的整数秒');
+  }
+  const label = serviceLabel(profile);
+  return {
+    label,
+    delaySec: delay,
+    file: '/bin/sh',
+    args: [
+      '-c',
+      'sleep "$1"; exec /bin/launchctl kickstart -k "$2"',
+      'lark-bridge-restart',
+      String(delay),
+      `gui/${uid}/${label}`,
+    ],
+  };
+}
+
+export function restartService({
+  profile,
+  delaySec = DEFAULT_RESTART_DELAY_SEC,
+  uid = process.getuid?.(),
+  spawnImpl = spawn,
+} = {}) {
+  assertMacOS();
+  const spec = restartServiceCommand({ profile, delaySec, uid });
+  const child = spawnImpl(spec.file, spec.args, { detached: true, stdio: 'ignore' });
+  child?.unref?.();
+  return { label: spec.label, delaySec: spec.delaySec, scheduled: true };
 }
 
 export function stopService({ profile } = {}) {
