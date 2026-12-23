@@ -41,6 +41,7 @@ src/
   card-session.js 卡片流式生命周期（终态一次更新、迟到更新忽略、失败隔离）
   db/            Node 24 内置 SQLite 存储（专用 Worker、迁移互斥与备份恢复）
   delivery/      消息分页与可靠投递（Markdown 解析、容量预算、顺序发送与降级）
+  collaboration/ 多 Bot 协作：团队/角色/权限（teams）、工作项/Job/租约/预算/整改（workflow）、Outbox 与错误
   cron.js        内置定时任务兼容导出入口
   cron/          定时任务模块：expression（表达式/调度时刻）、store（配置/状态/历史/中断恢复）、exec（进程组超时）、scheduler（依赖/错过策略/并发/历史）
   sessions.js    per-scope 会话/工作目录存储
