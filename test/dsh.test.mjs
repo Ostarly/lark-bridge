@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { listDshModels, parseProviderModels, runDshTask } from '../src/dsh.js';
+import { parse } from 'yaml';
+import { listDshModels, parseProviderModels, prepareDshHome, runDshTask } from '../src/dsh.js';
 import { legacyDshRuntime } from '../src/agent-runtime.js';
 import { createBridge } from '../src/bridge.js';
 
@@ -87,6 +88,70 @@ setInterval(() => {}, 1000);`,
     run.stop(200);
     const exit = await run.done;
     assert.ok(exit.signal === 'SIGTERM' || exit.signal === 'SIGKILL' || exit.code !== 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DSH 重启和切换默认模型保留已导入的 provider，守卫只注册一次', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-provider-'));
+  const oldHome = process.env.HOME;
+  try {
+    process.env.HOME = dir;
+    mkdirSync(join(dir, '.dsh'));
+    writeFileSync(join(dir, '.dsh', 'settings.yaml'), 'llm-pi-ai: {}\n');
+    const dsh = { home: join(dir, 'bridge'), provider: 'magpie', model: 'm1' };
+    const profile = join(dsh.home, 'profiles', 'headless');
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(dsh.home, 'settings.yaml.imported'), 'llm-pi-ai: {}\n');
+    const file = join(profile, 'cordis.patch.yml');
+    const existing = [
+      '- id: agent-default-model',
+      '  config: { provider: magpie, model: m1, extra: keep }',
+      '- insert:',
+      '    - id: lark-dsh-guard',
+      '      name: ./lark-dsh-guard.mjs',
+      '    - id: another-plugin',
+      '- id: llm-pi-ai',
+      '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+      '  config: { providers: { magpie: { models: [{ id: m1 }, { id: m2 }] } } }',
+      '',
+    ].join('\n');
+    writeFileSync(file, existing, { mode: 0o600 });
+    prepareDshHome(dsh);
+    assert.equal(readFileSync(file, 'utf8'), existing);
+    assert.equal(existsSync(join(dsh.home, 'settings.yaml')), false);
+    dsh.model = 'm2';
+    prepareDshHome(dsh);
+    const expected = parse(existing);
+    expected[0].config.model = 'm2';
+    const updated = readFileSync(file, 'utf8');
+    assert.deepEqual(parse(updated), expected);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    prepareDshHome(dsh);
+    assert.equal(readFileSync(file, 'utf8'), updated);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DSH 新建 patch 含默认模型及守卫；已有 patch 异常不覆盖、不输出原文', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-patch-'));
+  try {
+    const dsh = { home: dir, provider: 'p', model: 'm' };
+    const file = join(dir, 'profiles', 'headless', 'cordis.patch.yml');
+    prepareDshHome(dsh);
+    assert.deepEqual(parse(readFileSync(file, 'utf8')), [
+      { id: 'agent-default-model', config: { provider: 'p', model: 'm' } },
+      { insert: [{ id: 'lark-dsh-guard', name: './lark-dsh-guard.mjs' }] },
+    ]);
+    for (const bad of ['- id: [PRIVATE_EXAMPLE', 'unexpected: PRIVATE_EXAMPLE', '- insert: invalid']) {
+      writeFileSync(file, bad);
+      assert.throws(() => prepareDshHome(dsh), { message: 'DSH headless patch 格式异常，已保留原文件' });
+      assert.equal(readFileSync(file, 'utf8'), bad);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
