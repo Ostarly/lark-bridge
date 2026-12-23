@@ -1,0 +1,171 @@
+import { randomBytes } from 'node:crypto';
+import { CollabError } from './errors.js';
+
+function extractJson(text) {
+  if (text && typeof text === 'object') return text;
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  for (const candidate of [trimmed, fenced?.[1]?.trim()].filter(Boolean)) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      // 尝试下一个候选
+    }
+  }
+  return null;
+}
+
+function normalizePlan(plan) {
+  const value = extractJson(plan);
+  if (!value || typeof value !== 'object') {
+    throw new CollabError('Manager 计划不是合法 JSON 对象', 'invalid_plan');
+  }
+  if (typeof value.requirement !== 'string' || !value.requirement.trim()) {
+    throw new CollabError('Manager 计划缺少 requirement', 'invalid_plan');
+  }
+  if (!Array.isArray(value.workItems) || value.workItems.length === 0) {
+    throw new CollabError('Manager 计划缺少 workItems', 'invalid_plan');
+  }
+  const keys = new Set();
+  const items = value.workItems.map((item, index) => {
+    if (!item || typeof item !== 'object') {
+      throw new CollabError(`第 ${index + 1} 个工作项格式无效`, 'invalid_plan');
+    }
+    const key = typeof item.key === 'string' && item.key.trim()
+      ? item.key.trim()
+      : `item_${index + 1}`;
+    if (keys.has(key)) throw new CollabError(`工作项 key 重复：${key}`, 'invalid_plan');
+    keys.add(key);
+    const dependsOn = Array.isArray(item.dependsOn) ? item.dependsOn.map(String) : [];
+    return { ...item, key, dependsOn };
+  });
+  for (const item of items) {
+    for (const dep of item.dependsOn) {
+      if (!keys.has(dep)) throw new CollabError(`依赖不存在：${dep}`, 'invalid_plan');
+      if (dep === item.key) throw new CollabError('工作项不能依赖自己', 'dependency_cycle');
+    }
+  }
+  // 拓扑排序，保证创建时被依赖项已存在。
+  const ordered = [];
+  const state = new Map();
+  const visit = (item, trail) => {
+    const mark = state.get(item.key);
+    if (mark === 'done') return;
+    if (mark === 'visiting') throw new CollabError(`工作项依赖成环：${trail.join(' → ')}`, 'dependency_cycle');
+    state.set(item.key, 'visiting');
+    for (const dep of item.dependsOn) {
+      visit(items.find((candidate) => candidate.key === dep), [...trail, dep]);
+    }
+    state.set(item.key, 'done');
+    ordered.push(item);
+  };
+  for (const item of items) visit(item, [item.key]);
+  return {
+    title: typeof value.title === 'string' && value.title.trim() ? value.title.trim() : '协作项目',
+    requirement: value.requirement.trim(),
+    budgetLimitUsd: Number.isFinite(Number(value.budgetLimitUsd))
+      ? Math.max(0, Number(value.budgetLimitUsd))
+      : 0,
+    threadRootMessageId: value.threadRootMessageId ?? null,
+    workItems: ordered,
+  };
+}
+
+/**
+ * 校验并落地 Manager 计划。先完整校验依赖与字段结构，再按拓扑顺序创建项目与工作项；
+ * 中途失败时尽力取消已创建项目，避免留下半派发状态。
+ */
+export async function dispatchPlan({ workflow, teamId, scope, actor, plan } = {}) {
+  const normalized = normalizePlan(plan);
+  const team = await workflow.teams.getTeamView(teamId, scope);
+  const project = await workflow.createProject({
+    teamId,
+    scope,
+    actor,
+    title: normalized.title,
+    requirement: normalized.requirement,
+    budgetLimitUsd: normalized.budgetLimitUsd,
+    threadRootMessageId: normalized.threadRootMessageId,
+  });
+  const ids = new Map();
+  const created = [];
+  try {
+    for (const item of normalized.workItems) {
+      const workerBotId =
+        item.workerBotId || item.worker_bot_id || (team.workerBotIds.length ? team.workerBotIds[0] : undefined);
+      const reviewers =
+        item.reviewerBotIds ?? item.reviewer_bot_ids ??
+        team.reviewerBotIds.filter((botId) => botId !== workerBotId);
+      const workItem = await workflow.createWorkItem({
+        teamId,
+        scope,
+        actor,
+        projectId: project.projectId,
+        title: item.title || item.objective || item.key,
+        objective: item.objective || item.title || item.key,
+        workerBotId,
+        reviewerBotIds: reviewers,
+        reviewMode: item.reviewMode ?? item.review_mode ?? team.policy.reviewMode,
+        requiredCapabilities: item.requiredCapabilities ?? item.required_capabilities ?? [],
+        repository: item.repository ?? null,
+        baseRevision: item.baseRevision ?? item.base_revision ?? null,
+        allowedPaths: item.allowedPaths ?? item.allowed_paths ?? [],
+        constraints: item.constraints ?? [],
+        acceptance: item.acceptance ?? [],
+        maxExecutionMinutes: item.maxExecutionMinutes ?? item.max_execution_minutes ?? 30,
+        maxReworks: item.maxReworks ?? item.max_reworks ?? 2,
+        estimatedCostUsd: item.estimatedCostUsd ?? item.estimated_cost_usd ?? 0,
+        reviewEstimatedCostUsd: item.reviewEstimatedCostUsd ?? item.review_estimated_cost_usd ?? 0,
+        dependsOn: item.dependsOn.map((dep) => ids.get(dep)).filter(Boolean),
+      });
+      ids.set(item.key, workItem.workItemId);
+      created.push(workItem);
+    }
+  } catch (err) {
+    try {
+      await workflow.cancelProject({
+        teamId, scope, actor, projectId: project.projectId, reason: `plan_failed:${err.message}`,
+      });
+    } catch {
+      // 取消失败不掩盖原始错误。
+    }
+    throw err;
+  }
+  return {
+    project: await workflow.getProjectView(project.projectId, scope),
+    workItems: created,
+    keyToWorkItemId: Object.fromEntries(ids),
+  };
+}
+
+/** 让 Manager Bot 在独立会话中生成计划并落地；Manager 结束不等待后续执行。 */
+export async function dispatchRequirement({
+  workflow, teamId, scope, actor, requirement, executeManager, threadRootMessageId = null,
+} = {}) {
+  if (typeof executeManager !== 'function') {
+    throw new CollabError('dispatchRequirement 需要 executeManager', 'invalid_config');
+  }
+  const team = await workflow.teams.getTeamView(teamId, scope);
+  const prompt = [
+    '你是协作团队的 Manager。请把需求拆成可独立执行和验收的工作项，并只输出 JSON。',
+    `需求：${String(requirement).trim()}`,
+    `可用 Worker：${team.workerBotIds.join('、') || '无'}`,
+    `可用 Reviewer：${team.reviewerBotIds.join('、') || '无'}`,
+    'JSON 结构：{"title":"","requirement":"","budgetLimitUsd":3,"workItems":[{"key":"item_1","title":"","objective":"","workerBotId":"","reviewerBotIds":[],"reviewMode":"single","acceptance":[],"dependsOn":[]}]}',
+  ].join('\n');
+  const result = await executeManager({
+    role: 'manager',
+    team,
+    sessionKey: `collab:${teamId}:manager:plan:${randomBytes(6).toString('hex')}`,
+    prompt,
+    permissionMode: 'read-only',
+    approvalPolicy: 'never',
+  });
+  const plan = extractJson(result?.plan ?? result?.text ?? result);
+  if (!plan) throw new CollabError('Manager 未返回合法计划 JSON', 'invalid_plan');
+  if (!plan.requirement) plan.requirement = String(requirement).trim();
+  if (threadRootMessageId && !plan.threadRootMessageId) plan.threadRootMessageId = threadRootMessageId;
+  return dispatchPlan({ workflow, teamId, scope, actor, plan });
+}

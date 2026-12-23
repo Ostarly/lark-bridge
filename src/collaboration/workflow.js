@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { chunkText } from '../delivery/markdown.js';
 import { CollabError } from './errors.js';
 
 const PROJECT_TERMINAL = new Set(['DELIVERED', 'CANCELLED', 'FAILED']);
@@ -219,6 +220,26 @@ export class WorkflowService {
       'SELECT * FROM events WHERE project_id = ? ORDER BY created_at, event_id',
       [projectId],
     );
+  }
+
+  async listArtifacts(attemptId) {
+    const rows = await this.db.all(
+      'SELECT * FROM artifacts WHERE attempt_id = ? ORDER BY kind, version',
+      [attemptId],
+    );
+    return rows.map((row) => ({
+      artifactId: row.artifact_id,
+      teamId: row.team_id,
+      projectId: row.project_id,
+      workItemId: row.work_item_id,
+      attemptId: row.attempt_id,
+      kind: row.kind,
+      location: row.location,
+      version: row.version,
+      checksum: row.checksum,
+      metadata: parseJson(row.metadata_json, {}),
+      createdAt: row.created_at,
+    }));
   }
 
   async createProject({
@@ -1075,7 +1096,34 @@ export class WorkflowService {
     );
     const allAccepted = others.every((row) => row.status === 'ACCEPTED');
     if (allAccepted) {
-      const outboxId = newId('ob');
+      const items = await this.db.all(
+        'SELECT title, status, worker_bot_id FROM work_items WHERE project_id = ? ORDER BY created_at, work_item_id',
+        [project.project_id],
+      );
+      const summary = [
+        `# ${project.title} 已验收`,
+        '',
+        project.requirement_text,
+        '',
+        '## 工作项',
+        ...items.map((row) => `- ${row.title}（${row.status}，${row.worker_bot_id}）`),
+      ].join('\n');
+      const chunks = chunkText(summary, 3000, 110000);
+      const dedupeKey = `project:${project.project_id}:accepted`;
+      const outboxOps = chunks.map((text, index) => ({
+        method: 'run',
+        sql: `INSERT OR IGNORE INTO outbox (
+          outbox_id, team_id, project_id, event_type, target_chat_id,
+          target_thread_id, format, content_json, chunk_index, chunk_count,
+          status, attempt_count, idempotency_key, dedupe_key, created_at, updated_at
+        ) VALUES (?, ?, ?, 'project.accepted', ?, ?, 'markdown', ?, ?, ?,
+                  'pending', 0, ?, ?, ?, ?)`,
+        params: [
+          newId('ob'), workItem.team_id, project.project_id, project.chat_id,
+          project.thread_root_message_id, JSON.stringify({ text }), index,
+          chunks.length, `${dedupeKey}:${index}`, dedupeKey, at, at,
+        ],
+      }));
       operations.push(
         {
           method: 'assertChange',
@@ -1087,28 +1135,13 @@ export class WorkflowService {
           params: [at, project.project_id, project.status_version],
           message: 'project_state_changed',
         },
-        {
-          method: 'run',
-          sql: `INSERT OR IGNORE INTO outbox (
-            outbox_id, team_id, project_id, event_type, target_chat_id,
-            target_thread_id, format, content_json, chunk_index, chunk_count,
-            status, attempt_count, idempotency_key, dedupe_key, created_at, updated_at
-          ) VALUES (?, ?, ?, 'project.accepted', ?, ?, 'card', ?, 0, 1,
-                    'pending', 0, ?, ?, ?, ?)`,
-          params: [
-            outboxId, workItem.team_id, project.project_id, project.chat_id,
-            project.thread_root_message_id,
-            JSON.stringify({ kind: 'project_accepted', projectId: project.project_id, workItemId: workItem.work_item_id }),
-            `project:${project.project_id}:accepted:0`,
-            `project:${project.project_id}:accepted`, at, at,
-          ],
-        },
+        ...outboxOps,
         eventOp({
           teamId: workItem.team_id, projectId: project.project_id,
           type: 'project.accepted', actorType: actor?.userType === 'bot' ? 'bot' : 'user',
           actorId: actor?.botId || actor?.userId || 'system',
           idempotencyKey: `project.accepted:${project.project_id}`,
-          payload: { workItemId: workItem.work_item_id }, now: at,
+          payload: { workItemId: workItem.work_item_id, chunks: chunks.length }, now: at,
         }),
       );
     }
@@ -1389,6 +1422,190 @@ export class WorkflowService {
       throw err;
     }
     return this.getWorkItemView(workItem.work_item_id);
+  }
+
+  async pauseProject({ teamId, scope, actor, projectId, reason = 'paused' } = {}) {
+    const team = await this.teams.requireOwner({ teamId, scope, actor });
+    const project = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
+    if (!project || project.team_id !== team.teamId) {
+      throw new CollabError('项目不存在', 'project_not_found');
+    }
+    if (PROJECT_TERMINAL.has(project.status) || project.status === 'PAUSED') {
+      throw new CollabError('项目当前状态不能暂停', 'invalid_state');
+    }
+    const at = this.now();
+    try {
+      await this.db.transaction([
+        {
+          method: 'assertChange',
+          sql: `UPDATE projects SET status = 'PAUSED', blocked_reason = ?, updated_at = ?,
+                status_version = status_version + 1
+                WHERE project_id = ? AND status = ? AND status_version = ?`,
+          params: [String(reason), at, project.project_id, project.status, project.status_version],
+          message: 'project_state_changed',
+        },
+        eventOp({
+          teamId: team.teamId, projectId: project.project_id, type: 'project.paused',
+          actorType: 'user', actorId: actor.userId, reason: String(reason),
+          idempotencyKey: `project.paused:${project.project_id}:${project.status_version + 1}`,
+          now: at,
+        }),
+      ]);
+    } catch (err) {
+      if (/project_state_changed/.test(err.message)) throw new CollabError('项目状态已变化', 'stale_state');
+      throw err;
+    }
+    return this.getProjectView(project.project_id, scope);
+  }
+
+  async resumeProject({ teamId, scope, actor, projectId } = {}) {
+    const team = await this.teams.requireOwner({ teamId, scope, actor });
+    const project = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
+    if (!project || project.team_id !== team.teamId) {
+      throw new CollabError('项目不存在', 'project_not_found');
+    }
+    if (project.status !== 'PAUSED') throw new CollabError('只有暂停中的项目可以继续', 'invalid_state');
+    const waitingReview = await this.db.get(
+      `SELECT 1 AS ok FROM review_assignments
+       WHERE project_id = ? AND status = 'pending' LIMIT 1`,
+      [project.project_id],
+    );
+    const reviewing = await this.db.get(
+      `SELECT 1 AS ok FROM work_items
+       WHERE project_id = ? AND status = 'REVIEWING' LIMIT 1`,
+      [project.project_id],
+    );
+    const nextStatus = waitingReview || reviewing ? 'REVIEWING' : 'RUNNING';
+    const at = this.now();
+    try {
+      await this.db.transaction([
+        {
+          method: 'assertChange',
+          sql: `UPDATE projects SET status = ?, blocked_reason = NULL, updated_at = ?,
+                status_version = status_version + 1
+                WHERE project_id = ? AND status = 'PAUSED' AND status_version = ?`,
+          params: [nextStatus, at, project.project_id, project.status_version],
+          message: 'project_state_changed',
+        },
+        eventOp({
+          teamId: team.teamId, projectId: project.project_id, type: 'project.resumed',
+          actorType: 'user', actorId: actor.userId,
+          idempotencyKey: `project.resumed:${project.project_id}:${project.status_version + 1}`,
+          now: at,
+        }),
+      ]);
+    } catch (err) {
+      if (/project_state_changed/.test(err.message)) throw new CollabError('项目状态已变化', 'stale_state');
+      throw err;
+    }
+    return this.getProjectView(project.project_id, scope);
+  }
+
+  async markProjectDelivered(projectId) {
+    const project = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
+    if (!project) throw new CollabError('项目不存在', 'project_not_found');
+    if (project.status === 'DELIVERED') return projectView(project);
+    if (project.status !== 'ACCEPTED') {
+      throw new CollabError('只有已验收项目可以标记已交付', 'invalid_state');
+    }
+    const at = this.now();
+    await this.db.transaction([
+      {
+        method: 'assertChange',
+        sql: `UPDATE projects SET status = 'DELIVERED', updated_at = ?, status_version = status_version + 1
+              WHERE project_id = ? AND status = 'ACCEPTED' AND status_version = ?`,
+        params: [at, project.project_id, project.status_version],
+        message: 'project_state_changed',
+      },
+      eventOp({
+        teamId: project.team_id, projectId: project.project_id, type: 'project.delivered',
+        actorType: 'system', actorId: 'outbox-delivery',
+        idempotencyKey: `project.delivered:${project.project_id}`,
+        now: at,
+      }),
+    ]);
+    const updated = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
+    return projectView(updated);
+  }
+
+  async failJob({ jobId, botId, leaseGeneration, reason = 'job failed', actualCostUsd = 0 } = {}) {
+    const id = required(jobId, 'jobId');
+    const bot = required(botId, 'botId');
+    const generation = Number(leaseGeneration);
+    const actual = money(actualCostUsd, 'actualCostUsd');
+    const at = this.now();
+    const job = await this.db.get('SELECT * FROM jobs WHERE job_id = ?', [id]);
+    if (!job) throw new CollabError('Job 不存在', 'job_not_found');
+    if (job.target_bot_id !== bot) throw new CollabError('Bot 与 Job 不匹配', 'job_owner_mismatch');
+    if (job.lease_generation !== generation) throw new CollabError('租约代次不匹配', 'lease_invalid');
+    const run = await this.db.get(
+      `SELECT * FROM runs WHERE job_id = ? AND lease_generation = ? AND status = 'running'
+       ORDER BY started_at DESC LIMIT 1`,
+      [id, generation],
+    );
+    if (!run) throw new CollabError('运行记录不存在或已结束', 'run_not_running');
+    const ops = [
+      {
+        method: 'assertChange',
+        sql: `UPDATE jobs SET status = 'failed', updated_at = ?
+              WHERE job_id = ? AND target_bot_id = ? AND lease_generation = ?
+                AND status IN ${ACTIVE_JOB_STATUSES}`,
+        params: [at, id, bot, generation],
+        message: 'lease_invalid',
+      },
+      ...this._settleOps({ run, finalStatus: 'failed', actualCostUsd: actual, now: at }),
+      eventOp({
+        teamId: job.team_id, projectId: job.project_id, workItemId: job.work_item_id,
+        attemptId: job.attempt_id, type: 'job.failed', actorType: 'system',
+        actorId: 'job-runner', reason: String(reason),
+        idempotencyKey: `job.failed:${id}:${generation}`, now: at,
+      }),
+    ];
+    if (job.job_type === 'worker') {
+      ops.push(
+        {
+          method: 'run',
+          sql: `UPDATE work_items SET status = 'BLOCKED', blocked_reason = ?, updated_at = ?,
+                status_version = status_version + 1 WHERE work_item_id = ? AND status NOT IN ('ACCEPTED', 'CANCELLED')`,
+          params: [String(reason), at, job.work_item_id],
+        },
+        {
+          method: 'run',
+          sql: `UPDATE attempts SET status = 'failed', updated_at = ?
+                WHERE attempt_id = ? AND status IN ('ready', 'running')`,
+          params: [at, job.attempt_id],
+        },
+      );
+    } else if (job.assignment_id) {
+      ops.push(
+        {
+          method: 'run',
+          sql: `UPDATE review_assignments SET status = 'failed', updated_at = ?
+                WHERE assignment_id = ? AND status = 'pending'`,
+          params: [at, job.assignment_id],
+        },
+        {
+          method: 'run',
+          sql: `UPDATE work_items SET status = 'BLOCKED', blocked_reason = ?, updated_at = ?,
+                status_version = status_version + 1
+                WHERE work_item_id = ? AND status = 'REVIEWING'`,
+          params: [String(reason), at, job.work_item_id],
+        },
+        {
+          method: 'run',
+          sql: `UPDATE attempts SET status = 'blocked', updated_at = ?
+                WHERE attempt_id = ? AND status = 'reviewing'`,
+          params: [at, job.attempt_id],
+        },
+      );
+    }
+    try {
+      await this.db.transaction(ops);
+    } catch (err) {
+      if (/lease_invalid/.test(err.message)) throw new CollabError('租约无效', 'lease_invalid');
+      throw err;
+    }
+    return this.getJob(id);
   }
 
   async cancelProject({ teamId, scope, actor, projectId, reason = 'cancelled' } = {}) {

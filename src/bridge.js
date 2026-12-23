@@ -203,6 +203,7 @@ export function createBridge({
   linear,
   cron,
   pluginRegistry,
+  collaboration,
 }) {
   const mediaRootDir = stateDir ? join(stateDir, 'media') : null;
   const chatNameCache = new Map();
@@ -921,6 +922,7 @@ export function createBridge({
     channel,
     cron,
     linearService,
+    collaboration,
     profile,
     timeoutCfg,
     getScope,
