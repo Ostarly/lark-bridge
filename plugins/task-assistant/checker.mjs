@@ -432,7 +432,7 @@ function invalidateStaleFeedback(association, task) {
   return changed;
 }
 
-function activeAssociations(chat) {
+function activeAssociations(chat = {}) {
   const associations =
     chat.associations && typeof chat.associations === 'object' && !Array.isArray(chat.associations)
       ? chat.associations
@@ -445,6 +445,23 @@ function activeAssociations(chat) {
     if (!byGuid.has(association.taskGuid)) byGuid.set(association.taskGuid, association);
   }
   return byGuid;
+}
+
+// 只并发 GET；按原顺序消费一批后再开始下一批，撤权时等在途请求结束。
+export async function* readAssociations(chat, readTask, allowed, include = () => true) {
+  const entries = [...activeAssociations(chat)].filter(([guid, association]) => include(guid, association));
+  const limit = 4;
+  for (let i = 0; i < entries.length; i += limit) {
+    const batch = entries.slice(i, i + limit);
+    const results = await Promise.allSettled(batch.map(async ([guid]) => {
+      if (!allowed()) throw new Error('disabled');
+      return readTask(guid);
+    }));
+    for (const [index, [guid, association]] of batch.entries()) {
+      if (!allowed()) return;
+      yield { guid, association, result: results[index], prefetched: batch.length > 1 };
+    }
+  }
 }
 
 function reportBuckets() {
@@ -479,17 +496,9 @@ export async function summarizeTasks({ group, chat, readTask, canSend, mine, byP
   const open = [];
   let unknown = 0;
   const disabled = { ok: false, code: 'disabled' };
-  for (const [guid, association] of activeAssociations(chat)) {
+  for await (const { guid, association, result } of readAssociations(chat, readTask, canSend)) {
     if (!canSend()) return disabled;
-    let raw;
-    try {
-      raw = await readTask(guid);
-    } catch {
-      unknown++;
-      continue;
-    }
-    if (!canSend()) return disabled;
-    const task = parseTask(raw, guid);
+    const task = parseTask(result.value, guid);
     if (!task || (task.completed && task.completedAt === null)) {
       unknown++;
       continue;
@@ -502,27 +511,40 @@ export async function summarizeTasks({ group, chat, readTask, canSend, mine, byP
   if (!canSend()) return disabled;
   const safe = (text) => String(text).replace(/[\r\n<>@`*\[\]()_~|#\\]/g, ' ').slice(0, 96);
   const names = new Map();
-  if (byPerson && !mine && open.length) {
-    const members = await getMembers();
+  if (!mine && open.length && getMembers) {
+    let members;
+    try {
+      members = await getMembers();
+    } catch {
+      members = [];
+    }
     if (!canSend()) return disabled;
-    for (const m of members) {
-      if (!m.isBot && m.name) names.set(m.id ?? m.openId ?? m.open_id, safe(m.name));
+    for (const m of Array.isArray(members) ? members : []) {
+      if (m && !m.isBot && m.name) names.set(m.id ?? m.openId ?? m.open_id, safe(m.name));
     }
   }
   const b = buckets;
-  const lines = [`${mine ? '我负责的任务' : '本群任务'} · ${today}（${timezone}）`];
+  const lines = [`**${mine ? '我负责的任务' : '本群任务概览'} · ${today}**（${timezone}）`];
   if (unknown) lines.push(mine ? '部分数据未核实，仅展示已确认结果。' : `${unknown} 项未核实，未计入以下统计。`);
-  lines.push(`今日新增 ${b.createdToday.length} · 今日完成 ${b.completedToday.length} · 今日到期未完 ${b.dueToday.length}`,
-    `逾期未完 ${b.overdueOpen.length} · 明日到期 ${b.tomorrowDue.length} · 阻塞 ${b.blockedProgress.length} · 已反馈预计完成 ${b.estimated.length}`);
+  lines.push(`今日新增 ${b.createdToday.length} · 今日完成 ${b.completedToday.length}`,
+    `今日到期未完 ${b.dueToday.length} · 逾期未完 ${b.overdueOpen.length} · 明日到期 ${b.tomorrowDue.length}`);
+  if (b.blockedProgress.length || b.estimated.length) {
+    lines.push(`阻塞 ${b.blockedProgress.length} · 已反馈预计完成 ${b.estimated.length}`);
+  }
   const rows = [];
+  open.sort((a, b) => a.task.dueMs - b.task.dueMs);
   for (const { task, association } of open) {
-    if (byPerson && getZonedParts(task.dueMs, timezone).date > today) continue;
+    const due = formatZonedDateTime(task.dueMs, timezone);
+    const date = due.slice(0, 10);
+    if (byPerson && date > today) continue;
     const eta = formatEtaForReport(association, timezone);
-    const label = `${safe(task.summary)} · ${formatZonedDateTime(task.dueMs, timezone)} 到期${eta ? ` · 预计 ${eta}` : ''}${isBlocked(association) ? ' · 阻塞' : ''}`;
-    const owners = byPerson && !mine ? task.assignees.map((a) => names.get(a.openId) || '负责人未解析') : [];
+    const deadline = task.isAllDay ? `${date} 全天` : date === today ? due.slice(11) : due;
+    const label = `${safe(task.summary)} · ${deadline} 到期${eta ? ` · 预计 ${eta}` : ''}${isBlocked(association) ? ' · 阻塞' : ''}`;
+    const owners = mine ? [] : task.assignees.map((a) => names.get(a.openId) || '负责人未解析');
     rows.push(owners.length ? `${owners.join('、')}：${label}` : label);
   }
   if (byPerson) rows.sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  if (rows.length) lines.push('', byPerson ? '**截至今日到期未完**' : '**待完成**');
   lines.push(...rows.slice(0, 20).map((r) => `- ${r}`));
   if (rows.length > 20) lines.push(`另有 ${rows.length - 20} 项未展开。`);
   return { ok: true, partial: unknown > 0, text: lines.join('\n') };
@@ -565,6 +587,7 @@ export async function checkGroup({
   save,
   readTask,
   sendThread,
+  history = new Map(),
 }) {
   const allowed = () => (typeof canSend === 'function' ? Boolean(canSend()) : false);
   const result = { chatId, checked: 0, followups: [], reportSent: false };
@@ -591,23 +614,37 @@ export async function checkGroup({
   );
   if (!followupWindow && !reportConfig) return result;
 
-  const byGuid = activeAssociations(chat);
   const buckets = reportBuckets();
   let disabled = false;
+  const include = (guid, association) => {
+    if (reportConfig || association.local?.feedbackBy) return true;
+    if (association.followupStopped || association.lastFollowupWorkday === timing.date ||
+        association.followupClaims?.[timing.date]) return false;
+    const last = history.get(guid);
+    return last === undefined || now < last || now - last >= 15 * 60_000;
+  };
 
-  for (const [guid, association] of byGuid) {
-    if (!allowed()) {
-      disabled = true;
-      break;
-    }
-    let raw = null;
-    try {
-      raw = await readTask(guid);
-    } catch {
-      raw = null;
-    }
-    const task = parseTask(raw, guid);
+  for await (const { guid, association, result: read, prefetched } of readAssociations(chat, readTask, allowed, include)) {
+    if (!allowed()) return result;
+    let raw = read.value;
+    let task = parseTask(raw, guid);
     result.checked += 1;
+    // 同批慢请求和前一条发送都可能让预读过期。重新读取后再判断改派、阻塞和截止时间。
+    if (prefetched && followupWindow && task && !task.completed && !task.isAllDay &&
+        now > task.dueMs && !association.followupStopped && association.lastFollowupWorkday !== timing.date) {
+      try {
+        raw = await readTask(guid);
+      } catch {
+        raw = null;
+      }
+      if (!allowed()) return result;
+      task = parseTask(raw, guid);
+    }
+    if (task?.completedAt && getZonedParts(task.completedAt, timeConfig.timezone).date < timing.date) {
+      history.set(guid, now);
+    } else {
+      history.delete(guid);
+    }
     if (!task) {
       if (reportConfig) buckets.unverified.push(unverifiedLabel(raw, guid));
       continue;

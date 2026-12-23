@@ -13,7 +13,7 @@ import {
   parseCancelConfirmation,
 } from './maintain.mjs';
 import { summaryIntent } from '../../src/tasks/intent.js';
-import { checkGroup, summarizeTasks } from './checker.mjs';
+import { checkGroup, readAssociations, summarizeTasks } from './checker.mjs';
 import { createTaskStore } from './store.mjs';
 import { createThreadTransport } from './transport.mjs';
 
@@ -581,6 +581,14 @@ async function handleTaskCreate(runCtx, args, { store, channel, canSend }) {
   return executePlan({ store, state, chat, plan, isNew: true, channel, canSend });
 }
 
+function requestTask(channel, guid) {
+  return channel.rawClient.request({
+    method: 'GET',
+    url: `/open-apis/task/v2/tasks/${encodeURIComponent(guid)}`,
+    params: { user_id_type: 'open_id' },
+  });
+}
+
 async function handleTaskQuery(runCtx, { store, channel, canSend }) {
   let state;
   try {
@@ -589,13 +597,8 @@ async function handleTaskQuery(runCtx, { store, channel, canSend }) {
     return { ok: false, error: '本地状态不可用', code: 'state_invalid' };
   }
   const chat = state.chats[runCtx.chatId];
-  const associations =
-    chat && chat.associations && typeof chat.associations === 'object'
-      ? Object.values(chat.associations)
-      : [];
   const tasks = [];
   let allOk = true;
-  let blocked = false;
   let rosterPromise = null;
   const getRoster = () => {
     if (!rosterPromise) {
@@ -648,22 +651,12 @@ async function handleTaskQuery(runCtx, { store, channel, canSend }) {
     }
     return people;
   };
-  for (const association of associations) {
-    if (!association || typeof association.taskGuid !== 'string' || !association.taskGuid) {
-      continue;
-    }
-    if (association.cancelled === true) continue;
-    if (!canSend()) {
-      blocked = true;
-      break;
-    }
+  const disabled = { ok: false, error: '任务助手已停用或绑定已撤销', code: 'disabled' };
+  for await (const { association, result } of readAssociations(chat, guid => requestTask(channel, guid), canSend)) {
+    if (!canSend()) return disabled;
     try {
-      const response = await channel.rawClient.request({
-        method: 'GET',
-        url: `/open-apis/task/v2/tasks/${encodeURIComponent(association.taskGuid)}`,
-        params: { user_id_type: 'open_id' },
-      });
-      const parsed = extractTask(response);
+      if (result.status === 'rejected') throw result.reason;
+      const parsed = extractTask(result.value);
       if (parsed.ok && parsed.task.guid !== association.taskGuid) {
         allOk = false;
         tasks.push({
@@ -677,6 +670,7 @@ async function handleTaskQuery(runCtx, { store, channel, canSend }) {
       } else if (parsed.ok) {
         const task = parsed.task;
         const roster = await getRoster();
+        if (!canSend()) return disabled;
         const due =
           task.due && typeof task.due === 'object'
             ? {
@@ -729,13 +723,8 @@ async function handleTaskQuery(runCtx, { store, channel, canSend }) {
       });
     }
   }
-  return {
-    ok: allOk,
-    tasks,
-    ...(allOk
-      ? {}
-      : { error: blocked ? '任务助手已停用或绑定撤销，未读取剩余任务' : '部分任务读取失败' }),
-  };
+  if (!canSend()) return disabled;
+  return { ok: allOk, tasks, ...(allOk ? {} : { error: '部分任务读取失败' }) };
 }
 
 async function handleTaskAssignedQuery(runCtx, { store, channel, canSend }) {
@@ -746,10 +735,6 @@ async function handleTaskAssignedQuery(runCtx, { store, channel, canSend }) {
     return { ok: false, error: '任务服务暂不可用', code: 'unavailable' };
   }
   const chat = state.chats[runCtx.chatId];
-  const associations =
-    chat && chat.associations && typeof chat.associations === 'object'
-      ? Object.values(chat.associations)
-      : [];
   const tasks = [];
   let rosterPromise = null;
   const getRoster = () => {
@@ -802,31 +787,10 @@ async function handleTaskAssignedQuery(runCtx, { store, channel, canSend }) {
     }
     return people;
   };
-  for (const association of associations) {
-    if (!association || typeof association.taskGuid !== 'string' || !association.taskGuid) {
-      continue;
-    }
-    if (association.cancelled === true) continue;
-    if (!canSend()) {
-      return { ok: false, error: '任务助手已停用或绑定已撤销', code: 'disabled' };
-    }
-    let response;
-    try {
-      response = await channel.rawClient.request({
-        method: 'GET',
-        url: `/open-apis/task/v2/tasks/${encodeURIComponent(association.taskGuid)}`,
-        params: { user_id_type: 'open_id' },
-      });
-    } catch {
-      if (!canSend()) {
-        return { ok: false, error: '任务助手已停用或绑定已撤销', code: 'disabled' };
-      }
-      continue;
-    }
-    if (!canSend()) {
-      return { ok: false, error: '任务助手已停用或绑定已撤销', code: 'disabled' };
-    }
-    const parsed = extractTask(response);
+  for await (const { association, result } of readAssociations(chat, guid => requestTask(channel, guid), canSend)) {
+    if (!canSend()) return { ok: false, error: '任务助手已停用或绑定已撤销', code: 'disabled' };
+    if (result.status === 'rejected') continue;
+    const parsed = extractTask(result.value);
     if (!parsed.ok || parsed.task.guid !== association.taskGuid) continue;
     const task = parsed.task;
     if (
@@ -903,6 +867,7 @@ export function createPlugin(context) {
     profile: context.profile,
   });
   const queues = new Map();
+  const completedHistory = new Map();
   const activeOps = new Set();
   let active = true;
   let timer = null;
@@ -1164,11 +1129,7 @@ export function createPlugin(context) {
 
   async function readTaskForCheck(guid, canSend) {
     if (!canSend()) throw new Error('disabled');
-    const response = await context.channel.rawClient.request({
-      method: 'GET',
-      url: `/open-apis/task/v2/tasks/${encodeURIComponent(guid)}`,
-      params: { user_id_type: 'open_id' },
-    });
+    const response = await requestTask(context.channel, guid);
     if (!response || typeof response !== 'object') throw new Error('task_lookup_failed');
     const status = Number(
       response.status ?? response.statusCode ?? response.response?.status,
@@ -1227,7 +1188,9 @@ export function createPlugin(context) {
           canSend,
         });
         try {
+          if (!completedHistory.has(chatId)) completedHistory.set(chatId, new Map());
           const checked = await checkGroup({
+            history: completedHistory.get(chatId),
             chatId,
             group,
             chat,

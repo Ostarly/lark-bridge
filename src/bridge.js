@@ -1054,14 +1054,14 @@ export function createBridge({
       peer: Boolean(ctx.peer),
       pricing,
       stopId,
-      agentLabel: runtime.label,
+      agentLabel: ctx.taskOnly ? '任务助手' : runtime.label,
+      taskOnly: ctx.taskOnly,
     });
     const active = { stopping: false, stop: null, state, updateCard: null, timeoutKind: null };
     st.active = active;
     if (intent === 'summary') {
       state.pricing = null;
       state.model = null;
-      state.agentLabel = '任务助手';
     } else if (pricingSnapshot) {
       state.priceForModel = await pricingSnapshot();
       state.pricing = state.priceForModel(state.model);
@@ -1077,6 +1077,7 @@ export function createBridge({
       });
     }
     let followUp = null;
+    let resultCardUpdated = false;
     active.lastActivityAt = Date.now();
     const token = randomBytes(16).toString('hex');
     let pluginTools = [];
@@ -1235,7 +1236,7 @@ export function createBridge({
         chatId: ctx.chatId,
         cardMessageId: null,
         startedAt: state.startedAt,
-        agentLabel: runtime.label,
+        agentLabel: state.agentLabel,
       });
       await cardSession.run(renderCard(state), async ({ update, finish }) => {
         const updateCard = () => {
@@ -1265,7 +1266,7 @@ export function createBridge({
             });
           },
         });
-        await finish(renderCard(state));
+        resultCardUpdated = await finish(renderCard(state));
         runCtx.updateCard = null;
         active.updateCard = null;
         if (state.terminal === 'done' && state.finalText.length > CARD_TEXT_LIMIT) {
@@ -1326,9 +1327,12 @@ export function createBridge({
       }
     }
 
+    const shortTaskDelivered = ctx.taskOnly && state.terminal === 'done' && state.finalText.trim() &&
+      state.finishedAt - state.startedAt < 60_000 && resultCardUpdated && !cardSession.errors.length && !followUp;
     if (
       ctx.msg.chatType === 'group' &&
       !ctx.peer &&
+      !shortTaskDelivered &&
       !ctx.skipGroupFinishNotify &&
       shouldNotifyGroup(config, state)
     ) {

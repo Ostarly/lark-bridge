@@ -925,3 +925,49 @@ test('task_summary：同群只读去重，按当前负责人、时区和最新�
   channel.handler = () => { guest.guestAccessCheck = () => false; return {}; };
   assert.equal((await plugin.handleTool(guest, 'task_summary', {})).ok, false);
 });
+
+test('批量回读：三种入口限并发、乱序仍按关联返回，撤权后不读下一批', async (t) => {
+  const temp = makeTemp();
+  t.after(temp.cleanup);
+  writeBindings(temp.rootDir, { oc_g1: { profile: 'profile-a', appId: 'cli_a' } });
+  const ids = Array.from({ length: 9 }, (_, i) => `task${i}`);
+  const associations = Object.fromEntries(ids.map(taskGuid => [taskGuid, { taskGuid }]));
+  associations.dup = associations.task0;
+  associations.deleted = { taskGuid: 'deleted', cancelled: true };
+  writeFileSync(join(temp.stateDir, 'state.json'), JSON.stringify({ version: 1, profile: 'profile-a',
+    appId: 'cli_a', chats: { oc_g1: { associations } } }));
+  let peak = 0, active = 0, allowed = true, revoke = false;
+  const channel = new FakeChannel({ members: [{ id: 'ou_owner', name: '测试人' }], async handler(req) {
+    const guid = req.url.split('/').at(-1);
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setTimeout(resolve, guid === ids[0] ? 10 : 1));
+    active--;
+    if (revoke) allowed = false;
+    return { code: 0, data: { task: { guid, summary: guid, completed_at: '0',
+      due: { timestamp: String(Date.now() + 100000) },
+      members: [{ id: 'ou_owner', role: 'assignee', type: 'user' }] } } };
+  } });
+  const plugin = createPlugin(makeContext({ temp, channel, groups: { oc_g1: { enabled: true, memberAccess: true } } }));
+  const guest = ownerRun({ role: 'guest', text: '我的任务有哪些', guestAccessCheck: () => allowed });
+  for (const [tool, run] of [['task_query', ownerRun()], ['task_assigned_query', guest],
+    ['task_summary', ownerRun({ text: '总结今日任务' })]]) {
+    peak = 0;
+    channel.requests.length = 0;
+    const result = await plugin.handleTool(run, tool, {});
+    assert.equal(result.ok, true);
+    assert.equal(peak, 4);
+    assert.equal(channel.requests.length, ids.length);
+    if (result.tasks) assert.deepEqual(result.tasks.map(task => task.taskGuid), ids);
+    else {
+      assert.match(result.text, /测试人/);
+      assert.doesNotMatch(result.text, /ou_owner|deleted/);
+    }
+  }
+  channel.requests.length = 0;
+  revoke = true;
+  const rejected = await plugin.handleTool(guest, 'task_assigned_query', {});
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.tasks, undefined);
+  assert.equal(channel.requests.length, 4);
+  assert.equal(active, 0);
+});

@@ -13,11 +13,13 @@ export function createRunState({
   pricing,
   stopId,
   agentLabel = 'DSH',
+  taskOnly = false,
 } = {}) {
   return {
     cwd,
     model,
     agentLabel,
+    taskOnly,
     subtitle,
     guest,
     peer,
@@ -254,7 +256,7 @@ function statusOf(state) {
     return { text: '已超时', template: 'orange', icon: 'time_outlined', iconColor: 'orange', tagColor: 'orange' };
   }
   if (state.terminal === 'done') {
-    return { text: '已完成', template: 'green', icon: 'done_outlined', iconColor: 'green', tagColor: 'green' };
+    return { text: state.taskOnly ? '已处理' : '已完成', template: 'green', icon: 'done_outlined', iconColor: 'green', tagColor: 'green' };
   }
   if (state.stopping) {
     return { text: '正在停止', template: 'grey', icon: 'stop_outlined', iconColor: 'grey', tagColor: 'neutral' };
@@ -264,6 +266,9 @@ function statusOf(state) {
   }
   if (state.peerPending) {
     return { text: '等待 bot 协作', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
+  }
+  if (state.taskOnly) {
+    return { text: '处理中', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
   }
   if (state.phase === 'tool_running') {
     return { text: '正在调用工具', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
@@ -434,6 +439,7 @@ function placeholder(state) {
   if (state.terminal === 'interrupted') return '_⏹ 任务已中止_';
   if (state.stopping) return '⏹ 正在停止…';
   if (state.peerPending) return '🤝 等待其他 bot 回复…';
+  if (state.taskOnly) return '正在处理任务…';
   if (state.phase === 'tool_running') return '🧰 正在调用工具…';
   if (state.phase === 'generating') return '✍️ 正在生成…';
   if (state.phase === 'thinking') return '🧠 正在思考…';
@@ -460,7 +466,11 @@ export function summaryText(state) {
 export function renderCard(state) {
   const running = !state.terminal;
   const body = [];
-  body.push(...blockElements(state));
+  if (state.taskOnly && state.terminal === 'done' && state.finalText.trim()) {
+    body.push(...blockElements({ blocks: [{ kind: 'text', content: state.finalText }] }));
+  } else if (!state.taskOnly || state.terminal === 'done') {
+    body.push(...blockElements(state));
+  }
   if (running && state.approvalPending) {
     const p = state.approvalPending;
     body.push(
@@ -475,8 +485,8 @@ export function renderCard(state) {
     body.push(note(`🤝 等待 bot 协作：${truncate(state.peerPending.join('、'), 200)}`));
   }
 
-  const hasText = state.blocks.some((b) => b.kind === 'text' && b.content.trim());
-  const hasTools = state.tools.length > 0;
+  const hasText = state.taskOnly ? body.length > 0 : state.blocks.some((b) => b.kind === 'text' && b.content.trim());
+  const hasTools = !state.taskOnly && state.tools.length > 0;
   if (!hasText && !hasTools) {
     body.push(note(state.terminal === 'done' ? '_（未返回内容）_' : placeholder(state)));
   } else if (state.terminal === 'error') {
@@ -491,8 +501,8 @@ export function renderCard(state) {
     body.push(note(placeholder(state)));
   }
 
-  body.push(...toolsSummary(state));
-  if (state.pricing !== undefined) {
+  if (!state.taskOnly) body.push(...toolsSummary(state));
+  if (!state.taskOnly && state.pricing !== undefined) {
     const cost = taskCostUsd(state);
     const models = state.billingModels?.size ? [...state.billingModels].join('、') : state.model;
     const label = models ? `🧠 ${models}\n💰 本次预估费用` : '💰 本次费用';
