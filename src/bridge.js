@@ -69,12 +69,18 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
           ...(ctx.isOwner
             ? [
                 '当前消息已由桥校验为本人（owner）发出；不存在“缺少 sender_id / 无法验证身份”的问题，不要以此为由拒绝执行或要求用户转发。',
-                `需要查看本群更早的消息、核对「群里确认的方案」时，用 Bash 运行：lark-cli im +chat-messages-list --chat-id ${chatId} --page-size 30 --order desc --no-reactions --concise（或 lark-cli im +messages-search --query "关键词"）；不要因为看不到其它话题的内容就让用户重新转发。`,
+                `需要查看本群更早的消息、核对「群里确认的方案」时，先调用 feishu_search_messages 用从原话提取的关键词（项目名/功能名等）检索飞书消息；也可以再用 Bash 运行 lark-cli im +chat-messages-list --chat-id ${chatId} --page-size 30 --order desc --no-reactions --concise 查看本群最近消息。不要因为看不到其它话题的内容就让用户重新转发。`,
               ]
             : []),
         ]
       : []),
-    '如果用户消息里有「这个/它/刚才/上面」等指代、而你没有看到上文，先调用 get_recent_notices 查看当前聊天最近的定时任务通报，再回答；正常问题不需要调用。',
+    ...(ctx.isOwner
+      ? [
+          '如果用户消息里有「这个/它/刚才/上面/按群里确认的方案」等指代或历史引用、而你没有看到上文：先调用 get_recent_notices 查看当前聊天最近的定时任务通报；仍找不到时，调用 feishu_search_messages 用关键词检索飞书消息（群聊也可看本群最近消息），再回答，不要直接说看不到。正常问题不需要调用。',
+        ]
+      : [
+          '如果用户消息里有「这个/它/刚才/上面」等指代、而你没有看到上文，先调用 get_recent_notices 查看当前聊天最近的定时任务通报，再回答；正常问题不需要调用。',
+        ]),
     '</bridge_context>',
     '',
     ...(ctx.quotedMessage
