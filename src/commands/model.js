@@ -1,4 +1,4 @@
-import { getGlobalModel } from '../sessions.js';
+import { getGroupModel, getGlobalModel } from '../sessions.js';
 
 export async function handleModel(ctx, _arg, deps) {
   const { runtime, store, channel, modelChoices, buildModelCard, reply } = deps;
@@ -13,7 +13,13 @@ export async function handleModel(ctx, _arg, deps) {
   const saved = store.get(ctx.scope) ?? {};
   const card = buildModelCard({
     scope: ctx.scope,
-    currentModel: saved.model || getGlobalModel(store) || runtime.model || runtime.modelLabel,
+    chatId: ctx.chatId,
+    currentModel:
+      saved.model ||
+      (ctx.msg?.chatType === 'group' ? getGroupModel(store, ctx.chatId) : undefined) ||
+      getGlobalModel(store) ||
+      runtime.model ||
+      runtime.modelLabel,
   });
   await channel.send(ctx.chatId, { card }, ctx.sendOpts);
   return true;

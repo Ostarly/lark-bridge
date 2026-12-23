@@ -11,7 +11,12 @@ import { createTaskRunner } from './tasks/runner.js';
 import { createTaskQueueManager } from './tasks/queue.js';
 import { createCardSession } from './card-session.js';
 import { createCommandHandler } from './commands/index.js';
-import { GLOBAL_MODEL_SCOPE, getGlobalModel } from './sessions.js';
+import {
+  GLOBAL_MODEL_SCOPE,
+  getGlobalModel,
+  getGroupModel,
+  groupModelScope,
+} from './sessions.js';
 import { buildScope, buildSendOpts, canStopRun, isBotSender } from './routing.js';
 import {
   CARD_TEXT_LIMIT,
@@ -224,19 +229,39 @@ export function createBridge({
     await channel.send(ctx.chatId, { markdown }, ctx.sendOpts);
   }
 
-  function defaultModel() {
-    return getGlobalModel(store) || runtime.model || runtime.modelLabel;
+  function defaultModel(chatId) {
+    return getGroupModel(store, chatId) || getGlobalModel(store) || runtime.model || runtime.modelLabel;
   }
 
-  function modelChoices() {
+  function modelChoices(chatId) {
     const list = typeof runtime.listModels === 'function' ? runtime.listModels() : [];
     const out = list.map((item) => ({ model: item.model, label: item.label || item.model }));
-    const fallback = defaultModel();
+    const fallback = defaultModel(chatId);
     if (fallback && fallback !== 'default' && !out.some((item) => item.model === fallback)) {
       const defaultLabel = runtime.model || runtime.modelLabel;
       out.unshift({ model: fallback, label: fallback === defaultLabel ? runtime.modelLabel || fallback : fallback });
     }
     return out;
+  }
+
+  function buildGroupModelCard(model) {
+    return {
+      schema: '2.0',
+      header: {
+        template: 'green',
+        icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
+        title: { tag: 'plain_text', content: '✅ 已设为本群默认' },
+      },
+      config: { streaming_mode: false, summary: { content: `本群默认已设为 ${model}` } },
+      body: {
+        elements: [
+          {
+            tag: 'markdown',
+            content: `已把 \`${model}\` 设为本群默认模型。\n本群所有话题、新会话和访客会话都会使用它；已单独设置过模型的会话保持原设置。`,
+          },
+        ],
+      },
+    };
   }
 
   function buildGlobalModelCard(model) {
@@ -259,9 +284,13 @@ export function createBridge({
     };
   }
 
-  function buildModelCard({ scope, currentModel, settled = false }) {
+  function buildModelCard({ scope, chatId, currentModel, settled = false }) {
+    const isGroup = Boolean(scope && scope.includes(':'));
+    const groupId = chatId || (scope ? scope.split(':')[0] : '');
+    const groupModel = isGroup ? getGroupModel(store, groupId) : undefined;
     const globalModel = getGlobalModel(store);
-    const fallback = globalModel || runtime.model || runtime.modelLabel;
+    const runtimeDefault = runtime.model || runtime.modelLabel;
+    const fallback = groupModel || globalModel || runtimeDefault;
     const current = currentModel || fallback;
     if (settled) {
       const elements = [
@@ -270,6 +299,27 @@ export function createBridge({
           content: `已切换到 \`${current}\`，下一条消息生效。\n需要再切换时发送 \`/model\`。`,
         },
       ];
+      if (isGroup) {
+        if (groupModel === current) {
+          elements.push({
+            tag: 'markdown',
+            text_size: 'notation',
+            content: '当前已是本群默认模型。',
+          });
+        } else {
+          elements.push({
+            tag: 'button',
+            text: { tag: 'plain_text', content: '设为本群默认' },
+            type: 'primary',
+            behaviors: [
+              {
+                type: 'callback',
+                value: { cmd: 'lark_dsh_model', model: current, group: true, scope },
+              },
+            ],
+          });
+        }
+      }
       if (globalModel === current) {
         elements.push({
           tag: 'markdown',
@@ -280,7 +330,7 @@ export function createBridge({
         elements.push({
           tag: 'button',
           text: { tag: 'plain_text', content: '设为全局默认' },
-          type: 'primary',
+          type: isGroup ? 'default' : 'primary',
           behaviors: [
             { type: 'callback', value: { cmd: 'lark_dsh_model', model: current, global: true } },
           ],
@@ -297,13 +347,23 @@ export function createBridge({
         body: { elements },
       };
     }
+    const summaryLines = [
+      `**当前会话模型**：\`${current}\``,
+      ...(isGroup
+        ? [`**本群默认模型**：\`${groupModel || '未设置（跟随全局默认）'}\``]
+        : []),
+      `**全局默认模型**：\`${globalModel || runtimeDefault}\``,
+    ];
+    const hint = isGroup
+      ? '点下面按钮切换当前会话；切换后可在卡片上把它设为「本群默认」或「全局默认」。'
+      : '点下面按钮切换当前会话；切换后可在卡片上把它设为全局默认（对未单独设置过的会话和访客生效）。';
     const elements = [
       {
         tag: 'markdown',
-        content: `**当前会话模型**：\`${current}\`\n**全局默认模型**：\`${fallback}\`\n点下面按钮切换当前会话；切换后可在卡片上把它设为全局默认（对未单独设置过的会话和访客生效）。`,
+        content: `${summaryLines.join('\n')}\n${hint}`,
       },
     ];
-    for (const item of modelChoices()) {
+    for (const item of modelChoices(groupId)) {
       const active = item.model === current;
       elements.push({
         tag: 'button',
@@ -520,11 +580,18 @@ export function createBridge({
             }
             const model = String(value.model || '');
             const isGlobal = Boolean(value.global);
+            const isGroup = Boolean(value.group);
             const scope = String(value.scope || '');
-            if (!isGlobal && scope !== evt.chatId && !scope.startsWith(`${evt.chatId}:`)) {
+            if (
+              !isGlobal &&
+              (scope !== evt.chatId && !scope.startsWith(`${evt.chatId}:`))
+            ) {
               return { toast: { type: 'error', content: '会话不匹配，请重新发 /model' } };
             }
-            const choice = modelChoices().find((item) => item.model === model);
+            if (isGroup && !scope) {
+              return { toast: { type: 'error', content: '缺少会话信息，请重新发 /model' } };
+            }
+            const choice = modelChoices(evt.chatId).find((item) => item.model === model);
             if (!choice) return { toast: { type: 'error', content: '未知模型' } };
             if (isGlobal) {
               store.patch(GLOBAL_MODEL_SCOPE, { model });
@@ -539,8 +606,29 @@ export function createBridge({
                 card: { type: 'raw', data: doneCard },
               };
             }
+            if (isGroup) {
+              if (scope !== evt.chatId && !scope.startsWith(`${evt.chatId}:`)) {
+                return { toast: { type: 'error', content: '会话不匹配，请重新发 /model' } };
+              }
+              store.patch(groupModelScope(evt.chatId), { model });
+              const doneCard = buildGroupModelCard(model);
+              // 不 await：回调响应必须尽快回给飞书，否则客户端按钮会卡在加载态。
+              void channel.updateCard(evt.messageId, doneCard).catch((err) => {
+                log.warn('更新模型卡片失败', { error: errorMessage(err) });
+              });
+              log.info('切换本群默认模型', { chatId: evt.chatId, model });
+              return {
+                toast: { type: 'success', content: `已设为本群默认：${choice.label}` },
+                card: { type: 'raw', data: doneCard },
+              };
+            }
             store.patch(scope, { model });
-            const doneCard = buildModelCard({ scope, currentModel: model, settled: true });
+            const doneCard = buildModelCard({
+              scope,
+              chatId: evt.chatId,
+              currentModel: model,
+              settled: true,
+            });
             // 不 await：回调响应必须尽快回给飞书，否则客户端按钮会卡在加载态。
             void channel.updateCard(evt.messageId, doneCard).catch((err) => {
               log.warn('更新模型卡片失败', { error: errorMessage(err) });
@@ -783,7 +871,7 @@ export function createBridge({
       saved.sessionId && (saved.agentType || 'dsh') === runtime.type ? saved.sessionId : undefined;
     const agentCwd = ctx.guest && runtime.guestCwd ? runtime.guestCwd : cwd;
     const scopeModel = ctx.isOwner && typeof saved.model === 'string' && saved.model ? saved.model : undefined;
-    const runModel = scopeModel || getGlobalModel(store);
+    const runModel = scopeModel || getGroupModel(store, ctx.chatId) || getGlobalModel(store);
     const stopId = randomBytes(8).toString('hex');
     const state = createRunState({
       cwd,

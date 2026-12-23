@@ -163,7 +163,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 |---|---|
 | `/new` | 清空当前会话上下文（工作目录不变） |
 | `/status` | 查看会话、目录、角色、运行状态 |
-| `/model`（仅本人） | 发一张模型选择卡片，点按钮切换当前会话的模型；切换后卡片变为「✅ 模型已切换」结束态（DSH 选项来自 `~/.dsh/settings.yaml` 当前 provider 的 `models`，Claude 选项来自 `~/.claude/settings.json` 的 `modelPicker.options`；只对当前会话生效，`/status` 可看到当前模型） |
+| `/model`（仅本人） | 发一张模型选择卡片，点按钮切换当前会话的模型；切换后可在结束态卡片上把该模型设为「本群默认」或「全局默认」（优先级：单会话覆盖 > 本群默认 > 全局默认 > 运行时默认；DSH 选项来自 `~/.dsh/settings.yaml` 当前 provider 的 `models`，Claude 选项来自 `~/.claude/settings.json` 的 `modelPicker.options`；`/status` 可看到当前模型与默认值） |
 | `/cron list`（仅本人） | 查看内置定时任务：id、名称、启停、cron 表达式、动作、目标会话、上次运行状态 |
 | `/cron run <id>`（仅本人） | 立即执行一次定时任务（不改变下次调度时间） |
 | `/cron enable <id>` / `/cron disable <id>`（仅本人） | 启用 / 停用定时任务（写回 `cron-jobs.json`） |
