@@ -26,6 +26,37 @@ export function getDefaultModel(store, chatId) {
 }
 
 /**
+ * 统一解析当前会话实际使用的模型及来源：
+ * 单会话覆盖 > 本群默认 > 全局默认 > 运行时默认。
+ */
+export function resolveModelState(
+  store,
+  { scope, chatId, isGroup = false, runtimeDefault = '', includeSession = true } = {},
+) {
+  const saved = includeSession && scope ? store?.get?.(scope) : undefined;
+  const sessionModel =
+    typeof saved?.model === 'string' && saved.model ? saved.model : undefined;
+  const groupModel = isGroup ? getGroupModel(store, chatId) : undefined;
+  const globalModel = getGlobalModel(store);
+  const model = sessionModel || groupModel || globalModel || runtimeDefault;
+  const source = sessionModel
+    ? 'session'
+    : groupModel
+      ? 'group'
+      : globalModel
+        ? 'global'
+        : 'runtime';
+  return {
+    sessionModel,
+    groupModel,
+    globalModel,
+    runtimeDefault,
+    model,
+    source,
+  };
+}
+
+/**
  * 每个飞书 scope（私聊/群，群话题再按 threadId 隔离）一条记录：
  * { sessionId?, cwd?, updatedAt }
  */

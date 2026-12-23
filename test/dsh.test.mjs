@@ -355,15 +355,32 @@ process.stdin.on('end', () => {
       assert.equal(sent.length, 1);
       const picker = sent[0].input.card;
       const pickerJson = JSON.stringify(picker);
-      assert.ok(pickerJson.includes('model-a'));
-      assert.ok(pickerJson.includes('model-b'));
-      assert.ok(pickerJson.includes('Model B'));
+      assert.ok(pickerJson.includes('当前会话'));
+      assert.ok(pickerJson.includes('lark_dsh_model_pick'));
+
+      const pickResponse = await handlers.cardAction({
+        chatId: 'oc_model',
+        messageId: sent[0].messageId,
+        operator: { openId: 'owner' },
+        action: { value: { cmd: 'lark_dsh_model_pick', target: 'session', scope: 'oc_model' } },
+      });
+      const pickerCardJson = JSON.stringify(pickResponse.card.data);
+      assert.ok(pickerCardJson.includes('model-a'));
+      assert.ok(pickerCardJson.includes('model-b'));
+      assert.ok(pickerCardJson.includes('Model B'));
 
       const response = await handlers.cardAction({
         chatId: 'oc_model',
         messageId: sent[0].messageId,
         operator: { openId: 'owner' },
-        action: { value: { cmd: 'lark_dsh_model', scope: 'oc_model', model: 'model-b' } },
+        action: {
+          value: {
+            cmd: 'lark_dsh_model',
+            target: 'session',
+            scope: 'oc_model',
+            model: 'model-b',
+          },
+        },
       });
       assert.equal(response.toast.type, 'success');
       assert.equal(saved.get('oc_model').model, 'model-b');

@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { isDirectory } from '../config.js';
-import { getDefaultModel } from '../sessions.js';
+import { resolveModelState } from '../sessions.js';
 
 const FORBIDDEN_DIRS = new Set([
   '/',
@@ -32,16 +32,26 @@ export async function handleStatus(ctx, _arg, deps) {
   const saved = store.get(ctx.scope) ?? {};
   const cwd = saved.cwd || config.workspace;
   const sessionMatches = Boolean(saved.sessionId) && (saved.agentType || 'dsh') === runtime.type;
-  const defaultModel =
-    getDefaultModel(store, ctx.msg.chatType === 'group' ? ctx.chatId : undefined) ||
-    runtime.modelLabel;
+  const modelState = resolveModelState(store, {
+    scope: ctx.scope,
+    chatId: ctx.chatId,
+    isGroup: ctx.msg.chatType === 'group',
+    runtimeDefault: runtime.model || runtime.modelLabel,
+    includeSession: ctx.isOwner,
+  });
+  const sourceLabel = {
+    session: '当前会话单独设置',
+    group: '跟随本群默认',
+    global: '跟随全局默认',
+    runtime: '运行时默认',
+  }[modelState.source];
   const lines = [
     '**状态**',
     `- 角色：${ctx.isOwner ? '本人（读写）' : '访客（只读，访问数据需本人授权）'}`,
     `- 会话：${sessionMatches ? `\`${saved.sessionId}\`` : '新会话（下一条消息创建）'}`,
     `- 工作目录：\`${cwd}\``,
     `- Agent：\`${runtime.label}\``,
-    `- 模型：\`${saved.model || defaultModel}\`${saved.model ? `（默认 \`${defaultModel}\`）` : ''}`,
+    `- 模型：\`${modelState.model}\`（${sourceLabel}）`,
     `- 权限：\`${ctx.isOwner ? runtime.ownerPermissionLabel || config.permissionMode : 'read-only'}\``,
     `- 超时：空闲 ${timeoutCfg.idleMinutes} 分钟 / 整轮 ${timeoutCfg.maxTurnMinutes} 分钟（0 = 关闭）`,
   ];

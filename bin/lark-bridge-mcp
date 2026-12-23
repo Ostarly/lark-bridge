@@ -7,6 +7,14 @@ import { request as httpRequest } from 'node:http';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { isSensitivePath } from '../src/guest-risk.js';
+import {
+  TOOL_SPECS,
+  formatNotice,
+  formatDocUpdateResult,
+  formatAttachmentResult,
+  formatPeersResult,
+  formatAskPeersResult,
+} from '../dsh-plugin/lark-dsh-guard-shared.mjs';
 
 const ROLE = process.env.LARK_DSH_GUARD_ROLE || '';
 const SERVER_NAME = 'lark_bridge';
@@ -133,118 +141,21 @@ const READ_TOOLS = [
 ];
 
 const FEISHU_TOOLS = [
-  toolDefinition({
-    name: 'feishu_read_doc',
-    description:
-      '读取飞书/Lark 云文档内容。传入文档 URL（docx/wiki/sheets 等）。读取他人私有文档可能需要本人授权；已对本群聊开放的文档免授权。只读，不会修改文档。',
-    properties: { url: { type: 'string', description: '飞书文档 URL' } },
-    required: ['url'],
-  }),
-  toolDefinition({
-    name: 'feishu_search_messages',
-    description:
-      '以本人身份按关键词搜索飞书消息。访问本人飞书消息需要本人授权；被拒绝时会返回未授权。只读，不会发送消息。',
-    properties: {
-      query: { type: 'string', description: '搜索关键词' },
-      limit: { type: 'number', description: '返回条数（默认 10，最大 20）' },
-    },
-    required: ['query'],
-  }),
-  toolDefinition({
-    name: 'get_recent_notices',
-    description:
-      '查看当前聊天最近由定时任务自动推送的通报/报告（默认最近 3 条，7 天内）。当用户说「这个/它/刚才那个」等指代、而消息里没有引用上文时，先调用它补齐上下文再回答；正常问题不需要调用。',
-    properties: {
-      limit: { type: 'number', description: '返回条数（默认 3，最大 3）' },
-    },
-  }),
-  toolDefinition({
-    name: 'feishu_update_doc',
-    description:
-      '修改飞书/Lark 云文档（docx/wiki）内的文本：按原有原文精确匹配替换（replacements），可选修改标题。适合审校后直接改错字/措辞；不支持增删块、改图片等结构改动。访客只能修改自己发来或已对本群开放的文档，其它文档需本人授权。',
-    properties: {
-      url: { type: 'string', description: '飞书文档 URL' },
-      title: { type: 'string', description: '可选：新的文档标题' },
-      replacements: {
-        type: 'array',
-        description: '文本替换列表：old_text 必须是文档中现有原文，new_text 是替换后的内容',
-        items: {
-          type: 'object',
-          properties: {
-            old_text: { type: 'string', description: '文档中现有原文' },
-            new_text: { type: 'string', description: '替换后的新文本' },
-          },
-          required: ['old_text', 'new_text'],
-          additionalProperties: false,
-        },
-      },
-    },
-    required: ['url'],
-  }),
+  toolDefinition({ name: 'feishu_read_doc', ...TOOL_SPECS.feishu_read_doc }),
+  toolDefinition({ name: 'feishu_search_messages', ...TOOL_SPECS.feishu_search_messages }),
+  toolDefinition({ name: 'feishu_read_message', ...TOOL_SPECS.feishu_read_message }),
+  toolDefinition({ name: 'get_recent_notices', ...TOOL_SPECS.get_recent_notices }),
+  toolDefinition({ name: 'feishu_update_doc', ...TOOL_SPECS.feishu_update_doc }),
 ];
 
 const OWNER_TOOLS = [
-  toolDefinition({
-    name: 'send_attachment',
-    description:
-      '把本机图片/文件发送到当前飞书聊天（群聊会发在当前话题）。传入本机已存在的绝对路径；支持多张图片/多个文件，可带一段说明。',
-    properties: {
-      images: { type: 'array', items: { type: 'string' }, description: '图片绝对路径列表' },
-      files: { type: 'array', items: { type: 'string' }, description: '文件绝对路径列表' },
-      caption: { type: 'string', description: '可选说明文字' },
-    },
-  }),
-  toolDefinition({
-    name: 'list_peers',
-    description:
-      '列出本群可协作的其它 bot 名称（仅本人发起的任务可用）。需要其它 bot 验证或分担工作时，先用它确认名字，再调用 ask_peer。',
-    properties: {},
-  }),
-  toolDefinition({
-    name: 'ask_peer',
-    description:
-      '向一个或多个其它 bot 请求协作并等待回答（仅本人发起的任务可用）。asks 为 { peer, message } 列表，可并行分发多个任务。',
-    properties: {
-      asks: {
-        type: 'array',
-        description: '协作任务列表',
-        items: {
-          type: 'object',
-          properties: {
-            peer: { type: 'string', description: '目标 bot 名称' },
-            message: { type: 'string', description: '要对方验证或处理的任务' },
-          },
-          required: ['peer', 'message'],
-          additionalProperties: false,
-        },
-      },
-    },
-    required: ['asks'],
-  }),
+  toolDefinition({ name: 'send_attachment', ...TOOL_SPECS.send_attachment }),
+  toolDefinition({ name: 'list_peers', ...TOOL_SPECS.list_peers }),
+  toolDefinition({ name: 'ask_peer', ...TOOL_SPECS.ask_peer }),
 ];
 
 function listTools() {
   return [...READ_TOOLS, ...FEISHU_TOOLS, ...(ROLE === 'owner' ? OWNER_TOOLS : [])];
-}
-
-function formatNotice(notice) {
-  const time = notice?.sentAt
-    ? new Date(notice.sentAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
-    : '未知时间';
-  const title = notice?.jobName || notice?.jobId || '定时任务';
-  return `【${time} · ${title}】\n${notice?.text || ''}`;
-}
-
-function formatDocUpdateResult(r) {
-  const parts = [];
-  if (r.titleUpdated) parts.push('标题已更新');
-  const blocks = Array.isArray(r.updatedBlocks) ? r.updatedBlocks : [];
-  if (blocks.length > 0) parts.push(`已更新 ${blocks.length} 个文本块`);
-  const notFound = Array.isArray(r.notFound) ? r.notFound : [];
-  if (notFound.length > 0) parts.push(`未找到原文：${notFound.join('；')}`);
-  const errors = Array.isArray(r.errors) ? r.errors : [];
-  if (errors.length > 0) parts.push(`部分失败：${errors.join('；')}`);
-  return parts.length > 0 ? parts.join('；') : '已更新文档';
 }
 
 async function readFileTool(args) {
@@ -412,6 +323,11 @@ async function callTool(name, args) {
       if (!r.ok) return `无法搜索消息：${r.error || '未知错误'}`;
       return r.content || '（没有找到消息）';
     }
+    case 'feishu_read_message': {
+      const r = await postJson('/feishu/message', { messageId: args?.message_id ?? args?.messageId });
+      if (!r.ok) return `无法读取消息：${r.error || '未知错误'}`;
+      return r.content || '（消息内容为空）';
+    }
     case 'get_recent_notices': {
       const r = await postJson('/notices', { limit: args?.limit });
       if (!r.ok) return `无法读取最近通报：${r.error || '未知错误'}`;
@@ -435,36 +351,17 @@ async function callTool(name, args) {
         files: args?.files ?? [],
         caption: args?.caption ?? '',
       });
-      if (!r.ok) {
-        const errors = Array.isArray(r.errors) && r.errors.length > 0 ? `（${r.errors.join('；')}）` : '';
-        return `发送失败：${r.error || '未知错误'}${errors}`;
-      }
-      const count = Array.isArray(r.sent) ? r.sent.length : 0;
-      const extra =
-        Array.isArray(r.errors) && r.errors.length > 0 ? `；部分项失败：${r.errors.join('；')}` : '';
-      return `已发送 ${count} 项${extra}`;
+      return formatAttachmentResult(r);
     }
     case 'list_peers': {
       if (ROLE !== 'owner') return '仅本人发起的任务可以查看可协作 bot';
       const r = await postJson('/peers', {});
-      if (!r.ok) return `获取可协作 bot 失败：${r.error || '未知错误'}`;
-      const names = (Array.isArray(r.peers) ? r.peers : []).map((item) => item?.name).filter(Boolean);
-      return names.length ? names.join('\n') : '本群没有可协作的 bot。';
+      return formatPeersResult(r);
     }
     case 'ask_peer': {
       if (ROLE !== 'owner') return '仅本人发起的任务可以请求 bot 协作';
       const r = await postJson('/relay/ask', { asks: args?.asks });
-      const list = Array.isArray(r.results) ? r.results : [];
-      if (list.length > 0) {
-        return list
-          .map((item) =>
-            item.ok
-              ? `【${item.peer}】\n${item.answer || '（没有返回内容）'}`
-              : `【${item.peer}】失败：${item.error || '未知错误'}`,
-          )
-          .join('\n\n');
-      }
-      return `协作请求失败：${r.error || '未知错误'}`;
+      return formatAskPeersResult(r);
     }
     default:
       throw new Error(`未知工具：${name}`);
