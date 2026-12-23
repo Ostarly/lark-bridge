@@ -13,6 +13,7 @@ import {
   installService,
   logsService,
   plistPath,
+  restartService,
   serviceLabel,
   startService,
   statusService,
@@ -49,6 +50,7 @@ function usage() {
     '  lark-bridge run [--profile <name>]',
     '  lark-bridge service install [--profile <name>] [--dry-run]',
     '  lark-bridge service start|stop|status|uninstall [--profile <name>]',
+    '  lark-bridge service restart [--profile <name>] [--delay <seconds>]',
     '  lark-bridge service logs [--profile <name>] [--lines <N>]',
     '  lark-bridge send --image <path>... --file <path>... [--caption <text>]   # agent 运行内',
     '  lark-bridge relay ask --to <bot> --message <text> [--to ... --message ...] [--timeout <sec>] [--json]',
@@ -68,6 +70,7 @@ function parseArgs(argv) {
   let profile;
   let dryRun = false;
   let lines;
+  let delaySec;
   let caption = '';
   let timeoutSec;
   let asJson = false;
@@ -95,6 +98,14 @@ function parseArgs(argv) {
     }
     if (arg.startsWith('--lines=')) {
       lines = Number.parseInt(arg.slice('--lines='.length), 10);
+      continue;
+    }
+    if (arg === '--delay') {
+      delaySec = Number.parseInt(argv[++i] ?? '', 10);
+      continue;
+    }
+    if (arg.startsWith('--delay=')) {
+      delaySec = Number.parseInt(arg.slice('--delay='.length), 10);
       continue;
     }
     if (arg === '--image' || arg === '--file') {
@@ -156,7 +167,7 @@ function parseArgs(argv) {
     }
     rest.push(arg);
   }
-  return { rest, profile, dryRun, lines, images, files, caption, to, messages, timeoutSec, asJson };
+  return { rest, profile, dryRun, lines, delaySec, images, files, caption, to, messages, timeoutSec, asJson };
 }
 
 function postLongJson(path, payload) {
@@ -391,6 +402,11 @@ function serviceCommand(flags) {
   if (sub === 'start') {
     const res = startService({ profile: p.name });
     console.log(`✅ 已启动 ${res.label}`);
+    return;
+  }
+  if (sub === 'restart') {
+    const res = restartService({ profile: p.name, delaySec: flags.delaySec });
+    console.log(`✅ 已安排 ${res.label} 在 ${res.delaySec} 秒后重启（先让当前回复发出去）`);
     return;
   }
   if (sub === 'stop') {

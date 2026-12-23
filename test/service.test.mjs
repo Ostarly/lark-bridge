@@ -5,9 +5,12 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   buildPlist,
+  DEFAULT_RESTART_DELAY_SEC,
   defaultPathEnv,
   installService,
   plistPath,
+  restartService,
+  restartServiceCommand,
   serviceLabel,
 } from '../src/service.js';
 
@@ -93,4 +96,42 @@ test('installService --dry-run 只生成内容，不写 plist 或调用 launchct
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('restartServiceCommand：延迟后用一次性 kickstart，不经过 launchctl submit', () => {
+  assert.equal(DEFAULT_RESTART_DELAY_SEC, 8);
+  const spec = restartServiceCommand({ profile: 'claude', uid: 502 });
+  assert.equal(spec.label, 'com.ostarly.lark-bridge.claude');
+  assert.equal(spec.delaySec, 8);
+  assert.equal(spec.file, '/bin/sh');
+  const script = spec.args.join(' ');
+  assert.ok(script.includes('sleep "$1"'));
+  assert.ok(script.includes('kickstart -k "$2"'));
+  assert.ok(spec.args.includes('gui/502/com.ostarly.lark-bridge.claude'));
+  assert.ok(!script.includes('launchctl submit'));
+  assert.equal(restartServiceCommand({ profile: 'claude', delaySec: 0, uid: 502 }).delaySec, 0);
+  assert.throws(() => restartServiceCommand({ profile: 'bad name' }));
+  assert.throws(() => restartServiceCommand({ profile: 'claude', delaySec: -1 }));
+  assert.throws(() => restartServiceCommand({ profile: 'claude', delaySec: 1.5 }));
+});
+
+test('restartService：detached 启动延迟脚本并 unref', () => {
+  const calls = [];
+  let unrefCalled = false;
+  const res = restartService({
+    profile: 'claude',
+    delaySec: 3,
+    uid: 502,
+    spawnImpl: (file, args, opts) => {
+      calls.push({ file, args, opts });
+      return { unref() { unrefCalled = true; } };
+    },
+  });
+  assert.equal(res.scheduled, true);
+  assert.equal(res.delaySec, 3);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, '/bin/sh');
+  assert.equal(calls[0].opts.detached, true);
+  assert.equal(calls[0].opts.stdio, 'ignore');
+  assert.equal(unrefCalled, true);
 });
