@@ -11,6 +11,7 @@ const AUTO_ALLOW = new Set([
   'todo_write',
   'feishu_read_doc',
   'feishu_search_messages',
+  'feishu_update_doc',
 ]);
 const APPROVAL_TOOLS = new Set(['read', 'read_image', 'glob', 'grep']);
 
@@ -130,6 +131,55 @@ export function apply(ctx) {
           return r.content || '（没有找到消息）';
         } catch (err) {
           return `无法搜索消息：${err.message}`;
+        }
+      },
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'feishu_update_doc',
+      description:
+        '修改飞书/Lark 云文档（docx/wiki）内的文本：按原有原文精确匹配替换（replacements），可选修改标题。适合审校后直接改错字/措辞；不支持增删块、改图片等结构改动。访客只能修改自己发来或已对本群开放的文档，其它文档需本人授权。',
+      parameters: {
+        url: { type: 'string', required: true, description: '飞书文档 URL' },
+        title: { type: 'string', description: '可选：新的文档标题' },
+        replacements: {
+          type: 'array',
+          description: '文本替换列表：old_text 必须是文档中现有原文，new_text 是替换后的内容',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              old_text: { type: 'string', required: true, description: '文档中现有原文' },
+              new_text: { type: 'string', required: true, description: '替换后的新文本' },
+            },
+          },
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value) }],
+      },
+      async execute(args, exec) {
+        try {
+          const r = await post(
+            '/feishu/doc/update',
+            { url: args.url, title: args.title, replacements: args.replacements },
+            exec.signal,
+          );
+          if (!r.ok) return `无法修改文档：${r.error || '未知错误'}`;
+          const parts = [];
+          if (r.titleUpdated) parts.push('标题已更新');
+          const blocks = Array.isArray(r.updatedBlocks) ? r.updatedBlocks : [];
+          if (blocks.length > 0) parts.push(`已更新 ${blocks.length} 个文本块`);
+          const notFound = Array.isArray(r.notFound) ? r.notFound : [];
+          if (notFound.length > 0) parts.push(`未找到原文：${notFound.join('；')}`);
+          const errors = Array.isArray(r.errors) ? r.errors : [];
+          if (errors.length > 0) parts.push(`部分失败：${errors.join('；')}`);
+          return parts.length > 0 ? parts.join('；') : '已更新文档';
+        } catch (err) {
+          return `无法修改文档：${err.message}`;
         }
       },
     }),
