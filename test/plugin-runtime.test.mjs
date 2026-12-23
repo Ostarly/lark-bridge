@@ -782,3 +782,21 @@ test('DSH 插件：非法 schema 被拒，单个工具转换/注册抛错隔离�
     },
   );
 });
+
+test('DSH 任务轮：本人也只能使用注册成功的当轮任务工具', async (t) => {
+  const { dir, mod } = await loadDshPlugin();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await withEnv({
+    LARK_BRIDGE_TASK_ONLY: '1', LARK_DSH_GUARD_ROLE: 'owner',
+    LARK_DSH_GUARD_URL: 'http://127.0.0.1:1234', LARK_DSH_GUARD_TOKEN: 'test',
+    LARK_BRIDGE_PLUGIN_TOOLS: JSON.stringify([{ name: 'task_query', description: '查询', inputSchema: { type: 'object', properties: {} } }]),
+  }, async () => {
+    const ctx = makeDshCtx();
+    mod.apply(ctx);
+    const before = ctx.handlers['tools/pre-execute'];
+    for (const name of ['bash', 'read', 'feishu_search_messages', 'ask_peer', 'task_update']) {
+      assert.equal((await before({ name }, () => 'executed')).kind, 'deny');
+    }
+    assert.equal(await before({ name: 'task_query' }, () => 'allowed'), 'allowed');
+  });
+});

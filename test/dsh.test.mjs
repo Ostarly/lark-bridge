@@ -479,3 +479,27 @@ process.stdin.on('end', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('DSH：访客和任务轮等待实际守卫确认，缺失或工具不全不能交付输入', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-guard-ready-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [ready, restricted, allowed] of [[null, false, false], [[], true, false], [[], false, true], [['task_query'], true, true]]) {
+    const executable = makeFakeDsh(dir, `
+      const fs = require('node:fs');
+      process.stdin.on('data', chunk => process.stdout.write(JSON.stringify({ type:'echo', text:String(chunk) })+'\\n'));
+      const ready = ${JSON.stringify(ready)};
+      if (ready) fs.writeSync(3, JSON.stringify({ ready: true, tools:ready })+'\\n');
+      else setTimeout(() => process.exit(0), 80);
+    `);
+    const events = [];
+    const run = runDshTask({ home: dir, executable, installDir: dir }, {
+      role: restricted ? 'owner' : 'guest', guard: { role: restricted ? 'owner' : 'guest' },
+      runEnv: restricted ? { LARK_BRIDGE_TASK_ONLY: '1', LARK_BRIDGE_PLUGIN_TOOLS: '[{"name":"task_query"}]' } : {},
+      task: 'private input', cwd: dir, onEvent: event => events.push(event),
+    });
+    const exit = await run.done;
+    assert.equal(events.length, allowed ? 1 : 0);
+    if (!allowed) assert.match(exit.spawnError, /守卫|工具/);
+    else assert.equal(events[0].text, 'private input');
+  }
+});

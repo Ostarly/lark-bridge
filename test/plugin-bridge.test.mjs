@@ -1211,3 +1211,46 @@ export function createPlugin(context) {
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('群验收：汇总仅调用一次插件，停用不退回模型；建任务和后续完成隔离研发工具', async (t) => {
+  const tools = ['task_create', 'task_query', 'task_update', 'task_summary', 'other_tool']
+    .map((name) => ({ name, description: name, inputSchema: VALID_SCHEMA }));
+  const invoked = [];
+  let available = true;
+  const registry = {
+    taskConfigured: () => true,
+    toolsForRun: () => available ? tools : [],
+    handleTool: async (run, name) => {
+      invoked.push([run.senderId, name]);
+      return { ok: true, text: '已核实 1 项' };
+    },
+  };
+  const env = await setupBridge({ pluginRegistry: registry });
+  t.after(env.cleanup);
+  let count = 0;
+  async function send(content) {
+    env.channel.handlers.message(groupMsg({ content, messageId: `om_test_${++count}` }));
+    await env.channel.waitForStreams(count);
+  }
+  await send('帮我创建一个测试任务，今晚 21 点前完成插件验收，负责人是我。');
+  await send('总结今日任务');
+  await send('ok 插件验收完成');
+  assert.deepEqual(invoked, [['ou_owner', 'task_summary']]);
+  assert.equal(env.calls.length, 2);
+  for (const call of env.calls) {
+    assert.equal(call.runEnv.LARK_BRIDGE_TASK_ONLY, '1');
+    assert.doesNotMatch(call.runEnv.LARK_BRIDGE_PLUGIN_TOOLS, /other_tool/);
+  }
+  assert.equal(env.calls[1].sessionId, 'sid-1');
+  available = false;
+  await send('总结我的任务');
+  await send('帮我建任务');
+  assert.equal(env.calls.length, 2);
+  await send('排查任务插件日志');
+  assert.equal(env.calls.length, 3);
+  assert.notEqual(env.calls[2].runEnv.LARK_BRIDGE_TASK_ONLY, '1');
+  assert.equal(env.calls[2].sessionId, undefined);
+  available = true;
+  await send('帮我开发任务插件');
+  assert.deepEqual(JSON.parse(env.calls[3].runEnv.LARK_BRIDGE_PLUGIN_TOOLS).map((t) => t.name), ['other_tool']);
+});

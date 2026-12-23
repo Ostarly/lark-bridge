@@ -12,13 +12,20 @@ import {
   handleTaskUpdate,
   parseCancelConfirmation,
 } from './maintain.mjs';
-import { checkGroup } from './checker.mjs';
+import { summaryIntent } from '../../src/tasks/intent.js';
+import { checkGroup, summarizeTasks } from './checker.mjs';
 import { createTaskStore } from './store.mjs';
 import { createThreadTransport } from './transport.mjs';
 
 const CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
+const TASK_SUMMARY = Object.freeze({
+  name: 'task_summary', description: '汇总本群可见任务，范围和日期由当前消息确定。',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+});
+
 export const guestTools = Object.freeze([
+  'task_summary',
   'task_assigned_query',
   'task_assigned_update',
 ]);
@@ -968,6 +975,7 @@ export function createPlugin(context) {
     if (!active) return [];
     if (isTrustedOwnerRun(runCtx)) {
       if (!isChatEnabled(runCtx.chatId)) return [];
+      if (summaryIntent(runCtx.text)) return [TASK_SUMMARY];
       if (parseCancelConfirmation(runCtx.text)) {
         return [{ ...TASK_CONFIRM_DELETE_TOOL }];
       }
@@ -975,6 +983,7 @@ export function createPlugin(context) {
     }
     if (isTrustedGuestRun(runCtx)) {
       if (!isGuestAccessEnabled(runCtx.chatId)) return [];
+      if (summaryIntent(runCtx.text)) return [TASK_SUMMARY];
       return [{ ...TASK_ASSIGNED_QUERY_TOOL }, { ...TASK_ASSIGNED_UPDATE_TOOL }];
     }
     return [];
@@ -1090,6 +1099,29 @@ export function createPlugin(context) {
 
   async function handleTool(runCtx, toolName, args) {
     if (!active) return { ok: false, error: '任务助手已停用', code: 'disabled' };
+    const intent = summaryIntent(runCtx?.text);
+    if (intent || toolName === 'task_summary') {
+      if (!intent || toolName !== 'task_summary' || !args || typeof args !== 'object' ||
+          Array.isArray(args) || Object.keys(args).length) return { ok: false, code: 'forbidden' };
+      const owner = isTrustedOwnerRun(runCtx);
+      if (!owner && !isTrustedGuestRun(runCtx)) return { ok: false, code: 'forbidden' };
+      const { chatId, senderId } = runCtx;
+      const canSend = () => active && (owner ? isChatEnabled(chatId) :
+        isGuestAccessEnabled(chatId) && runCtx.guestAccessCheck?.() === true);
+      const operation = withLock('state', async () => {
+        if (!canSend()) return { ok: false, code: 'disabled' };
+        const chat = store.read().chats[chatId] ?? {};
+        return summarizeTasks({
+          group: context.config.groups[chatId], chat, canSend,
+          mine: owner && intent !== 'mine' ? null : senderId,
+          byPerson: intent === 'assignees',
+          readTask: (guid) => readTaskForCheck(guid, canSend),
+          getMembers: () => context.channel.getChatMembers(chatId, { idType: 'open_id', force: true }),
+        });
+      }).catch(() => ({ ok: false, code: 'summary_unavailable' }));
+      activeOps.add(operation);
+      try { return await operation; } finally { activeOps.delete(operation); }
+    }
     if (isTrustedOwnerRun(runCtx)) return handleOwnerTool(runCtx, toolName, args);
     if (isTrustedGuestRun(runCtx)) return handleGuestTool(runCtx, toolName, args);
     return { ok: false, error: '仅本人可直接在群内使用任务助手', code: 'forbidden' };

@@ -306,6 +306,10 @@ export async function startGuardServer({
         return;
       }
 
+      if (run.taskOnly && pathname !== '/plugin/tool') {
+        sendJson(res, 200, { ok: false, decision: 'deny', error: '当前仅允许使用任务工具' });
+        return;
+      }
       if (pathname === '/plugin/tool') {
         const tool = typeof body.tool === 'string' ? body.tool.trim() : '';
         const args = body.args;

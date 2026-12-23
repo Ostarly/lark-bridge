@@ -874,3 +874,54 @@ test('task-assistant：GET 返回 guid 必须一致；查询仅输出必要字�
     temp.cleanup();
   }
 });
+
+test('task_summary：同群只读去重，按当前负责人、时区和最新状态统计，读取失败不可冒充零', async (t) => {
+  const temp = makeTemp();
+  t.after(temp.cleanup);
+  writeBindings(temp.rootDir, { oc_g1: { profile: 'profile-a', appId: 'cli_a' } });
+  const now = Date.parse('2026-12-23T20:43:00+08:00');
+  t.mock.method(Date, 'now', () => now);
+  const associations = {};
+  for (const guid of ['mine', 'other', 'failed', 'deleted', 'done', 'late']) {
+    associations[guid] = { taskGuid: guid, createdAt: now - 1000, cancelled: guid === 'deleted' };
+  }
+  associations.mine.followupStopped = true;
+  associations.mine.local = { feedbackBy: 'ou_owner', blocked: true, eta: '2026-12-23T22:00:00+08:00' };
+  associations.dup = associations.mine;
+  writeFileSync(join(temp.stateDir, 'state.json'), JSON.stringify({ version: 1, profile: 'profile-a',
+    appId: 'cli_a', chats: { oc_g1: { associations } } }));
+  const channel = new FakeChannel({ handler(req) {
+    const guid = req.url.split('/').at(-1);
+    if (guid === 'failed') throw new Error('private-error');
+    return { code: 0, data: { task: {
+      guid, summary: guid, completed_at: guid === 'done' ? String(now - 500) : '0',
+      due: { timestamp: String(now + (guid === 'other' ? 4 * 3600000 : guid === 'late' ? -1 : 10000)) },
+      members: [{ role: 'assignee', type: 'user', id: guid === 'other' ? 'ou_other' : 'ou_owner' }],
+    } } };
+  } });
+  const plugin = createPlugin(makeContext({ temp, channel, groups: { oc_g1: { enabled: true, memberAccess: true } } }));
+  const run = ownerRun({ text: '总结今日任务' });
+  assert.deepEqual(plugin.toolsForRun(run).map((tool) => tool.name), ['task_summary']);
+  const result = await plugin.handleTool(run, 'task_summary', {});
+  assert.equal(result.partial, true);
+  assert.match(result.text, /今日新增 4.*今日完成 1/);
+  assert.match(result.text, /今日到期未完 2/);
+  assert.match(result.text, /逾期未完 1/);
+  assert.match(result.text, /明日到期 1/);
+  assert.match(result.text, /阻塞 1/);
+  assert.match(result.text, /预计完成 1/);
+  assert.match(result.text, /1 项.*未核实/);
+  assert.doesNotMatch(JSON.stringify(result), /private-error|deleted|ou_other/);
+  assert.equal(channel.requests.length, 5);
+  assert.ok(channel.requests.every((req) => req.method === 'GET' && !req.url.includes('deleted')));
+  const mine = await plugin.handleTool({ ...run, text: '总结我的任务' }, 'task_summary', {});
+  assert.doesNotMatch(mine.text, /other|1 项.*未核实/);
+  assert.match(mine.text, /明日到期 0/);
+  const guest = { ...run, role: 'guest', guestAccessCheck: () => true };
+  const personal = await plugin.handleTool(guest, 'task_summary', {});
+  assert.match(personal.text, /mine/);
+  assert.doesNotMatch(personal.text, /other|1 项.*未核实/);
+  assert.equal((await plugin.handleTool(guest, 'task_summary', { scope: 'all' })).ok, false);
+  channel.handler = () => { guest.guestAccessCheck = () => false; return {}; };
+  assert.equal((await plugin.handleTool(guest, 'task_summary', {})).ok, false);
+});
