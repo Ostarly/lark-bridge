@@ -348,7 +348,7 @@ export function apply(ctx) {
       return { kind: 'deny', reason: `访客只读模式：不允许使用工具 ${tool}` };
     }
     try {
-      const r = await post('/guard', { tool, input: exec.arguments ?? null }, exec.signal);
+      const r = await post('/guard', { tool, input: exec.arguments ?? null, native: true }, exec.signal);
       if (r.decision === 'allow') return next();
       return { kind: 'deny', reason: r.reason || '本人未授权本次访问' };
     } catch (err) {
