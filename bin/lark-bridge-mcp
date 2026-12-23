@@ -149,6 +149,29 @@ const FEISHU_TOOLS = [
     },
     required: ['query'],
   }),
+  toolDefinition({
+    name: 'feishu_update_doc',
+    description:
+      '修改飞书/Lark 云文档（docx/wiki）内的文本：按原有原文精确匹配替换（replacements），可选修改标题。适合审校后直接改错字/措辞；不支持增删块、改图片等结构改动。访客只能修改自己发来或已对本群开放的文档，其它文档需本人授权。',
+    properties: {
+      url: { type: 'string', description: '飞书文档 URL' },
+      title: { type: 'string', description: '可选：新的文档标题' },
+      replacements: {
+        type: 'array',
+        description: '文本替换列表：old_text 必须是文档中现有原文，new_text 是替换后的内容',
+        items: {
+          type: 'object',
+          properties: {
+            old_text: { type: 'string', description: '文档中现有原文' },
+            new_text: { type: 'string', description: '替换后的新文本' },
+          },
+          required: ['old_text', 'new_text'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['url'],
+  }),
 ];
 
 const OWNER_TOOLS = [
@@ -193,6 +216,18 @@ const OWNER_TOOLS = [
 
 function listTools() {
   return [...READ_TOOLS, ...FEISHU_TOOLS, ...(ROLE === 'owner' ? OWNER_TOOLS : [])];
+}
+
+function formatDocUpdateResult(r) {
+  const parts = [];
+  if (r.titleUpdated) parts.push('标题已更新');
+  const blocks = Array.isArray(r.updatedBlocks) ? r.updatedBlocks : [];
+  if (blocks.length > 0) parts.push(`已更新 ${blocks.length} 个文本块`);
+  const notFound = Array.isArray(r.notFound) ? r.notFound : [];
+  if (notFound.length > 0) parts.push(`未找到原文：${notFound.join('；')}`);
+  const errors = Array.isArray(r.errors) ? r.errors : [];
+  if (errors.length > 0) parts.push(`部分失败：${errors.join('；')}`);
+  return parts.length > 0 ? parts.join('；') : '已更新文档';
 }
 
 async function readFileTool(args) {
@@ -358,6 +393,15 @@ async function callTool(name, args) {
       const r = await postJson('/feishu/messages', { query: args?.query, limit: args?.limit });
       if (!r.ok) return `无法搜索消息：${r.error || '未知错误'}`;
       return r.content || '（没有找到消息）';
+    }
+    case 'feishu_update_doc': {
+      const r = await postJson('/feishu/doc/update', {
+        url: args?.url,
+        title: args?.title,
+        replacements: args?.replacements,
+      });
+      if (!r.ok) return `无法修改文档：${r.error || '未知错误'}`;
+      return formatDocUpdateResult(r);
     }
     case 'send_attachment': {
       if (ROLE !== 'owner') return '发送失败：仅本人可以发送附件';

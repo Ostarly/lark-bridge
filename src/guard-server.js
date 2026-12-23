@@ -9,6 +9,7 @@ import {
   resolveLarkCliPath,
   searchFeishuMessages,
 } from './feishu.js';
+import { normalizeUpdateInput, updateFeishuDoc } from './feishu-doc-write.js';
 import { errorMessage, log as defaultLog } from './log.js';
 import { formatBytes } from './media.js';
 
@@ -19,6 +20,7 @@ const GUEST_AUTO_ALLOW = new Set([
   'todo_write',
   'feishu_read_doc',
   'feishu_search_messages',
+  'feishu_update_doc',
 ]);
 const GUEST_APPROVAL_TOOLS = new Set(['read', 'read_image', 'glob', 'grep']);
 const GUEST_ALLOWED_TOOLS = new Set([...GUEST_AUTO_ALLOW, ...GUEST_APPROVAL_TOOLS]);
@@ -379,6 +381,80 @@ export async function startGuardServer({ approvals, config, log = defaultLog, ch
           return;
         }
         sendJson(res, 200, { ok: true, content: result.content });
+        return;
+      }
+
+      if (pathname === '/feishu/doc/update') {
+        const doc = parseFeishuDocUrl(body.url);
+        if (!doc) {
+          sendJson(res, 200, { ok: false, error: '不是有效的飞书文档链接（支持 docx/wiki）' });
+          return;
+        }
+        const input = normalizeUpdateInput({ title: body.title, replacements: body.replacements });
+        if (!input.ok) {
+          sendJson(res, 200, { ok: false, error: input.error });
+          return;
+        }
+        if (run.role === 'guest' && !run.roundAllowed?.has('doc_edit') && !isAutoApprovedGuest(run, config)) {
+          if (isOwnDocLink(doc, run)) {
+            log.info('访客修改自己发送的文档链接，免授权', { url: doc.url, scope: run.scope });
+          } else {
+            const share = await checkDocSharedWithGroup({
+              cliPath,
+              url: doc.url,
+              chatId: run.chatId,
+              log,
+            });
+            if (share.shared) {
+              log.info('文档已向群开放，免授权修改', { url: doc.url, reason: share.reason, scope: run.scope });
+            } else {
+              const detail = truncate(
+                [
+                  doc.url,
+                  input.title ? `改标题：${input.title}` : '',
+                  input.replacements.length ? `替换 ${input.replacements.length} 处文本` : '',
+                ]
+                  .filter(Boolean)
+                  .join('；'),
+                500,
+              );
+              const decision = await approvals.request({
+                token: body.token,
+                kind: 'doc_edit',
+                title: '修改飞书文档',
+                detail,
+              });
+              if (decision === 'deny') {
+                log.info('访客文档修改被拒绝', { url: doc.url, scope: run.scope });
+                sendJson(res, 200, { ok: false, error: '本人未授权修改该文档' });
+                return;
+              }
+            }
+          }
+        }
+        const result = await updateFeishuDoc({
+          appId: config.appId,
+          appSecret: config.appSecret,
+          domain: config.domain,
+          doc,
+          title: input.title,
+          replacements: input.replacements,
+          log,
+        });
+        if (!result.ok) {
+          sendJson(res, 200, { ok: false, error: result.error, notFound: result.notFound });
+          return;
+        }
+        log.info('修改飞书文档', {
+          url: doc.url,
+          scope: run.scope,
+          role: run.role,
+          blocks: result.updatedBlocks.length,
+          titleUpdated: result.titleUpdated,
+          notFound: result.notFound.length,
+          errors: result.errors.length,
+        });
+        sendJson(res, 200, result);
         return;
       }
 
