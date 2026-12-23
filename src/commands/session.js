@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { isDirectory } from '../config.js';
+import { getGlobalModel } from '../sessions.js';
 
 const FORBIDDEN_DIRS = new Set([
   '/',
@@ -37,7 +38,7 @@ export async function handleStatus(ctx, _arg, deps) {
     `- 会话：${sessionMatches ? `\`${saved.sessionId}\`` : '新会话（下一条消息创建）'}`,
     `- 工作目录：\`${cwd}\``,
     `- Agent：\`${runtime.label}\``,
-    `- 模型：\`${saved.model || runtime.modelLabel}\`${saved.model ? `（默认 \`${runtime.modelLabel}\`）` : ''}`,
+    `- 模型：\`${saved.model || getGlobalModel(store) || runtime.modelLabel}\`${saved.model ? `（默认 \`${getGlobalModel(store) || runtime.modelLabel}\`）` : ''}`,
     `- 权限：\`${ctx.isOwner ? runtime.ownerPermissionLabel || config.permissionMode : 'read-only'}\``,
     `- 超时：空闲 ${timeoutCfg.idleMinutes} 分钟 / 整轮 ${timeoutCfg.maxTurnMinutes} 分钟（0 = 关闭）`,
   ];

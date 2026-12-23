@@ -1,3 +1,5 @@
+import { getGlobalModel } from '../sessions.js';
+
 export async function handleModel(ctx, _arg, deps) {
   const { runtime, store, channel, modelChoices, buildModelCard, reply } = deps;
   if (!runtime.supportsModelSwitch) {
@@ -11,7 +13,7 @@ export async function handleModel(ctx, _arg, deps) {
   const saved = store.get(ctx.scope) ?? {};
   const card = buildModelCard({
     scope: ctx.scope,
-    currentModel: saved.model || runtime.model || runtime.modelLabel,
+    currentModel: saved.model || getGlobalModel(store) || runtime.model || runtime.modelLabel,
   });
   await channel.send(ctx.chatId, { card }, ctx.sendOpts);
   return true;
