@@ -8,6 +8,7 @@ import {
   createRunState,
   formatDuration,
   renderCard,
+  renderCardPages,
   renderStaleCard,
   summaryText,
 } from '../src/card.js';
@@ -129,11 +130,16 @@ test('final 带 error reason 时顶部红色', () => {
   assert.ok(JSON.stringify(card).includes('模型报错'));
 });
 
-test('超长文本在卡片里截断并提示', () => {
+test('超长预览按实际容量截断并提示，终态改为完整分页', () => {
   const state = createRunState();
-  applyDshEvent(state, { type: 'text', text: 'a'.repeat(CARD_TEXT_LIMIT + 100) });
+  applyDshEvent(state, { type: 'text', text: '中'.repeat(CARD_TEXT_LIMIT) });
   const cardText = JSON.stringify(renderCard(state));
   assert.ok(cardText.includes('卡片已截断'));
+  applyDshEvent(state, { type: 'final', reason: { kind: 'completed' }, text: '中'.repeat(CARD_TEXT_LIMIT) });
+  const pages = renderCardPages(state);
+  assert.ok(pages.length > 1);
+  assert.ok(pages.every((page) => page.card.header.text_tag_list.some((tag) => /\d+ \/ \d+/.test(tag.text.content))));
+  assert.ok(JSON.stringify(pages.map((p) => p.card)).includes('中'.repeat(100)));
 });
 
 test('群聊时副标题展示群名', () => {

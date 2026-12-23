@@ -447,7 +447,8 @@ for (const stage of ['sync', 'async', 'flush']) {
     assert.equal(result.status, 'succeeded');
     assert.equal(result.error, null);
     assert.ok(result.notificationErrors.some((e) => e.includes(`${stage} down`)));
-    assert.equal(env.channel.sent.length, 0);
+    assert.equal(env.channel.sent.length, 1);
+    assert.equal(env.channel.sent[0].input.text, 'ok');
   });
 }
 

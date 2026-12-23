@@ -22,11 +22,14 @@ import {
 } from './sessions.js';
 import { buildScope, buildSendOpts, canStopRun, isBotSender } from './routing.js';
 import {
-  CARD_TEXT_LIMIT,
   createRunState,
+  deliverableText,
   renderCard,
+  renderCardPages,
+  renderDeliveryFallbackCard,
   renderStaleCard,
 } from './card.js';
+import { deliverCardPages, deliverFallbackText } from './delivery/sender.js';
 import { normalizeTimeouts } from './timeouts.js';
 import { downloadInboundAttachments } from './media.js';
 import { createRelayService, normalizeIssueRef } from './relay/service.js';
@@ -1076,8 +1079,9 @@ export function createBridge({
         state: { ...state, terminal: 'interrupted' }, taskId: stopId, source: ctx.source ?? 'chat',
       });
     }
-    let followUp = null;
     let resultCardUpdated = false;
+    let finalPages = [];
+    let planError = null;
     active.lastActivityAt = Date.now();
     const token = randomBytes(16).toString('hex');
     let pluginTools = [];
@@ -1266,12 +1270,20 @@ export function createBridge({
             });
           },
         });
-        resultCardUpdated = await finish(renderCard(state));
+        try {
+          finalPages = renderCardPages(state);
+        } catch (err) {
+          planError = err;
+          finalPages = [];
+          log.warn('准备完整回复卡片失败，将使用文本兜底', { error: errorMessage(err) });
+        }
+        const finalCard = finalPages[0]?.card || renderDeliveryFallbackCard(
+          state,
+          `⚠️ 完整内容准备失败：${planError?.message || '未知错误'}`,
+        );
+        resultCardUpdated = await finish(finalCard);
         runCtx.updateCard = null;
         active.updateCard = null;
-        if (state.terminal === 'done' && state.finalText.length > CARD_TEXT_LIMIT) {
-          followUp = state.finalText;
-        }
       });
     } catch (err) {
       runError = errorMessage(err);
@@ -1318,17 +1330,62 @@ export function createBridge({
       sessionId: state.sessionId ?? null,
     });
 
-    if (followUp) {
-      try {
-        await channel.send(ctx.chatId, { markdown: followUp }, ctx.sendOpts);
-      } catch (err) {
-        log.warn('发送完整回复失败', { error: errorMessage(err) });
-        notificationErrors.push(`发送完整回复失败：${errorMessage(err)}`);
+    let deliveryResult = { delivered: false, status: 'failed', deliveredPages: 0, fallbackUsed: false, errors: [] };
+    if (state.terminal) {
+      const page1Confirmed = Boolean(cardSession.delivered && resultCardUpdated);
+      const plannedMarkdown = finalPages.map((page) => page.markdown).filter(Boolean).join('\n\n');
+      if (planError) {
+        const fallback = await deliverFallbackText({
+          channel, chatId: ctx.chatId, sendOpts: ctx.sendOpts,
+          markdown: deliverableText(state), log,
+        });
+        deliveryResult = { ...fallback, deliveredPages: 0, fallbackUsed: true };
+      } else if (!finalPages.length) {
+        deliveryResult = {
+          delivered: page1Confirmed,
+          status: page1Confirmed ? 'delivered' : 'failed',
+          deliveredPages: page1Confirmed ? 1 : 0,
+          fallbackUsed: false,
+          errors: page1Confirmed ? [] : ['卡片未送达'],
+        };
+      } else if (finalPages.length === 1) {
+        if (page1Confirmed) {
+          deliveryResult = { delivered: true, status: 'delivered', deliveredPages: 1, fallbackUsed: false, errors: [] };
+        } else if (deliverableText(state).trim()) {
+          const fallback = await deliverFallbackText({
+            channel, chatId: ctx.chatId, sendOpts: ctx.sendOpts,
+            markdown: deliverableText(state), log,
+          });
+          deliveryResult = { ...fallback, deliveredPages: 0, fallbackUsed: true };
+        } else {
+          deliveryResult = { delivered: false, status: 'failed', deliveredPages: 0, fallbackUsed: false, errors: ['卡片未送达'] };
+        }
+      } else if (!page1Confirmed) {
+        const fallback = await deliverFallbackText({
+          channel, chatId: ctx.chatId, sendOpts: ctx.sendOpts,
+          markdown: plannedMarkdown || deliverableText(state), log,
+        });
+        deliveryResult = { ...fallback, deliveredPages: 0, fallbackUsed: true };
+      } else {
+        const rest = await deliverCardPages({
+          channel, chatId: ctx.chatId, sendOpts: ctx.sendOpts,
+          pages: finalPages.slice(1), log,
+        });
+        deliveryResult = {
+          ...rest,
+          deliveredPages: (rest.deliveredPages || 0) + 1,
+          errors: rest.errors || [],
+        };
+      }
+      for (const error of deliveryResult.errors || []) {
+        log.warn('完整回复投递异常', { error });
+        notificationErrors.push(`完整回复投递失败：${error}`);
       }
     }
 
     const shortTaskDelivered = ctx.taskOnly && state.terminal === 'done' && state.finalText.trim() &&
-      state.finishedAt - state.startedAt < 60_000 && resultCardUpdated && !cardSession.errors.length && !followUp;
+      state.finishedAt - state.startedAt < 60_000 && resultCardUpdated && !cardSession.errors.length &&
+      !planError && deliveryResult.delivered && !deliveryResult.fallbackUsed;
     if (
       ctx.msg.chatType === 'group' &&
       !ctx.peer &&

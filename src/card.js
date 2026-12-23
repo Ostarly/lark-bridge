@@ -1,8 +1,13 @@
 import { formatUsd, recordStepCost, taskCostUsd } from './pricing.js';
+import { cardFits, normalizeLimits } from './delivery/limits.js';
+import { parseMarkdownBlocks } from './delivery/markdown.js';
+import { planMarkdownPages } from './delivery/planner.js';
 
 const FAILURE_DISPLAY_LIMIT = 10;
 
+// 兼容既有调用方；实际预览预算按序列化字节和组件限制计算。
 export const CARD_TEXT_LIMIT = 12000;
+export const PREVIEW_NOTE = '_… 当前为预览，卡片已截断显示；剩余内容将在生成完成后自动分段发送_';
 
 export function createRunState({
   cwd,
@@ -282,7 +287,7 @@ function statusOf(state) {
   return { text: '正在启动', template: 'blue', icon: 'time_outlined', iconColor: 'blue', tagColor: 'blue' };
 }
 
-function cardHeader(state) {
+function cardHeader(state, page) {
   const s = statusOf(state);
   const elapsed = formatDuration((state.finishedAt ?? Date.now()) - state.startedAt);
   return {
@@ -295,6 +300,13 @@ function cardHeader(state) {
         text: { tag: 'plain_text', content: elapsed },
         color: s.tagColor,
       },
+      ...(page && page.pageCount > 1
+        ? [{
+            tag: 'text_tag',
+            text: { tag: 'plain_text', content: `${page.pageNumber} / ${page.pageCount}` },
+            color: s.tagColor,
+          }]
+        : []),
       ...(state.guest
         ? [
             {
@@ -404,33 +416,118 @@ function toolsSummary(state) {
   ];
 }
 
-function blockElements(state) {
-  const out = [];
-  let textBudget = CARD_TEXT_LIMIT;
-  let truncatedNoted = false;
-  for (const block of state.blocks) {
-    if (block.kind !== 'text') continue;
-    if (!block.content.trim()) continue;
-    if (textBudget <= 0) {
-      if (!truncatedNoted) {
-        out.push(note('_… 内容过长，卡片已截断；完整回复见后续消息_'));
-        truncatedNoted = true;
-      }
-      continue;
-    }
-    if (block.content.length > textBudget) {
-      out.push(markdown(`${block.content.slice(0, textBudget)}…`));
-      textBudget = 0;
-      if (!truncatedNoted) {
-        out.push(note('_… 内容过长，卡片已截断；完整回复见后续消息_'));
-        truncatedNoted = true;
-      }
-      continue;
-    }
-    out.push(markdown(block.content));
-    textBudget -= block.content.length;
+function costNote(state) {
+  const cost = taskCostUsd(state);
+  const models = state.billingModels?.size ? [...state.billingModels].join('、') : state.model;
+  const label = models ? `🧠 ${models}\n💰 本次预估费用` : '💰 本次费用';
+  return note(`${label}：${cost === null ? '暂不可用' : formatUsd(cost)}`);
+}
+
+function baseCard(state, elements, { page, streaming = false } = {}) {
+  return {
+    schema: '2.0',
+    header: cardHeader(state, page),
+    config: {
+      streaming_mode: streaming,
+      summary: { content: summaryText(state) },
+    },
+    body: { elements },
+  };
+}
+
+function finalContentText(state) {
+  if (state.taskOnly) return state.terminal === 'done' ? (state.finalText || '') : '';
+  const texts = state.blocks
+    .filter((block) => block.kind === 'text' && typeof block.content === 'string' && block.content.trim())
+    .map((block) => block.content);
+  let content = texts.join('\n\n');
+  if (state.finalText?.trim() && !content.includes(state.finalText.trim())) {
+    content = content ? `${content}\n\n${state.finalText}` : state.finalText;
   }
+  return content;
+}
+
+export function deliverableText(state) {
+  return finalContentText(state);
+}
+
+function lastText(state) {
+  const texts = state.blocks.filter((block) => block.kind === 'text');
+  return texts.length > 0 ? texts[texts.length - 1].content : '';
+}
+
+export function summaryText(state) {
+  if (state.terminal === 'interrupted') return '任务已中止';
+  if (state.terminal === 'timeout') return '已超时';
+  if (state.terminal === 'error') return '出错了';
+  if (state.terminal === 'done') {
+    const text = (state.finalText || lastText(state) || '').replace(/\s+/g, ' ').trim();
+    if (!text) return '已完成';
+    return text.length > 48 ? `${text.slice(0, 48)}…` : text;
+  }
+  return statusOf(state).text;
+}
+
+function terminalStatusElements(state) {
+  if (state.terminal === 'error') return [note(`⚠️ 出错了：${state.error || '未知错误'}`)];
+  if (state.terminal === 'interrupted') return [note('_⏹ 任务已中止_')];
+  if (state.terminal === 'timeout') return [note(`⏱ ${state.timeoutText || '已超时'}`)];
+  if (state.terminal === 'done' && state.completionNote) return [note(state.completionNote)];
+  return [];
+}
+
+function terminalFooter(state) {
+  const out = [...terminalStatusElements(state)];
+  if (!state.taskOnly) out.push(...toolsSummary(state));
+  if (!state.taskOnly && state.pricing !== undefined) out.push(costNote(state));
   return out;
+}
+
+function renderTerminalPage(state, blocks, meta) {
+  const elements = blocks.map((block) => markdown(block.text));
+  if (meta.last) {
+    elements.push(...terminalFooter(state));
+    const hasContent = blocks.some((block) => block.text.trim());
+    const hasTools = !state.taskOnly && state.tools.length > 0;
+    if (!hasContent && !hasTools && elements.length === 0) elements.push(note('_（未返回内容）_'));
+  } else {
+    elements.push(note(`_↓ 下接第 ${meta.pageNumber + 1} 部分_`));
+  }
+  if (elements.length === 0) elements.push(note('_（未返回内容）_'));
+  return baseCard(state, elements, { page: meta, streaming: false });
+}
+
+/**
+ * 终态完整卡片。短回复就是一张原样卡片；超长或表格/组件超限时
+ * 按原始 Markdown 结构拆成多张，只有最后一张带工具、费用和收尾信息。
+ */
+export function renderCardPages(state, { limits, degradeTables = false } = {}) {
+  const cfg = normalizeLimits(limits);
+  if (!state.terminal) {
+    const page = { pageNumber: 1, pageCount: 1, last: true };
+    const card = renderRunningCard(state, cfg);
+    return [{
+      card,
+      markdown: finalContentText(state),
+      blocks: [],
+      ...page,
+      bytes: Buffer.byteLength(JSON.stringify(card), 'utf8'),
+    }];
+  }
+  const renderPage = ({ blocks, pageNumber, pageCount, last }) =>
+    renderTerminalPage(state, blocks, { pageNumber, pageCount, last });
+  const content = finalContentText(state);
+  const plan = planMarkdownPages({ markdown: content, renderPage, limits: cfg, degradeTables });
+  if (plan.pages.length > 0) return plan.pages;
+  const meta = { pageNumber: 1, pageCount: 1, last: true };
+  const card = renderTerminalPage(state, [], meta);
+  return [{
+    card,
+    markdown: '',
+    blocks: [],
+    ...meta,
+    bytes: Buffer.byteLength(JSON.stringify(card), 'utf8'),
+  }];
 }
 
 function placeholder(state) {
@@ -446,32 +543,10 @@ function placeholder(state) {
   return `⏳ 正在启动 ${state.agentLabel || 'DSH'}…`;
 }
 
-function lastText(state) {
-  const texts = state.blocks.filter((b) => b.kind === 'text');
-  return texts.length > 0 ? texts[texts.length - 1].content : '';
-}
-
-export function summaryText(state) {
-  if (state.terminal === 'interrupted') return '任务已中止';
-  if (state.terminal === 'timeout') return '已超时';
-  if (state.terminal === 'error') return '出错了';
-  if (state.terminal === 'done') {
-    const t = (state.finalText || lastText(state) || '').replace(/\s+/g, ' ').trim();
-    if (!t) return '已完成';
-    return t.length > 48 ? `${t.slice(0, 48)}…` : t;
-  }
-  return statusOf(state).text;
-}
-
-export function renderCard(state) {
-  const running = !state.terminal;
-  const body = [];
-  if (state.taskOnly && state.terminal === 'done' && state.finalText.trim()) {
-    body.push(...blockElements({ blocks: [{ kind: 'text', content: state.finalText }] }));
-  } else if (!state.taskOnly || state.terminal === 'done') {
-    body.push(...blockElements(state));
-  }
-  if (running && state.approvalPending) {
+function runningElements(state, blocks, { truncated = false } = {}) {
+  const body = blocks.map((block) => markdown(block.text));
+  if (state.terminal) throw new Error('runningElements 仅用于运行中卡片');
+  if (state.approvalPending) {
     const p = state.approvalPending;
     body.push(
       note(
@@ -481,34 +556,17 @@ export function renderCard(state) {
       ),
     );
   }
-  if (running && state.peerPending?.length) {
+  if (state.peerPending?.length) {
     body.push(note(`🤝 等待 bot 协作：${truncate(state.peerPending.join('、'), 200)}`));
   }
-
-  const hasText = state.taskOnly ? body.length > 0 : state.blocks.some((b) => b.kind === 'text' && b.content.trim());
+  const hasText = blocks.some((block) => block.text.trim());
   const hasTools = !state.taskOnly && state.tools.length > 0;
-  if (!hasText && !hasTools) {
-    body.push(note(state.terminal === 'done' ? '_（未返回内容）_' : placeholder(state)));
-  } else if (state.terminal === 'error') {
-    body.push(note(`⚠️ 出错了：${state.error || '未知错误'}`));
-  } else if (state.terminal === 'interrupted') {
-    body.push(note('_⏹ 任务已中止_'));
-  } else if (state.terminal === 'timeout') {
-    body.push(note(`⏱ ${state.timeoutText || '已超时'}`));
-  } else if (state.terminal === 'done' && state.completionNote) {
-    body.push(note(state.completionNote));
-  } else if (running && !hasText) {
-    body.push(note(placeholder(state)));
-  }
-
+  if (!hasText && !hasTools) body.push(note(placeholder(state)));
+  else if (!hasText) body.push(note(placeholder(state)));
+  if (truncated) body.push(note(PREVIEW_NOTE));
   if (!state.taskOnly) body.push(...toolsSummary(state));
-  if (!state.taskOnly && state.pricing !== undefined) {
-    const cost = taskCostUsd(state);
-    const models = state.billingModels?.size ? [...state.billingModels].join('、') : state.model;
-    const label = models ? `🧠 ${models}\n💰 本次预估费用` : '💰 本次费用';
-    body.push(note(`${label}：${cost === null ? '暂不可用' : formatUsd(cost)}`));
-  }
-  if (running && state.stopId && !state.stopping && !state.timeoutKind) {
+  if (!state.taskOnly && state.pricing !== undefined) body.push(costNote(state));
+  if (state.stopId && !state.stopping && !state.timeoutKind) {
     body.push({
       tag: 'button',
       text: { tag: 'plain_text', content: '停止' },
@@ -517,16 +575,87 @@ export function renderCard(state) {
     });
   }
   if (body.length === 0) body.push(note(`⏳ 正在启动 ${state.agentLabel || 'DSH'}…`));
+  return body;
+}
 
-  return {
-    schema: '2.0',
-    header: cardHeader(state),
-    config: {
-      streaming_mode: running,
-      summary: { content: summaryText(state) },
-    },
-    body: { elements: body },
+function previewBlocks(state) {
+  if (state.taskOnly) return [];
+  const blocks = [];
+  for (const block of state.blocks) {
+    if (block.kind !== 'text' || !block.content.trim()) continue;
+    blocks.push(...parseMarkdownBlocks(block.content));
+  }
+  return blocks;
+}
+
+function previewNoteFor(state) {
+  return state.terminal ? '_… 内容较长，卡片仅展示部分内容_' : PREVIEW_NOTE;
+}
+
+function renderRunningCard(state, limits) {
+  const blocks = previewBlocks(state);
+  const full = baseCard(state, runningElements(state, blocks), { streaming: true });
+  if (cardFits(full, limits)) return full;
+
+  const noteText = previewNoteFor(state);
+  const withNote = (arr) => {
+    const elements = runningElements(state, arr, { truncated: true });
+    return baseCard(state, elements, { streaming: true });
   };
+  const kept = [];
+  let truncated = false;
+  for (const block of blocks) {
+    if (cardFits(withNote([...kept, block]), limits)) {
+      kept.push(block);
+      continue;
+    }
+    let low = 0;
+    let high = block.text.length;
+    let best = '';
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      let prefix = block.text.slice(0, mid);
+      if (mid > 0 && /[\uD800-\uDBFF]/.test(prefix.at(-1))) prefix = prefix.slice(0, -1);
+      const candidate = prefix ? [{ ...block, text: `${prefix}…` }] : [];
+      if (cardFits(withNote([...kept, ...candidate]), limits)) {
+        best = prefix;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    if (best) kept.push({ ...block, text: `${best}…` });
+    truncated = true;
+    break;
+  }
+  const result = withNote(kept);
+  if (cardFits(result, limits)) return result;
+  // 极端情况下固定尾部或样式本身超限：只保留状态提示，不再冒险提交。
+  return baseCard(state, [note(noteText), ...(state.stopId ? [{
+    tag: 'button',
+    text: { tag: 'plain_text', content: '停止' },
+    type: 'danger',
+    behaviors: [{ type: 'callback', value: { cmd: 'lark_dsh_stop', id: state.stopId } }],
+  }] : [])], { streaming: true });
+}
+
+/** 运行中预览始终单卡；终态返回第一张完整卡片，其余由投递层发送。 */
+export function renderCard(state, opts = {}) {
+  const limits = normalizeLimits(opts.limits);
+  if (!state.terminal) return renderRunningCard(state, limits);
+  try {
+    return renderCardPages(state, { ...opts, limits })[0].card;
+  } catch (err) {
+    return renderDeliveryFallbackCard(state, `⚠️ 内容准备失败：${err.message}`);
+  }
+}
+
+/** 分页规划失败时用于结束原主卡，完整内容走受控文本兜底。 */
+export function renderDeliveryFallbackCard(state, message = '_⚠️ 内容较长，完整结果将随后发送_') {
+  const elements = [note(message)];
+  if (!state.taskOnly && state.tools.length > 0) elements.push(...toolsSummary(state));
+  if (!state.taskOnly && state.pricing !== undefined) elements.push(costNote(state));
+  return baseCard(state, elements, { streaming: false });
 }
 
 /** 桥重启后把遗留卡片标为已中止（此时没有完整 run 状态）。 */
