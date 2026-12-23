@@ -145,20 +145,25 @@ Claude owner 和访客都由同一个 stdio MCP server 提供工具：
 
 `lark-bridge linear discover` 可列出可用的 team/project；`lark-bridge linear test` 测连通性。未终态 issue 存在 `linear-pending.json`，桥重启后会对账；卡片和写入 Linear 的 footer 费用同样来自 Magpie / provider 单价。
 
-## GitHub 仓库凭据
+## GitHub / GitLab 仓库凭据
 
-`bin/lark-bridge-github` 按仓库匹配 token，配置保存在 `~/.lark-dsh-bridge/github-tokens.json`（600，不入库）。规则支持 `<owner>/<repo>`（优先）、`<owner>/*`、`*`。
+`bin/lark-bridge-git` 按仓库匹配 token，配置保存在 `~/.lark-dsh-bridge/git-tokens.json`（600，不入库；兼容读取旧 `github-tokens.json`）。规则支持 `<host>/<path>`（优先）、`<host>/*`、`<host>/<group>/*`、`*`；GitHub 仓库可省略 `github.com/`。
 
 ```bash
-bin/lark-bridge-github set Ostarly/lark-bridge --token-file ~/.lark-dsh-bridge/github.token
-bin/lark-bridge-github list
-bin/lark-bridge-github resolve --repo Ostarly/lark-bridge     # 只显示命中的规则，不打印 token
-bin/lark-bridge-github whoami --repo Ostarly/lark-bridge
-bin/lark-bridge-github gh --repo Ostarly/lark-bridge -- pr view 38
+bin/lark-bridge-git set github.com/Ostarly/lark-bridge --token-file ~/.lark-dsh-bridge/github.token
+bin/lark-bridge-git set gitlab.sitinai.com/ai/velvet-room --token-file <token-file>
+bin/lark-bridge-git list
+bin/lark-bridge-git resolve --repo Ostarly/lark-bridge     # 只显示命中的规则，不打印 token
+bin/lark-bridge-git whoami --repo gitlab.sitinai.com/ai/velvet-room
+bin/lark-bridge-git gh --repo Ostarly/lark-bridge -- pr view 38
+bin/lark-bridge-git glab --repo gitlab.sitinai.com/ai/velvet-room -- mr list   # 需本机有 glab
+bin/lark-bridge-git api --repo gitlab.sitinai.com/ai/velvet-room -- GET /projects/ai%2Fvelvet-room/merge_requests
 ```
 
-- `--repo` 省略时从当前目录的 git origin 识别。
-- `gh` 子命令自动把对应 token 注入 `GH_TOKEN` / `GITHUB_TOKEN` 环境变量并设置 `GH_REPO`，不把 token 写到命令行或输出；`gh` 可执行文件查找顺序：`LARK_BRIDGE_GH` 环境变量、`~/.lark-dsh-bridge/bin/gh`、常见 PATH 位置。
+- `--repo` 省略时从当前目录的 git origin 识别；支持 https/ssh 地址和 `host/group/project`。
+- `gh` / `glab` / `run` 子命令自动注入对应平台环境变量（GitHub：`GH_TOKEN` / `GITHUB_TOKEN` / `GH_REPO`；GitLab：`GITLAB_TOKEN` / `GL_TOKEN` / `GITLAB_HOST`），不把 token 写到命令行或输出。`glab` 可执行文件查找顺序同 `gh`（`LARK_BRIDGE_GLAB`、`~/.lark-dsh-bridge/bin/glab`、PATH）。
+- 没有 `glab` 时用 `api` 子命令直接调 GitLab REST API（自动带 `PRIVATE-TOKEN`，只允许请求对应仓库主机或 GitHub API）。
+- 旧命令名 `bin/lark-bridge-github` 保留兼容转发（配置仍会被读取）。
 - 本人任务的 prompt 已内置该工具用法，切换模型后也不需要重新寻找 token。
 
 ## 常驻运行（macOS launchd）
@@ -310,7 +315,7 @@ npm test
 | `~/.lark-dsh-bridge/relay-peers/` | 本机各桥 profile 注册的 bot 名称（用于自动发现） |
 | `~/.lark-dsh-bridge/linear.secret` | Linear personal API key（600，用户提供） |
 | `~/.lark-dsh-bridge/linear-pending.json` | 未终态 Linear issue 记录（重启对账用） |
-| `~/.lark-dsh-bridge/github-tokens.json` | GitHub 仓库 → token 规则（600） |
+| `~/.lark-dsh-bridge/git-tokens.json` | Git 仓库 → token 规则（600，兼容旧 `github-tokens.json`） |
 | `~/.lark-dsh-bridge/bin/gh` | 桥使用的 gh 可执行文件（存在时优先于 PATH） |
 | `~/.lark-dsh-bridge/cron-jobs.json` | 内置定时任务定义（用户维护，600） |
 | `~/.lark-dsh-bridge/cron-state.json` | 定时任务最近运行状态与调度基线（600） |

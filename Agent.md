@@ -7,7 +7,7 @@
 
 ```
 bin/lark-bridge       可执行 CLI：run / service install|start|stop|restart|status|logs|uninstall
-bin/lark-bridge-github 按仓库选择 GitHub token 的工具（配置在状态目录，不打印 token）
+bin/lark-bridge-git   按仓库选择 GitHub / GitLab token 的工具（配置在状态目录，不打印 token）
 bin/lark-bridge-hook  Claude 访客 PreToolUse hook（调用 guard 做逐次授权）
 bin/lark-bridge-mcp   桥 MCP server（Claude 的只读/飞书/附件/协作工具）
 src/
@@ -15,7 +15,7 @@ src/
   profiles.js    多 profile 解析（default=根目录；其它=profiles/<name>）
   lock.js        bridge.lock 单实例锁
   service.js     macOS launchd plist 生成与服务管理（含安全延迟重启）
-  github-auth.js GitHub 仓库凭据规则读写与 token 匹配
+  git-auth.js    GitHub / GitLab 仓库凭据规则读写与 token 匹配
   timeouts.js    空闲/整轮超时配置与判定
   media.js       入站附件下载/文件名安全/过期清理
   relay.js       bot 协作签名/验签、正文 hash、分块与共享密钥
@@ -62,7 +62,7 @@ test/            node:test 单测（不访问飞书、不调真实模型）
 - `media/`        入站附件（按 TTL 清理）
 - `relay.secret` / `relay-peers/` bot 间协作共享密钥与本机桥 bot 注册表
 - `linear.secret` / `linear-pending.json` Linear API key 与未终态 issue 对账记录
-- `github-tokens.json` / `bin/gh` GitHub 仓库 → token 规则与桥使用的 gh 可执行文件（600，不入库）
+- `git-tokens.json` / `bin/gh` / `bin/glab` Git 仓库 → token 规则与桥使用的 GitHub / GitLab CLI（600，不入库；兼容旧 `github-tokens.json`）
 - `cron-jobs.json` / `cron-state.json` / `cron-history.json` 内置定时任务定义、运行状态与执行历史
 - `guest-cwd/` / `claude-guest/` Claude 访客隔离工作目录与干净配置（config/settings 600）
 
