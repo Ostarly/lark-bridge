@@ -12,7 +12,28 @@ import {
   parsePluginTools,
   resolvePluginGuardEnv,
   resolvePluginTools,
+  TOOL_SPECS,
+  toDshParameters,
 } from '../dsh-plugin/lark-dsh-guard-shared.mjs';
+
+test('DSH 嵌套对象显式声明 additionalProperties，数组项保留必填字段', () => {
+  for (const [spec, key, field] of [
+    [TOOL_SPECS.feishu_update_doc, 'replacements', 'old_text'],
+    [TOOL_SPECS.ask_peer, 'asks', 'peer'],
+    [{ properties: { items: { type: 'array', items: {
+      type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'],
+    } } } }, 'items', 'summary'],
+  ]) {
+    const before = structuredClone(spec);
+    const item = toDshParameters(spec)[key].items;
+    assert.equal(item.additionalProperties, false);
+    assert.equal(item.properties[field].required, true);
+    assert.equal(Object.hasOwn(item.properties[field], 'additionalProperties'), false);
+    assert.deepEqual(spec, before);
+  }
+  const open = { type: 'object', additionalProperties: true, properties: {} };
+  assert.equal(toDshParameters({ properties: { open } }).open.additionalProperties, true);
+});
 
 const MCP = fileURLToPath(new URL('../bin/lark-bridge-mcp', import.meta.url));
 const GUARD_PLUGIN = fileURLToPath(new URL('../dsh-plugin/guard.mjs', import.meta.url));
