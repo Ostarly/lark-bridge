@@ -1,0 +1,1213 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { AccessStore } from '../src/access.js';
+import { ApprovalManager } from '../src/approvals.js';
+import { createBridge } from '../src/bridge.js';
+import { startGuardServer } from '../src/guard-server.js';
+import { createPlugins } from '../src/plugins/loader.js';
+import { createPluginRegistry } from '../src/plugins/registry.js';
+import { makeRelayMessage } from '../src/relay.js';
+import { SessionStore } from '../src/sessions.js';
+import { buildInvocation } from '../src/tasks/runner.js';
+
+const SILENT_LOG = { info() {}, warn() {}, error() {}, debug() {} };
+const MCP = fileURLToPath(new URL('../bin/lark-bridge-mcp', import.meta.url));
+const VALID_SCHEMA = { type: 'object', properties: {} };
+
+class FakeChannel {
+  constructor() {
+    this.botIdentity = { openId: 'ou_bot', name: '测试 bot' };
+    this.sent = [];
+    this.streams = [];
+    this.handlers = {};
+    this.cardSeq = 0;
+  }
+  on(handlers) {
+    Object.assign(this.handlers, handlers);
+    return () => {};
+  }
+  async send(to, input, opts = {}) {
+    const entry = { to, input, opts, messageId: `msg-${this.sent.length + 1}` };
+    this.sent.push(entry);
+    return { messageId: entry.messageId };
+  }
+  async stream(chatId, input, opts = {}) {
+    const ctrl = {
+      messageId: `card-${++this.cardSeq}`,
+      update: async () => {},
+    };
+    const promise = (async () => {
+      await input.card.producer(ctrl);
+      return { messageId: ctrl.messageId };
+    })();
+    this.streams.push(promise);
+    return promise;
+  }
+  async updateCard() {}
+  async getChatInfo(chatId) {
+    return { name: `群-${chatId}` };
+  }
+  async getAppInfo() {
+    return { ownerId: 'ou_owner' };
+  }
+  async waitForStreams(count = 1, timeoutMs = 3000) {
+    const start = Date.now();
+    while (this.streams.length < count) {
+      if (Date.now() - start > timeoutMs) throw new Error('等待 stream 超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await Promise.all(this.streams.slice(0, count));
+  }
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function waitFor(fn, timeoutMs = 3000) {
+  const start = Date.now();
+  while (!fn()) {
+    if (Date.now() - start > timeoutMs) throw new Error('等待条件超时');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function makeAgent(runTask) {
+  return {
+    type: 'fake',
+    label: 'Fake',
+    modelLabel: 'fake-model',
+    ownerPermissionLabel: 'workspace-write',
+    supportsModelSwitch: true,
+    listModels: () => [{ model: 'fake-model', label: 'Fake' }],
+    runTask,
+  };
+}
+
+function simpleRunTaskFactory(calls) {
+  return (args) => {
+    calls.push(args);
+    const { onEvent } = args;
+    const sid = `sid-${calls.length}`;
+    onEvent({ type: 'session', sessionId: sid });
+    return {
+      pid: null,
+      cmdHint: 'fake',
+      stop() {},
+      done: Promise.resolve().then(() => {
+        onEvent({ type: 'text', text: 'ok' });
+        onEvent({ type: 'final', sessionId: sid, reason: { kind: 'completed' }, text: 'ok' });
+        return { code: 0, signal: null, stderrTail: '' };
+      }),
+    };
+  };
+}
+
+function gatedRunTaskFactory(calls, releases) {
+  return (args) => {
+    calls.push(args);
+    const { onEvent } = args;
+    const sid = `sid-${calls.length}`;
+    onEvent({ type: 'session', sessionId: sid });
+    const gate = deferred();
+    releases.push(gate.resolve);
+    return {
+      pid: null,
+      cmdHint: 'fake',
+      stop() {},
+      done: gate.promise.then(() => {
+        onEvent({ type: 'final', sessionId: sid, reason: { kind: 'completed' }, text: 'ok' });
+        return { code: 0, signal: null, stderrTail: '' };
+      }),
+    };
+  };
+}
+
+async function setupBridge({ pluginRegistry, runTaskFactory, relaySecret = null } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-plugin-bridge-'));
+  const channel = new FakeChannel();
+  const store = new SessionStore(join(dir, 'sessions.json'));
+  const access = new AccessStore(join(dir, 'access.json'), { defaultEnabled: true });
+  const approvals = new ApprovalManager({ channel, getOwnerId: () => 'ou_owner', timeoutMs: 500 });
+  const calls = [];
+  const releases = [];
+  const factory = runTaskFactory ?? simpleRunTaskFactory;
+  const bridge = createBridge({
+    config: {
+      appId: 'cli_test',
+      ownerOpenId: 'ou_owner',
+      workspace: dir,
+      permissionMode: 'workspace-write',
+      guest: { approvalTimeoutMs: 500 },
+      attachments: { maxInboundMb: 50, maxOutboundMb: 50, maxTotalMb: 100, maxPerMessage: 10, ttlDays: 7 },
+      notify: { groupOnFinish: 'off' },
+      relay: { enabled: Boolean(relaySecret) },
+      timeouts: { idleMinutes: 0, maxTurnMinutes: 0 },
+    },
+    channel,
+    agent: makeAgent(factory(calls, releases)),
+    store,
+    access,
+    approvals,
+    guardUrl: 'http://127.0.0.1:1',
+    pricing: null,
+    activeRuns: null,
+    timeouts: { idleMinutes: 0, maxTurnMinutes: 0 },
+    profile: 'test',
+    stateDir: dir,
+    relaySecret,
+    rootDir: dir,
+    linear: null,
+    pluginRegistry,
+  });
+  await bridge.init();
+  return {
+    dir,
+    channel,
+    store,
+    access,
+    approvals,
+    bridge,
+    calls,
+    releases,
+    cleanup() {
+      bridge.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function groupMsg(overrides = {}) {
+  return {
+    messageId: 'om_group_1',
+    chatId: 'oc_g1',
+    chatType: 'group',
+    senderId: 'ou_owner',
+    senderName: '本人',
+    senderType: 'user',
+    content: '帮我建任务',
+    resources: [],
+    rootId: 'om_root_1',
+    mentions: [],
+    ...overrides,
+  };
+}
+
+async function post(base, path, body) {
+  const res = await fetch(base + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return res.json();
+}
+
+const CHILD_ENV_KEYS = [
+  'LARK_DSH_GUARD_ROLE',
+  'LARK_DSH_GUARD_URL',
+  'LARK_DSH_GUARD_TOKEN',
+  'LARK_BRIDGE_PLUGIN_TOOLS',
+];
+
+function childEnv(overrides) {
+  const env = { ...process.env };
+  for (const key of CHILD_ENV_KEYS) delete env[key];
+  return { ...env, ...overrides };
+}
+
+class McpClient {
+  constructor(child) {
+    this.child = child;
+    this.buffer = '';
+    this.pending = new Map();
+    this.nextId = 1;
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      this.buffer += chunk;
+      let idx;
+      while ((idx = this.buffer.indexOf('\n')) >= 0) {
+        const line = this.buffer.slice(0, idx).trim();
+        this.buffer = this.buffer.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.id !== undefined) {
+          const waiter = this.pending.get(msg.id);
+          if (waiter) {
+            this.pending.delete(msg.id);
+            waiter(msg);
+          }
+        }
+      }
+    });
+  }
+  request(method, params) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP timeout: ${method}`));
+      }, 5000);
+      this.pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+  close() {
+    this.child.stdin.end();
+    setTimeout(() => this.child.kill(), 100).unref?.();
+  }
+}
+
+function startMcp(env) {
+  const child = spawn(process.execPath, [MCP], {
+    env: childEnv(env),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  return { child, client: new McpClient(child) };
+}
+
+test('bridge/runner：直接群用户下发本轮 JSON 工具描述，可信上下文白名单且不含凭据', async () => {
+  const seen = [];
+  const registry = createPluginRegistry({
+    log: SILENT_LOG,
+    entries: [
+      {
+        id: 'demo',
+        enabled: true,
+        load: async () => ({
+          toolsForRun(run) {
+            seen.push(run);
+            return run.role === 'owner'
+              ? [{ name: 'demo_tool', description: 'demo', inputSchema: VALID_SCHEMA }]
+              : [];
+          },
+          handleTool(run, tool, args) {
+            return { tool, chatId: run.chatId, senderId: run.senderId, args };
+          },
+        }),
+      },
+    ],
+  });
+  await registry.start();
+  const env = await setupBridge({ pluginRegistry: registry });
+  try {
+    env.channel.handlers.message(
+      groupMsg({
+        messageId: 'om_direct_1',
+        rootId: 'om_root_1',
+        threadId: 'om_thread_1',
+        mentions: [
+          {
+            openId: 'ou_member',
+            name: '张三',
+            isBot: false,
+            secretToken: 'SHOULD_NOT_LEAK',
+            userId: 'u1',
+          },
+        ],
+      }),
+    );
+    await waitFor(() => env.calls.length === 1);
+    await env.channel.waitForStreams(1);
+
+    assert.equal(seen.length, 1);
+    const ctx = seen[0];
+    assert.equal(ctx.source, 'user');
+    assert.equal(ctx.chatType, 'group');
+    assert.equal(ctx.chatId, 'oc_g1');
+    assert.equal(ctx.senderId, 'ou_owner');
+    assert.equal(ctx.messageId, 'om_direct_1');
+    assert.equal(ctx.rootId, 'om_root_1');
+    assert.equal(ctx.threadId, 'om_thread_1');
+    assert.equal(ctx.text, '帮我建任务');
+    assert.equal(ctx.role, 'owner');
+    assert.deepEqual(ctx.mentions, [{ openId: 'ou_member', name: '张三', isBot: false }]);
+    assert.deepEqual(Object.keys(ctx).sort(), [
+      'chatId',
+      'chatType',
+      'mentions',
+      'messageId',
+      'role',
+      'rootId',
+      'senderId',
+      'source',
+      'text',
+      'threadId',
+    ]);
+    assert.equal(JSON.stringify(ctx).includes('SHOULD_NOT_LEAK'), false);
+    assert.equal(JSON.stringify(ctx).includes(env.calls[0].guard.token), false);
+    assert.deepEqual(JSON.parse(env.calls[0].runEnv.LARK_BRIDGE_PLUGIN_TOOLS), [
+      { name: 'demo_tool', description: 'demo', inputSchema: VALID_SCHEMA },
+    ]);
+  } finally {
+    await registry.stop().catch(() => {});
+    env.cleanup();
+  }
+});
+
+test('runner：LARK_BRIDGE_PLUGIN_TOOLS 使用本轮 JSON，无授权强制空数组覆盖继承', () => {
+  const prev = process.env.LARK_BRIDGE_PLUGIN_TOOLS;
+  process.env.LARK_BRIDGE_PLUGIN_TOOLS = '[{"name":"inherited"}]';
+  try {
+    const runtime = { type: 'fake' };
+    const base = {
+      runtime,
+      ctx: {},
+      cwd: '/tmp',
+      role: 'guest',
+      model: undefined,
+      permissionMode: 'read-only',
+      approvalPolicy: 'never',
+      guardUrl: 'http://x',
+      token: 't',
+      profile: 'p',
+      task: 'x',
+    };
+    const empty = buildInvocation(base);
+    assert.equal(empty.runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+
+    const tools = [{ name: 'demo_tool', description: 'demo' }];
+    const withTools = buildInvocation({ ...base, pluginTools: tools });
+    assert.deepEqual(JSON.parse(withTools.runEnv.LARK_BRIDGE_PLUGIN_TOOLS), tools);
+
+    const circular = {};
+    circular.self = circular;
+    const bad = buildInvocation({ ...base, pluginTools: [circular] });
+    assert.equal(bad.runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+  } finally {
+    if (prev === undefined) delete process.env.LARK_BRIDGE_PLUGIN_TOOLS;
+    else process.env.LARK_BRIDGE_PLUGIN_TOOLS = prev;
+  }
+});
+
+test('bridge：私聊/cron/relay 不调用 toolsForRun 且强制空工具', async () => {
+  let toolCalls = 0;
+  const registry = createPluginRegistry({
+    log: SILENT_LOG,
+    entries: [
+      {
+        id: 'spy',
+        enabled: true,
+        load: async () => ({
+          toolsForRun() {
+            toolCalls += 1;
+            return [{ name: 'spy_tool', description: 'spy', inputSchema: VALID_SCHEMA }];
+          },
+          handleTool: () => 'x',
+        }),
+      },
+    ],
+  });
+  await registry.start();
+  const relaySecret = 'relay-secret-for-test';
+  const env = await setupBridge({ pluginRegistry: registry, relaySecret });
+  try {
+    env.channel.handlers.message({
+      messageId: 'om_priv',
+      chatId: 'oc_dm1',
+      chatType: 'p2p',
+      senderId: 'ou_owner',
+      senderName: '本人',
+      content: 'hi',
+      resources: [],
+    });
+    await waitFor(() => env.calls.length === 1);
+    await env.channel.waitForStreams(1);
+    assert.equal(env.calls[0].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    assert.equal(toolCalls, 0);
+
+    await env.bridge.runCronPrompt({
+      chatId: 'oc_g1',
+      chatType: 'group',
+      prompt: '每日汇总',
+      jobId: 'j1',
+      jobName: '日报',
+    });
+    await waitFor(() => env.calls.length === 2);
+    await env.channel.waitForStreams(2);
+    assert.equal(env.calls[1].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    assert.equal(toolCalls, 0);
+
+    const meta = {
+      v: 1,
+      type: 'request',
+      token: 'a'.repeat(32),
+      fromAppId: 'cli_peer',
+      fromBotName: 'bot1',
+      requester: { openId: 'ou_owner', name: '本人' },
+      chain: ['cli_peer'],
+      exp: Date.now() + 60_000,
+    };
+    const made = makeRelayMessage(relaySecret, meta, 'relay body');
+    env.channel.handlers.message({
+      messageId: 'om_relay',
+      chatId: 'oc_g1',
+      chatType: 'group',
+      senderId: 'ou_bot_peer',
+      senderName: 'bot1',
+      senderType: 'bot',
+      senderIsBot: true,
+      content: made.text,
+      resources: [],
+      mentions: [{ openId: 'ou_bot', name: '测试 bot', isBot: true }],
+    });
+    await waitFor(() => env.calls.length === 3);
+    await env.channel.waitForStreams(3);
+    assert.equal(env.calls[2].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    assert.equal(toolCalls, 0);
+  } finally {
+    await registry.stop().catch(() => {});
+    env.cleanup();
+  }
+});
+
+test('bridge：未注入或禁用插件注册表时强制空工具且普通聊天不受影响', async () => {
+  let loaded = 0;
+  const registry = createPluginRegistry({
+    log: SILENT_LOG,
+    entries: [
+      {
+        id: 'off',
+        enabled: false,
+        load: async () => {
+          loaded += 1;
+          return {
+            toolsForRun: () => [{ name: 'x', description: 'x', inputSchema: VALID_SCHEMA }],
+            handleTool: () => 'x',
+          };
+        },
+      },
+    ],
+  });
+  await registry.start();
+  const env = await setupBridge({ pluginRegistry: registry });
+  try {
+    env.channel.handlers.message(groupMsg());
+    await waitFor(() => env.calls.length === 1);
+    await env.channel.waitForStreams(1);
+    assert.equal(loaded, 0);
+    assert.equal(env.calls[0].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    assert.equal(env.channel.streams.length, 1);
+  } finally {
+    await registry.stop().catch(() => {});
+    env.cleanup();
+  }
+
+  const env2 = await setupBridge();
+  try {
+    env2.channel.handlers.message(groupMsg({ messageId: 'om_no_registry' }));
+    await waitFor(() => env2.calls.length === 1);
+    await env2.channel.waitForStreams(1);
+    assert.equal(env2.calls[0].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    assert.equal(env2.channel.streams.length, 1);
+  } finally {
+    env2.cleanup();
+  }
+});
+
+test('bridge：senderType 缺失/未知不授予插件工具，但普通聊天正常完成', async () => {
+  let toolCalls = 0;
+  const registry = createPluginRegistry({
+    log: SILENT_LOG,
+    entries: [
+      {
+        id: 'spy',
+        enabled: true,
+        load: async () => ({
+          toolsForRun() {
+            toolCalls += 1;
+            return [{ name: 'spy_tool', description: 'spy', inputSchema: VALID_SCHEMA }];
+          },
+          handleTool: () => 'x',
+        }),
+      },
+    ],
+  });
+  await registry.start();
+  const env = await setupBridge({ pluginRegistry: registry });
+  try {
+    env.channel.handlers.message(groupMsg({ messageId: 'om_missing_type', senderType: undefined }));
+    await waitFor(() => env.calls.length === 1);
+    await env.channel.waitForStreams(1);
+    assert.equal(env.calls[0].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    assert.equal(toolCalls, 0);
+
+    env.channel.handlers.message(groupMsg({ messageId: 'om_unknown_type', senderType: 'unknown' }));
+    await waitFor(() => env.calls.length === 2);
+    await env.channel.waitForStreams(2);
+    assert.equal(env.calls[1].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    assert.equal(toolCalls, 0);
+    assert.equal(env.channel.streams.length, 2);
+  } finally {
+    await registry.stop().catch(() => {});
+    env.cleanup();
+  }
+});
+
+test('bridge：rootId 不取 threadId，threadId 另传；text 只用原始直接入站正文', async () => {
+  const seen = [];
+  const registry = createPluginRegistry({
+    log: SILENT_LOG,
+    entries: [
+      {
+        id: 'ctx',
+        enabled: true,
+        load: async () => ({
+          toolsForRun(run) {
+            seen.push(run);
+            return [{ name: 'task_tool', description: 'task', inputSchema: VALID_SCHEMA }];
+          },
+          handleTool: () => 'ok',
+        }),
+      },
+    ],
+  });
+  await registry.start();
+  const env = await setupBridge({ pluginRegistry: registry });
+  try {
+    env.channel.handlers.message(
+      groupMsg({
+        messageId: 'om_msg_root',
+        rootId: undefined,
+        threadId: 'om_thread_only',
+        content: '原始直接入站正文',
+        replyToMessageId: 'om_quoted',
+      }),
+    );
+    await waitFor(() => env.calls.length === 1);
+    await env.channel.waitForStreams(1);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].rootId, 'om_msg_root');
+    assert.equal(seen[0].threadId, 'om_thread_only');
+    assert.equal(seen[0].text, '原始直接入站正文');
+    assert.equal(seen[0].text.includes('<bridge_context>'), false);
+  } finally {
+    await registry.stop().catch(() => {});
+    env.cleanup();
+  }
+});
+
+test('bridge/guard：工具描述循环引用/序列化失败时下发与白名单均为空且不可调用', async () => {
+  let handleCalls = 0;
+  const circular = {};
+  circular.self = circular;
+  const plugin = {
+    toolsForRun() {
+      return [{ name: 'circular_tool', description: 'c', inputSchema: VALID_SCHEMA, meta: circular }];
+    },
+    handleTool() {
+      handleCalls += 1;
+      return 'x';
+    },
+  };
+  const registry = createPluginRegistry({
+    log: SILENT_LOG,
+    entries: [{ id: 'circular', enabled: true, load: async () => plugin }],
+  });
+  await registry.start();
+  const env = await setupBridge({ pluginRegistry: registry, runTaskFactory: gatedRunTaskFactory });
+  const guard = await startGuardServer({
+    approvals: env.approvals,
+    config: { larkCli: '/bin/false' },
+    log: SILENT_LOG,
+    pluginRegistry: registry,
+  });
+  try {
+    env.channel.handlers.message(groupMsg({ messageId: 'om_circular' }));
+    await waitFor(() => env.calls.length === 1);
+    const token = env.calls[0].guard.token;
+    assert.equal(env.calls[0].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    const res = await post(guard.url, '/plugin/tool', {
+      token,
+      tool: 'circular_tool',
+      args: {},
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+    assert.equal(handleCalls, 0);
+  } finally {
+    for (const release of env.releases) release();
+    await guard.close();
+    env.cleanup();
+    await registry.stop().catch(() => {});
+  }
+});
+
+test('guard /plugin/tool：可信身份、访客/跨群/旧工具/禁用拒绝、错误脱敏、内置路径不受影响', async () => {
+  const pluginCalls = [];
+  const guardLogs = [];
+  let allow = true;
+  const plugin = {
+    toolsForRun(run) {
+      if (!allow) return [];
+      return run.role === 'owner' && run.chatId === 'oc_g1'
+        ? [{ name: 'task_write', description: 'write', inputSchema: VALID_SCHEMA }]
+        : [];
+    },
+    handleTool(run, tool, args) {
+      pluginCalls.push({ run, tool, args });
+      if (args?.mode === 'throw') throw new Error('SECRET_PLUGIN_ERROR');
+      if (args?.mode === 'secret-code') {
+        const err = new Error('SECRET_CODE_MESSAGE');
+        err.code = 'SECRET_PLUGIN_CODE';
+        throw err;
+      }
+      if (args?.mode === 'conflict') {
+        const err = new Error('SECRET_CONFLICT');
+        err.code = 'tool_conflict';
+        throw err;
+      }
+      return { chatId: run.chatId, senderId: run.senderId, args };
+    },
+  };
+  const registry = createPluginRegistry({
+    log: SILENT_LOG,
+    entries: [{ id: 'task', enabled: true, load: async () => plugin }],
+  });
+  await registry.start();
+  const env = await setupBridge({ pluginRegistry: registry, runTaskFactory: gatedRunTaskFactory });
+  const guardLog = {
+    info() {},
+    debug() {},
+    warn(...args) {
+      guardLogs.push(args);
+    },
+    error(...args) {
+      guardLogs.push(args);
+    },
+  };
+  const guard = await startGuardServer({
+    approvals: env.approvals,
+    config: { larkCli: '/bin/false' },
+    log: guardLog,
+    pluginRegistry: registry,
+  });
+  try {
+    let res = await post(guard.url, '/plugin/tool', { token: 'bad-token', tool: 'task_write', args: {} });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '无效的会话授权');
+
+    env.channel.handlers.message(groupMsg({ messageId: 'om_owner' }));
+    await waitFor(() => env.calls.length === 1);
+    const token1 = env.calls[0].guard.token;
+    assert.equal(JSON.parse(env.calls[0].runEnv.LARK_BRIDGE_PLUGIN_TOOLS)[0].name, 'task_write');
+
+    res = await post(guard.url, '/plugin/tool', {
+      token: token1,
+      tool: 'task_write',
+      args: { x: 1, mode: 'ok' },
+      senderId: 'ou_forged',
+      chatId: 'oc_forged',
+      role: 'admin',
+      source: 'relay',
+      pluginContext: {
+        source: 'user',
+        chatType: 'group',
+        chatId: 'oc_forged',
+        senderId: 'ou_forged',
+        messageId: 'om_forged',
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.result.chatId, 'oc_g1');
+    assert.equal(res.result.senderId, 'ou_owner');
+    assert.deepEqual(res.result.args, { x: 1, mode: 'ok' });
+    assert.equal(pluginCalls.length, 1);
+    assert.equal(pluginCalls[0].run.chatId, 'oc_g1');
+    assert.equal(pluginCalls[0].run.senderId, 'ou_owner');
+    assert.equal(pluginCalls[0].run.source, 'user');
+    assert.equal(JSON.stringify(pluginCalls[0].run).includes(token1), false);
+
+    res = await post(guard.url, '/plugin/tool', { token: token1, tool: 'task_write', args: { mode: 'throw' } });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '插件工具调用失败');
+    assert.equal(JSON.stringify(res).includes('SECRET_PLUGIN_ERROR'), false);
+    assert.equal(JSON.stringify(res).includes(token1), false);
+
+    res = await post(guard.url, '/plugin/tool', {
+      token: token1,
+      tool: 'task_write',
+      args: { mode: 'secret-code' },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '插件工具调用失败');
+    assert.equal(JSON.stringify(res).includes('SECRET_PLUGIN_CODE'), false);
+    assert.equal(JSON.stringify(res).includes('SECRET_CODE_MESSAGE'), false);
+    assert.equal(JSON.stringify(guardLogs).includes('SECRET_PLUGIN_CODE'), false);
+    assert.equal(JSON.stringify(guardLogs).includes('SECRET_CODE_MESSAGE'), false);
+
+    res = await post(guard.url, '/plugin/tool', { token: token1, tool: 'task_write', args: { mode: 'conflict' } });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具冲突');
+    assert.equal(JSON.stringify(res).includes('SECRET_CONFLICT'), false);
+
+    res = await post(guard.url, '/guard', { token: token1, tool: 'read', input: {} });
+    assert.equal(res.decision, 'allow');
+
+    env.channel.handlers.message(groupMsg({ messageId: 'om_g2', chatId: 'oc_g2' }));
+    await waitFor(() => env.calls.length === 2);
+    const token2 = env.calls[1].guard.token;
+    assert.equal(env.calls[1].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    res = await post(guard.url, '/plugin/tool', {
+      token: token2,
+      tool: 'task_write',
+      args: {},
+      chatId: 'oc_g1',
+      senderId: 'ou_owner',
+      source: 'user',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+
+    env.channel.handlers.message(
+      groupMsg({ messageId: 'om_guest', senderId: 'ou_guest', senderName: '访客' }),
+    );
+    await waitFor(() => env.calls.length === 3);
+    const token3 = env.calls[2].guard.token;
+    assert.equal(env.calls[2].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    res = await post(guard.url, '/plugin/tool', {
+      token: token3,
+      tool: 'task_write',
+      args: {},
+      senderId: 'ou_owner',
+      role: 'owner',
+      chatId: 'oc_g1',
+      source: 'user',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+    res = await post(guard.url, '/guard', { token: token3, tool: 'bash', input: {} });
+    assert.equal(res.decision, 'deny');
+
+    allow = false;
+    res = await post(guard.url, '/plugin/tool', { token: token1, tool: 'task_write', args: {} });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+    assert.equal(pluginCalls.length, 4);
+
+    await registry.stop();
+    res = await post(guard.url, '/plugin/tool', { token: token1, tool: 'task_write', args: {} });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+    assert.equal(pluginCalls.length, 4);
+  } finally {
+    for (const release of env.releases) release();
+    await guard.close();
+    env.cleanup();
+    await registry.stop().catch(() => {});
+  }
+});
+
+test('bridge/guard：插件误向 guest 开放也不下发；guard 显式 owner 检查拒绝伪造 guest run', async () => {
+  let toolsCalls = 0;
+  let handleCalls = 0;
+  const tool = { name: 'guest_open', description: 'g', inputSchema: VALID_SCHEMA };
+  const registry = createPluginRegistry({
+    log: SILENT_LOG,
+    entries: [
+      {
+        id: 'guest-open',
+        enabled: true,
+        load: async () => ({
+          toolsForRun() {
+            toolsCalls += 1;
+            return [tool];
+          },
+          handleTool() {
+            handleCalls += 1;
+            return 'bad';
+          },
+        }),
+      },
+    ],
+  });
+  await registry.start();
+  const env = await setupBridge({ pluginRegistry: registry, runTaskFactory: gatedRunTaskFactory });
+  const guard = await startGuardServer({
+    approvals: env.approvals,
+    config: { larkCli: '/bin/false' },
+    log: SILENT_LOG,
+    pluginRegistry: registry,
+  });
+  try {
+    env.channel.handlers.message(
+      groupMsg({ messageId: 'om_guest_open', senderId: 'ou_guest', senderName: '访客' }),
+    );
+    await waitFor(() => env.calls.length === 1);
+    const guestToken = env.calls[0].guard.token;
+    assert.equal(toolsCalls, 0);
+    assert.equal(env.calls[0].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    let res = await post(guard.url, '/plugin/tool', {
+      token: guestToken,
+      tool: 'guest_open',
+      args: {},
+      role: 'owner',
+      senderId: 'ou_owner',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+
+    const guestCtx = {
+      source: 'user',
+      chatType: 'group',
+      chatId: 'oc_g1',
+      senderId: 'ou_guest',
+      messageId: 'om_forged',
+      rootId: 'om_forged',
+      threadId: null,
+      text: 'x',
+      mentions: [],
+      role: 'guest',
+    };
+    env.approvals.registerRun('forged-guest', {
+      role: 'guest',
+      scope: 'oc_g1',
+      chatId: 'oc_g1',
+      chatType: 'group',
+      pluginContext: guestCtx,
+      pluginTools: [tool],
+    });
+    res = await post(guard.url, '/plugin/tool', {
+      token: 'forged-guest',
+      tool: 'guest_open',
+      args: {},
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+
+    env.approvals.registerRun('forged-guest-ctx', {
+      role: 'owner',
+      scope: 'oc_g1',
+      chatId: 'oc_g1',
+      chatType: 'group',
+      pluginContext: guestCtx,
+      pluginTools: [tool],
+    });
+    res = await post(guard.url, '/plugin/tool', {
+      token: 'forged-guest-ctx',
+      tool: 'guest_open',
+      args: {},
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+
+    env.approvals.registerRun('forged-guest-run', {
+      role: 'guest',
+      scope: 'oc_g1',
+      chatId: 'oc_g1',
+      chatType: 'group',
+      pluginContext: { ...guestCtx, senderId: 'ou_owner', role: 'owner' },
+      pluginTools: [tool],
+    });
+    res = await post(guard.url, '/plugin/tool', {
+      token: 'forged-guest-run',
+      tool: 'guest_open',
+      args: {},
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+    assert.equal(handleCalls, 0);
+  } finally {
+    for (const release of env.releases) release();
+    if (env.channel.streams.length > 0) {
+      await env.channel.waitForStreams(env.channel.streams.length).catch(() => {});
+    }
+    await guard.close();
+    env.cleanup();
+    await registry.stop().catch(() => {});
+  }
+});
+
+test('bridge/guard：非法 schema/撞内置/重名/超 64KiB 不授权且不影响正常聊天', async () => {
+  const handleCalls = [];
+  let currentTools = [
+    {
+      name: 'ok_tool',
+      description: 'ok',
+      inputSchema: {
+        type: 'object',
+        properties: { x: { type: 'string' } },
+        required: ['x'],
+      },
+    },
+    {
+      name: 'bad_schema',
+      description: 'bad',
+      inputSchema: { type: 'object', properties: { a: null }, required: ['a'] },
+    },
+    { name: 'feishu_read_doc', description: 'hijack', inputSchema: VALID_SCHEMA },
+    { name: 'dup', description: 'a', inputSchema: VALID_SCHEMA },
+    { name: 'dup', description: 'b', inputSchema: VALID_SCHEMA },
+  ];
+  const registry = createPluginRegistry({
+    log: SILENT_LOG,
+    entries: [
+      {
+        id: 'validated',
+        enabled: true,
+        load: async () => ({
+          toolsForRun() {
+            return currentTools;
+          },
+          handleTool(run, tool, args) {
+            handleCalls.push(tool);
+            return { tool, chatId: run.chatId, args };
+          },
+        }),
+      },
+    ],
+  });
+  await registry.start();
+  const env = await setupBridge({ pluginRegistry: registry, runTaskFactory: gatedRunTaskFactory });
+  const guard = await startGuardServer({
+    approvals: env.approvals,
+    config: { larkCli: '/bin/false' },
+    log: SILENT_LOG,
+    pluginRegistry: registry,
+  });
+  try {
+    env.channel.handlers.message(groupMsg({ messageId: 'om_mixed' }));
+    await waitFor(() => env.calls.length === 1);
+    const token1 = env.calls[0].guard.token;
+    const distributed = JSON.parse(env.calls[0].runEnv.LARK_BRIDGE_PLUGIN_TOOLS);
+    assert.deepEqual(distributed.map((tool) => tool.name), ['ok_tool']);
+
+    let res = await post(guard.url, '/plugin/tool', {
+      token: token1,
+      tool: 'bad_schema',
+      args: {},
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+    res = await post(guard.url, '/plugin/tool', {
+      token: token1,
+      tool: 'feishu_read_doc',
+      args: {},
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+    res = await post(guard.url, '/plugin/tool', { token: token1, tool: 'ok_tool', args: { x: '1' } });
+    assert.equal(res.ok, true);
+    assert.equal(res.result.tool, 'ok_tool');
+
+    currentTools = [
+      {
+        name: 'huge_tool',
+        description: 'x'.repeat(70 * 1024),
+        inputSchema: VALID_SCHEMA,
+      },
+    ];
+    env.channel.handlers.message(groupMsg({ messageId: 'om_huge', rootId: 'om_root_2' }));
+    await waitFor(() => env.calls.length === 2);
+    const token2 = env.calls[1].guard.token;
+    assert.equal(env.calls[1].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    res = await post(guard.url, '/plugin/tool', {
+      token: token2,
+      tool: 'huge_tool',
+      args: {},
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, '工具不可用或未授权');
+    assert.deepEqual(handleCalls, ['ok_tool']);
+  } finally {
+    for (const release of env.releases) release();
+    if (env.channel.streams.length > 0) {
+      await env.channel.waitForStreams(env.channel.streams.length).catch(() => {});
+    }
+    await guard.close();
+    env.cleanup();
+    await registry.stop().catch(() => {});
+  }
+});
+
+test('离线贯通：临时插件/profile配置→createPlugins→fake channel直入→真实MCP stdio→本地guard/插件，停用后旧调用拒绝', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'lb-plugin-e2e-'));
+  const pluginsRoot = join(base, 'plugins');
+  const stateDir = join(base, 'state');
+  const pluginDir = join(pluginsRoot, 'demo');
+  const pluginStateDir = join(stateDir, 'plugins', 'demo');
+  mkdirSync(pluginDir, { recursive: true });
+  mkdirSync(pluginStateDir, { recursive: true });
+  writeFileSync(
+    join(pluginDir, 'plugin.mjs'),
+    `
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+export function createPlugin(context) {
+  let handled = 0;
+  return {
+    start() {},
+    stop() {},
+    toolsForRun(run) {
+      if (!run || run.source !== 'user' || run.chatType !== 'group' || run.role !== 'owner') return [];
+      if (run.chatId !== 'oc_g1' || run.senderId !== 'ou_owner') return [];
+      return [{
+        name: 'demo_echo',
+        description: 'echo',
+        inputSchema: {
+          type: 'object',
+          properties: { value: { type: 'string' } },
+          required: ['value'],
+        },
+      }];
+    },
+    handleTool(run, tool, args) {
+      handled += 1;
+      writeFileSync(join(context.stateDir, 'handled.json'), JSON.stringify({ handled, tool, value: args?.value }));
+      return {
+        tool,
+        value: args?.value,
+        chatId: run.chatId,
+        senderId: run.senderId,
+        text: run.text,
+        profile: context.profile,
+        appId: context.appId,
+      };
+    },
+  };
+}
+`,
+  );
+  writeFileSync(
+    join(pluginStateDir, 'config.json'),
+    JSON.stringify({ enabled: true, label: 'e2e' }),
+  );
+
+  const channel = new FakeChannel();
+  const store = new SessionStore(join(stateDir, 'sessions.json'));
+  const access = new AccessStore(join(stateDir, 'access.json'), { defaultEnabled: true });
+  const approvals = new ApprovalManager({ channel, getOwnerId: () => 'ou_owner', timeoutMs: 500 });
+  const calls = [];
+  const releases = [];
+  const pluginRegistry = createPlugins({
+    pluginsRoot,
+    stateDir,
+    rootDir: base,
+    profile: 'e2e-profile',
+    appId: 'cli_e2e',
+    channel,
+    log: SILENT_LOG,
+  });
+  const guard = await startGuardServer({
+    approvals,
+    config: { larkCli: '/bin/false' },
+    log: SILENT_LOG,
+    pluginRegistry,
+  });
+  const bridge = createBridge({
+    config: {
+      appId: 'cli_e2e',
+      ownerOpenId: 'ou_owner',
+      workspace: base,
+      permissionMode: 'workspace-write',
+      guest: { approvalTimeoutMs: 500 },
+      attachments: { maxInboundMb: 50, maxOutboundMb: 50, maxTotalMb: 100, maxPerMessage: 10, ttlDays: 7 },
+      notify: { groupOnFinish: 'off' },
+      relay: { enabled: false },
+      timeouts: { idleMinutes: 0, maxTurnMinutes: 0 },
+    },
+    channel,
+    agent: makeAgent(gatedRunTaskFactory(calls, releases)),
+    store,
+    access,
+    approvals,
+    guardUrl: guard.url,
+    pricing: null,
+    activeRuns: null,
+    timeouts: { idleMinutes: 0, maxTurnMinutes: 0 },
+    profile: 'e2e-profile',
+    stateDir,
+    relaySecret: null,
+    rootDir: base,
+    linear: null,
+    pluginRegistry,
+  });
+  let client = null;
+  try {
+    await bridge.init();
+    await pluginRegistry.start();
+    channel.handlers.message(
+      groupMsg({
+        messageId: 'om_e2e_1',
+        rootId: 'om_root_e2e',
+        chatId: 'oc_g1',
+        senderId: 'ou_owner',
+        content: '原始直入正文',
+      }),
+    );
+    await waitFor(() => calls.length === 1);
+    const invocation = calls[0];
+    const runTools = JSON.parse(invocation.runEnv.LARK_BRIDGE_PLUGIN_TOOLS);
+    assert.ok(runTools.some((tool) => tool.name === 'demo_echo'));
+
+    const mcpEnv = {
+      ...invocation.runEnv,
+      LARK_DSH_GUARD_ROLE: invocation.guard.role,
+      LARK_DSH_GUARD_URL: invocation.guard.url,
+      LARK_DSH_GUARD_TOKEN: invocation.guard.token,
+    };
+    const started = startMcp(mcpEnv);
+    client = started.client;
+    await client.request('initialize', {});
+    const listed = await client.request('tools/list', {});
+    assert.ok(listed.result.tools.some((tool) => tool.name === 'demo_echo'));
+
+    const called = await client.request('tools/call', {
+      name: 'demo_echo',
+      arguments: { value: 'hello', chatId: 'oc_forged', senderId: 'ou_forged' },
+    });
+    assert.equal(called.result.isError, undefined);
+    const payload = JSON.parse(called.result.content[0].text);
+    assert.equal(payload.tool, 'demo_echo');
+    assert.equal(payload.value, 'hello');
+    assert.equal(payload.chatId, 'oc_g1');
+    assert.equal(payload.senderId, 'ou_owner');
+    assert.equal(payload.text, '原始直入正文');
+    assert.equal(payload.profile, 'e2e-profile');
+    assert.equal(payload.appId, 'cli_e2e');
+    const handledFirst = JSON.parse(
+      readFileSync(join(pluginStateDir, 'handled.json'), 'utf8'),
+    );
+    assert.equal(handledFirst.handled, 1);
+
+    await pluginRegistry.stop();
+    const oldCall = await client.request('tools/call', {
+      name: 'demo_echo',
+      arguments: { value: 'again' },
+    });
+    assert.equal(oldCall.result.isError, true);
+    assert.equal(oldCall.result.content[0].text, '插件工具调用失败');
+    const handledSecond = JSON.parse(
+      readFileSync(join(pluginStateDir, 'handled.json'), 'utf8'),
+    );
+    assert.equal(handledSecond.handled, 1);
+  } finally {
+    if (client) client.close();
+    for (const release of releases) release();
+    if (channel.streams.length > 0) {
+      await channel.waitForStreams(channel.streams.length).catch(() => {});
+    }
+    await guard.close();
+    bridge.shutdown();
+    await pluginRegistry.stop().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});

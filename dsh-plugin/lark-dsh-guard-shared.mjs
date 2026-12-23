@@ -164,3 +164,197 @@ export function formatAskPeersResult(r) {
   }
   return `协作请求失败：${r.error || '未知错误'}`;
 }
+
+/** 两端共用的内置工具名集合：动态插件工具不得重名或覆盖内置工具。 */
+export const BUILTIN_TOOL_NAMES = new Set([
+  'read',
+  'read_image',
+  'glob',
+  'grep',
+  'read_file',
+  'bash',
+  'write',
+  'edit',
+  'multi_edit',
+  'apply_patch',
+  'notebook_edit',
+  'list_dir',
+  'web_search',
+  'web_fetch',
+  'skill',
+  'todo_write',
+  'feishu_read_doc',
+  'feishu_search_messages',
+  'feishu_read_message',
+  'get_recent_notices',
+  'feishu_update_doc',
+  'send_attachment',
+  'list_peers',
+  'ask_peer',
+]);
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+const PLUGIN_TOOL_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null']);
+
+function validateSchemaNode(node, { root = false, depth = 0 } = {}) {
+  if (!isPlainObject(node) || depth > 8) return false;
+  if (root && node.type !== 'object') return false;
+  if (node.type !== undefined) {
+    if (typeof node.type !== 'string' || !SCHEMA_TYPES.has(node.type)) return false;
+  }
+  if (node.properties !== undefined) {
+    if (!isPlainObject(node.properties)) return false;
+    for (const child of Object.values(node.properties)) {
+      if (!validateSchemaNode(child, { depth: depth + 1 })) return false;
+    }
+  }
+  if (node.items !== undefined) {
+    if (!validateSchemaNode(node.items, { depth: depth + 1 })) return false;
+  }
+  if (node.required !== undefined) {
+    if (!Array.isArray(node.required)) return false;
+    const seen = new Set();
+    for (const key of node.required) {
+      if (typeof key !== 'string' || !key || key.trim() !== key || seen.has(key)) return false;
+      if (node.properties !== undefined) {
+        if (!isPlainObject(node.properties) || !Object.hasOwn(node.properties, key)) return false;
+      } else if (node.required.length > 0) {
+        return false;
+      }
+      seen.add(key);
+    }
+  }
+  return true;
+}
+
+/** 只允许主程序生成的 http://127.0.0.1:端口，无密码/路径/query/hash。 */
+function normalizeGuardOrigin(raw) {
+  if (typeof raw !== 'string') return null;
+  const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/.exec(raw);
+  if (!match) return null;
+  const port = Number(match[1]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return raw;
+}
+
+/**
+ * owner 直连使用全部动态插件工具；guest 仅当本轮环境明确标记为受信成员工具描述时生效。
+ * guard URL/token 与角色必须同时有效。
+ * 返回快照 { role, guardUrl, guardToken } 或 null。
+ */
+export function resolvePluginGuardEnv(env = process.env) {
+  const role = env?.LARK_DSH_GUARD_ROLE;
+  if (role !== 'owner' && role !== 'guest') return null;
+  if (role === 'guest' && env?.LARK_BRIDGE_PLUGIN_TOOLS_TRUSTED !== 'guest') return null;
+  const guardUrl = normalizeGuardOrigin(env.LARK_DSH_GUARD_URL);
+  const token =
+    typeof env.LARK_DSH_GUARD_TOKEN === 'string' ? env.LARK_DSH_GUARD_TOKEN.trim() : '';
+  if (!guardUrl || !token) return null;
+  return { role, guardUrl, guardToken: token };
+}
+
+/** 校验已解析的工具描述列表（桥端下发授权前与两端入口复用同一套协议）。 */
+export function validatePluginTools(list, { builtinNames = BUILTIN_TOOL_NAMES } = {}) {
+  if (!Array.isArray(list)) return [];
+  const reserved = builtinNames instanceof Set ? builtinNames : new Set(builtinNames);
+  const valid = [];
+  for (const item of list) {
+    if (!isPlainObject(item)) continue;
+    const name = item.name;
+    if (typeof name !== 'string' || !PLUGIN_TOOL_NAME_RE.test(name)) continue;
+    if (typeof item.description !== 'string' || !item.description.trim()) continue;
+    if (!isPlainObject(item.inputSchema)) continue;
+    if (!validateSchemaNode(item.inputSchema, { root: true })) continue;
+    if (reserved.has(name)) continue;
+    valid.push({ name, description: item.description, inputSchema: item.inputSchema });
+  }
+  const counts = new Map();
+  for (const tool of valid) {
+    counts.set(tool.name, (counts.get(tool.name) || 0) + 1);
+  }
+  return valid.filter((tool) => counts.get(tool.name) === 1);
+}
+
+/** 解析本轮 LARK_BRIDGE_PLUGIN_TOOLS；非法/重名/撞内置/字段缺失条目一律不注册。 */
+export function parsePluginTools(raw, options = {}) {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  let list;
+  try {
+    list = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  return validatePluginTools(list, options);
+}
+
+/** 统一入口校验：无授权（非 owner / 缺 guard URL/token）或描述非法时不注册任何插件工具。 */
+export function resolvePluginTools(env = process.env, options = {}) {
+  if (!resolvePluginGuardEnv(env)) return [];
+  return parsePluginTools(env?.LARK_BRIDGE_PLUGIN_TOOLS, options);
+}
+
+/** 统一 POST /plugin/tool {token, tool, args}；身份只来自入参 token，错误固定脱敏。 */
+export async function invokePluginTool({
+  guardUrl,
+  guardToken,
+  tool,
+  args,
+  signal,
+  timeoutMs = 10000,
+  fetchImpl = fetch,
+}) {
+  const failText = '插件工具调用失败';
+  let timer = null;
+  let onAbort = null;
+  try {
+    if (
+      !normalizeGuardOrigin(guardUrl) ||
+      typeof guardToken !== 'string' ||
+      !guardToken ||
+      typeof tool !== 'string' ||
+      !tool ||
+      (signal && signal.aborted)
+    ) {
+      return { ok: false, text: failText };
+    }
+    const controller = new AbortController();
+    const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10000;
+    timer = setTimeout(() => controller.abort(), limit);
+    if (signal) {
+      onAbort = () => controller.abort();
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const res = await fetchImpl(`${guardUrl}/plugin/tool`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: guardToken, tool, args: args ?? {} }),
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    if (!res || !res.ok) return { ok: false, text: failText };
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      return { ok: false, text: failText };
+    }
+    if (!data || data.ok !== true) return { ok: false, text: failText };
+    const result = data.result;
+    if (typeof result === 'string') return { ok: true, text: result };
+    try {
+      const text = JSON.stringify(result ?? null);
+      return { ok: true, text: typeof text === 'string' ? text : failText };
+    } catch {
+      return { ok: false, text: failText };
+    }
+  } catch {
+    return { ok: false, text: failText };
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+  }
+}

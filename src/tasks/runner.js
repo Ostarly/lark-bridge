@@ -4,6 +4,16 @@ import { fileURLToPath } from 'node:url';
 const BRIDGE_BIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'bin');
 const BRIDGE_CLI = join(BRIDGE_BIN_DIR, 'lark-bridge');
 
+function serializePluginTools(pluginTools) {
+  if (!Array.isArray(pluginTools) || pluginTools.length === 0) return '[]';
+  try {
+    const json = JSON.stringify(pluginTools);
+    return typeof json === 'string' ? json : '[]';
+  } catch {
+    return '[]';
+  }
+}
+
 /** 构造 agent 进程参数（不含卡片/队列依赖），便于独立测试与复用。 */
 export function buildInvocation({
   runtime,
@@ -18,11 +28,15 @@ export function buildInvocation({
   guardUrl,
   token,
   profile,
+  pluginTools,
   task,
   onEvent,
   onStderr,
   log,
 }) {
+  const serializedPluginTools = serializePluginTools(pluginTools);
+  const guestToolsTrusted =
+    role === 'guest' && serializedPluginTools !== '[]' ? 'guest' : '';
   return {
     task,
     cwd: agentCwd ?? cwd,
@@ -39,6 +53,8 @@ export function buildInvocation({
       LARK_BRIDGE_PROFILE: profile ?? 'default',
       LARK_BRIDGE_CWD: cwd,
       LARK_BRIDGE_AGENT: runtime.type,
+      LARK_BRIDGE_PLUGIN_TOOLS: serializedPluginTools,
+      LARK_BRIDGE_PLUGIN_TOOLS_TRUSTED: guestToolsTrusted,
     },
     pathPrepend: BRIDGE_BIN_DIR,
     onEvent,
@@ -64,6 +80,7 @@ export function createTaskRunner({ runtime, store, log }) {
     guardUrl,
     token,
     profile,
+    pluginTools,
     task,
     onEvent,
     onStderr,
@@ -90,6 +107,7 @@ export function createTaskRunner({ runtime, store, log }) {
       guardUrl,
       token,
       profile,
+      pluginTools,
       task,
       onEvent: handleEvent,
       onStderr:

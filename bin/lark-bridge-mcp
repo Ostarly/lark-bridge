@@ -14,9 +14,15 @@ import {
   formatAttachmentResult,
   formatPeersResult,
   formatAskPeersResult,
+  resolvePluginGuardEnv,
+  resolvePluginTools,
+  invokePluginTool,
 } from '../dsh-plugin/lark-dsh-guard-shared.mjs';
 
 const ROLE = process.env.LARK_DSH_GUARD_ROLE || '';
+const PLUGIN_GUARD = resolvePluginGuardEnv(process.env);
+const PLUGIN_TOOLS = PLUGIN_GUARD ? resolvePluginTools(process.env) : [];
+const PLUGIN_TOOL_MAP = new Map(PLUGIN_TOOLS.map((tool) => [tool.name, tool]));
 const SERVER_NAME = 'lark_bridge';
 const SERVER_VERSION = '0.1.0';
 const MAX_READ_BYTES = 512 * 1024;
@@ -155,7 +161,16 @@ const OWNER_TOOLS = [
 ];
 
 function listTools() {
-  return [...READ_TOOLS, ...FEISHU_TOOLS, ...(ROLE === 'owner' ? OWNER_TOOLS : [])];
+  return [
+    ...READ_TOOLS,
+    ...FEISHU_TOOLS,
+    ...(ROLE === 'owner' ? OWNER_TOOLS : []),
+    ...PLUGIN_TOOLS.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+    })),
+  ];
 }
 
 async function readFileTool(args) {
@@ -394,6 +409,34 @@ async function handleMessage(msg) {
   }
   if (method === 'tools/call') {
     const name = params?.name;
+    if (PLUGIN_TOOL_MAP.has(name)) {
+      try {
+        const r = await invokePluginTool({
+          guardUrl: PLUGIN_GUARD.guardUrl,
+          guardToken: PLUGIN_GUARD.guardToken,
+          tool: name,
+          args: params?.arguments,
+        });
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: r.text }],
+            ...(r.ok ? {} : { isError: true }),
+          },
+        });
+      } catch {
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: '插件工具调用失败' }],
+            isError: true,
+          },
+        });
+      }
+      return;
+    }
     try {
       const text = await callTool(name, params?.arguments);
       send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: String(text) }] } });
