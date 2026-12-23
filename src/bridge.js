@@ -56,6 +56,15 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
     `时间：${now}`,
     '</bridge_context>',
     '',
+    ...(ctx.quotedMessage
+      ? [
+          '<quoted_message>',
+          `用户回复了 ${ctx.quotedMessage.sender || '一条消息'} 的消息：`,
+          ctx.quotedMessage.content,
+          '</quoted_message>',
+          '',
+        ]
+      : []),
     ...(ctx.attachments?.length
       ? [
           '<attachments>',
@@ -537,6 +546,25 @@ export function createBridge({
       };
       const text = (msg.content ?? '').trim();
       ctx.text = text;
+
+      const quotedId =
+        msg.replyToMessageId ||
+        (msg.rootId && msg.rootId !== msg.messageId ? msg.rootId : undefined);
+      if (quotedId && typeof channel.fetchMessage === 'function') {
+        try {
+          const quoted = await channel.fetchMessage(quotedId);
+          const quotedText = String(quoted?.content ?? '').trim();
+          if (quotedText) {
+            const maxLen = 4000;
+            ctx.quotedMessage = {
+              sender: quoted.senderName || (quoted.senderIsBot ? '机器人' : '用户'),
+              content: quotedText.length > maxLen ? `${quotedText.slice(0, maxLen)}…` : quotedText,
+            };
+          }
+        } catch (err) {
+          log.debug('读取被回复消息失败', { messageId: quotedId, error: errorMessage(err) });
+        }
+      }
 
       if (text.startsWith('/') && (await handleCommand(ctx, text))) return;
 
