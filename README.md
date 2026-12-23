@@ -69,7 +69,7 @@ EOF
 chmod 600 ~/.lark-dsh-bridge/config.json
 ```
 
-- `permissionMode`：DSH 本人任务的权限模式（默认 `workspace-write`）；Claude 的本人任务固定使用各自的全量权限模式；访客始终只读。
+- `permissionMode`：DSH 本人任务的权限模式（默认 `workspace-write`）；Claude 的本人任务固定使用各自的全量权限模式；访客对本机始终只读。
 - 可选 `ownerOpenId`：`ou_...`。不填时启动时通过飞书「获取应用信息」接口自动识别应用 owner；
   两者都拿不到时，bot 会把收到的发送者 open_id 写进日志但不会执行，把日志里的 open_id 填回 `ownerOpenId` 再重启即可。
 - `agent`：`dsh`（默认）/ `claude`；一个 profile 固定一种 agent。Claude 的配置见下文「多 Agent」。
@@ -77,7 +77,7 @@ chmod 600 ~/.lark-dsh-bridge/config.json
 - 可选 `larkCli`：`lark-cli` 可执行文件路径（默认从 PATH / Homebrew 自动找）。
 - 可选 `guest.approvalTimeoutMs`：授权卡等待时长（毫秒，默认 120000）。
 - 可选 `guest.openAllGroups`：默认 `true`，所有群默认开启访客只读（无需逐群 `/allow group`）；可用 `/revoke group` 把单个群加入不可读例外，设为 `false` 可恢复逐群开关。
-- 可选 `guest.autoApprove`：按「群 + 访客 openId」免授权的白名单数组（字段 `chatId`、`openId`、`label`）。命中后该访客在该群的本地文件读取、飞书文档读取与消息搜索不再向本人发授权卡；仍保持访客只读，不能写文件或发送附件。
+- 可选 `guest.autoApprove`：按「群 + 访客 openId」免授权的白名单数组（字段 `chatId`、`openId`、`label`）。命中后该访客在该群的本地文件读取、飞书文档读取与修改免单独审批；飞书消息仍走出口审计。不能写本地文件或发送附件。
 - `dsh-home` 自动创建在 `~/.lark-dsh-bridge/dsh-home/`，软链 `~/.dsh/settings.yaml`、`~/.dsh/.env`，
   并生成 headless profile 的模型 patch。
 - 可选 `timeouts`：`idleMinutes`（无 agent 输出多久算卡住，默认 30）与 `maxTurnMinutes`（整轮上限，默认 240）；`0` 关闭对应超时。触发后卡片显示“已超时”，并继续处理排队消息；等待本人授权时暂停空闲计时。
@@ -124,7 +124,8 @@ node bin/lark-bridge run --profile claude
 **桥 MCP 工具**
 
 Claude owner 和访客都由同一个 stdio MCP server 提供工具：
-- 只读：`read_file`、`glob`、`grep`、`feishu_read_doc`、`feishu_search_messages`。
+- 只读：`read_file`、`glob`、`grep`、`feishu_read_doc`、`feishu_search_messages`、`feishu_read_message`、`get_recent_notices`。
+- 受控文档修改：`feishu_update_doc`（见下方访客规则）。
 - 仅本人：`send_attachment`、`list_peers`、`ask_peer`。
 - 访客的本地文件读取、飞书文档、飞书消息都会调用同一个 guard 授权链路；DSH 继续使用原来的 guard 插件 + 同名工具。
 
@@ -163,7 +164,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 |---|---|
 | `/new` | 清空当前会话上下文（工作目录不变） |
 | `/status` | 查看会话、目录、角色、运行状态 |
-| `/model`（仅本人） | 发一张模型选择卡片，点按钮切换当前会话的模型；切换后可在结束态卡片上把该模型设为「本群默认」或「全局默认」（优先级：单会话覆盖 > 本群默认 > 全局默认 > 运行时默认；DSH 选项来自 `~/.dsh/settings.yaml` 当前 provider 的 `models`，Claude 选项来自 `~/.claude/settings.json` 的 `modelPicker.options`；`/status` 可看到当前模型与默认值） |
+| `/model`（仅本人） | 先选当前会话、本群默认或全局默认，再选模型；更改默认值不覆盖已有单会话设置。可清除会话或本群覆盖，恢复跟随上级默认（优先级：单会话覆盖 > 本群默认 > 全局默认 > 运行时默认；DSH 选项来自 `~/.dsh/settings.yaml` 当前 provider 的 `models`，Claude 选项来自 `~/.claude/settings.json` 的 `modelPicker.options`；`/status` 显示当前模型和来源） |
 | `/cron list`（仅本人） | 查看内置定时任务：id、名称、启停、cron 表达式、动作、目标会话、上次运行状态 |
 | `/cron run <id>`（仅本人） | 立即执行一次定时任务（不改变下次调度时间） |
 | `/cron enable <id>` / `/cron disable <id>`（仅本人） | 启用 / 停用定时任务（写回 `cron-jobs.json`） |
@@ -232,10 +233,11 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 默认所有群都允许群成员 `@bot` 以**访客只读**方式使用；`/revoke group` 可以把单个群加入不可读例外。配置 `guest.openAllGroups: false` 可恢复「默认只有本人可触发、逐群 `/allow group` 开启」。
 
 - **本人**：全量读写，与私聊一致。
-- **访客**：只读；DSH 以 `read-only` 沙箱运行，Claude 用干净配置+PreToolUse hook；两者都禁止 Bash/shell 与写/改/执行类工具。
-- **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image` 时，读取访客自己消息里发送的附件（下载到本轮附件目录）免授权；其它本机文件会向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝本次 / 本轮拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号> [round]`、`/deny <编号> [round]`。本轮放行按类型独立生效（读文件 / 读文档 / 搜消息 / 群内发文件互不连带）；**本轮拒绝**会拒绝本轮后续所有数据访问请求，不再生成授权卡，并让其它挂起的授权卡失效。
+- **访客**：本机只读；DSH 以 `read-only` 沙箱运行，Claude 用干净配置+PreToolUse hook；两者都禁止 Bash/shell 和本机写入，飞书文档修改由 Guard 单独处理。
+- **本地文件**：访客调用 DSH 的 `read` / `read_image` / `glob` / `grep`，或 Claude 的 `Read` / `Glob` / `Grep` / `view_image` 时，读取访客自己消息里发送的附件（下载到本轮附件目录）免授权；其它本机读取按路径和工具判断，工作区普通文件等低风险请求可自动放行，其余向本人私聊发送授权卡（显示访客、群、请求、工具与参数），按钮为「允许本次 / 本轮都允许 / 拒绝本次 / 本轮拒绝」；120 秒未处理自动拒绝。也可私聊 `/approve <编号> [round]`、`/deny <编号> [round]`。本轮放行按类型独立生效（读文件 / 读文档 / 改文档 / 消息检索及全文 / 群内发文件互不连带）；**本轮拒绝**会拒绝本轮后续所有数据访问请求，不再生成授权卡，并让其它挂起的授权卡失效。
 - **飞书文档**：访客通过 `feishu_read_doc` 工具（DSH 插件或桥 MCP）读取。支持 `docx` / `doc` / `wiki`（自动解包底层类型）/ `sheets`（支持 `?sheet=` 与 `?range=`）/ `base` / `slides` / `mindnotes` / `minutes` / `file` 链接；访客在自己消息里发出的文档链接、文档协作者包含该群、或链接分享为组织内可读/公开可读时自动放行；否则向本人发起授权。判断用本机 `lark-cli` 的本人 user 身份查询。
-- **飞书消息**：访客通过 `feishu_search_messages` 工具（DSH 插件或桥 MCP）搜索本人消息，需本人授权（同样支持本轮放行）。
+- **飞书文档修改**：`feishu_update_doc` 仅支持 docx 或指向 docx 的 wiki。`title` 单独更新页面根块；`replacements` 只匹配原始正文，不跨提及等非文本元素。重叠取最靠前、同起点最长的原文。正文分页异常时不写入，已写入部分块时报告部分完成。访客自己发来或已向群开放的文档免单独审批，其它文档默认需本人批准修改。
+- **飞书消息**：`feishu_search_messages` 返回摘要和消息 ID；`feishu_read_message` 按 ID 展开正文及话题回复。访客结果脱敏并做出口审计，敏感或无法完整审计时转本人授权。`get_recent_notices` 按需读取当前聊天最近 7 天的定时通报（最多 3 条）。
 - **会话隔离**：访客会话按「群 + 话题 + 用户」独立，不与本人共用上下文；卡片顶部带「访客只读」标签，等待授权时状态变为「等待本人授权」。
 - **前置授权**：本机 `lark-cli` 需绑定本人 user 身份并授权以下 scope：`docs:permission.member:retrieve`、`docs:permission.setting:read`、`search:message`；文档读取另需 `docx:document:readonly`、`sheets:spreadsheet:read`、`wiki:node:retrieve`（`base` / `slides` / `minutes` / `mindnotes` / `file` 按 CLI 返回的 missing scope 补授权）。命令：
   ```bash
@@ -247,7 +249,7 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 
 - **接收附件**：本人或群访客发来的图片/文件会下载到 profile 的 `media/<scope>/<messageId>/`，并在任务的 `<attachments>` 里给出本机绝对路径；DSH 可用 `read_image`/`read`，Claude 可用 Read 查看。默认单文件 50MB、单消息 10 个、总量 100MB，超限/失败只在 prompt 里说明并给用户一句提示，不阻塞任务。
 - **访客附件**：访客可以发自己的材料；本次 run 的附件读取自动放行，其它本地文件仍要本人授权。访客不能主动发文件。
-- **主动发文件/图片**：本人任务里，DSH 可调用 `send_attachment` 工具；Claude 通过桥 MCP 的 `send_attachment` 或 `lark-bridge send --image <路径> --file <路径> [--caption "说明"]`；文件发到当前聊天，群聊中发在当前话题。**群聊中发图片/文件会先向本人私聊发授权卡，本人允许后才发送（私聊直接发送）。** 单次最多 10 个，单文件 50MB。访客不能主动发文件。
+- **主动发文件/图片**：本人任务里，DSH 可调用 `send_attachment` 工具；Claude 通过桥 MCP 的 `send_attachment` 或 `lark-bridge send --image <路径> --file <路径> [--caption "说明"]`；文件发到当前聊天，群聊中发在当前话题。**私聊直接发送。群聊中，本人当条消息明确要求发回当前话题的单个附件可直接发送一次。点名文件按文件名或绝对路径匹配；未点名时，仅匹配本轮开始后新建的对应类型文件（如「最新的 skill 打包发给我」对应新压缩包）。未识别、额外附件、定时任务及 Bot 协作仍走私聊确认。不能通过附件工具改投其他群。** 单次最多 10 个，单文件 50MB。访客不能主动发文件。
 - **完成通知**：任务在群聊结束（done/error/timeout/interrupted）后，会向当前话题发一条 text 消息，并**固定 @ 触发这条任务的人**（本人任务 @ 本人，访客任务 @ 访客）；私聊不发额外通知，斜杠命令不触发。可用 `notify.groupOnFinish` 调整。
 
 卡片使用飞书 Card 2.0：

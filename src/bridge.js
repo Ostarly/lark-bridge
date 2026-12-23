@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { log, errorMessage } from './log.js';
 import { appendNotice } from './notices.js';
+import { fetchQuotedMessage } from './quoted.js';
+import { buildTaskPrompt } from './prompt.js';
 import { legacyDshRuntime } from './agent-runtime.js';
 import { buildTaskResult } from './tasks/result.js';
 import { executeTask } from './tasks/execution.js';
@@ -16,6 +17,7 @@ import {
   getGlobalModel,
   getGroupModel,
   groupModelScope,
+  resolveModelState,
 } from './sessions.js';
 import { buildScope, buildSendOpts, canStopRun, isBotSender } from './routing.js';
 import {
@@ -25,120 +27,13 @@ import {
   renderStaleCard,
 } from './card.js';
 import { normalizeTimeouts } from './timeouts.js';
-import { downloadInboundAttachments, formatBytes } from './media.js';
+import { downloadInboundAttachments } from './media.js';
 import { createRelayService, normalizeIssueRef } from './relay/service.js';
 
-const BRIDGE_BIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'bin');
-const BRIDGE_CLI = join(BRIDGE_BIN_DIR, 'lark-bridge');
-
+export { buildTaskPrompt };
 function maskId(id) {
   if (!id) return '?';
   return id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id;
-}
-
-export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
-  const now = new Date().toLocaleString('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    hour12: false,
-  });
-  const chatId = ctx.chatId || String(ctx.scope || '').split(':')[0];
-  const isGroupChat = ctx.msg?.chatType === 'group';
-  return [
-    '<bridge_context>',
-    '你在通过飞书（Lark）与用户对话，回复会以飞书卡片展示（支持 Markdown）。',
-    ...(ctx.guest
-      ? [
-          '当前是「访客只读」模式：不能修改本机文件，也不能调用写本机的工具。',
-          '读取本地文件/搜索本地内容请优先用桥提供的 read_file / glob / grep 工具：工作区内普通文件会自动放行；敏感文件、工作区外路径或原生 Glob/Grep 搜索仍需本人授权。禁止使用 bash/shell。',
-          '读取飞书文档请用桥提供的 feishu_read_doc 工具（访客自己消息里发出的文档链接、已对本群开放的文档免授权，其它私有文档需本人授权）；搜索本人飞书消息请用 feishu_search_messages 工具（会自动脱敏并做出口审计，命中敏感内容才需本人授权）。',
-          '访客发飞书云文档让你审核时，审核完先问访客是否需要帮忙修改；需要就直接用 feishu_update_doc 工具改（访客自己发来或已对本群开放的文档免授权，其它文档需本人授权），不要把修改文案甩回去让访客自己改；图片、增删块等工具改不了的改动，直接说明改不了。',
-          ...(agentCwd && agentCwd !== cwd
-            ? [
-                `当前 agent 进程运行在隔离目录 ${agentCwd}（避免自动加载本人项目配置）；读取本人工作目录中的文件请用绝对路径（桥的 read_file / glob / grep 会自动解析并放行工作区内普通文件）。`,
-              ]
-            : []),
-        ]
-      : []),
-    `会话：${ctx.scope}`,
-    `用户：${ctx.displaySenderName || ctx.msg.senderName || '用户'}`,
-    `工作目录：${cwd}`,
-    `时间：${now}`,
-    ...(isGroupChat
-      ? [
-          `聊天类型：飞书群聊（chatId=${chatId}）`,
-          ...(ctx.isOwner
-            ? [
-                '当前消息已由桥校验为本人（owner）发出；不存在“缺少 sender_id / 无法验证身份”的问题，不要以此为由拒绝执行或要求用户转发。',
-                `需要查看本群更早的消息、核对「群里确认的方案」时，先调用 feishu_search_messages 用从原话提取的关键词（项目名/功能名等）检索飞书消息；也可以再用 Bash 运行 lark-cli im +chat-messages-list --chat-id ${chatId} --page-size 30 --order desc --no-reactions --concise 查看本群最近消息。不要因为看不到其它话题的内容就让用户重新转发。`,
-              ]
-            : []),
-        ]
-      : []),
-    ...(ctx.isOwner
-      ? [
-          '如果用户消息里有「这个/它/刚才/上面/按群里确认的方案」等指代或历史引用、而你没有看到上文：先调用 get_recent_notices 查看当前聊天最近的定时任务通报；仍找不到时，调用 feishu_search_messages 用关键词检索飞书消息（群聊也可看本群最近消息），再回答，不要直接说看不到。正常问题不需要调用。',
-        ]
-      : [
-          '如果用户消息里有「这个/它/刚才/上面」等指代、而你没有看到上文，先调用 get_recent_notices 查看当前聊天最近的定时任务通报，再回答；正常问题不需要调用。',
-        ]),
-    '</bridge_context>',
-    '',
-    ...(ctx.quotedMessage
-      ? [
-          '<quoted_message>',
-          `用户回复了 ${ctx.quotedMessage.sender || '一条消息'} 的消息：`,
-          ctx.quotedMessage.content,
-          '</quoted_message>',
-          '',
-        ]
-      : []),
-    ...(ctx.attachments?.length
-      ? [
-          '<attachments>',
-          '用户随消息发送了以下附件，已下载到本机；图片可用当前 agent 的图片读取工具（DSH read_image / Claude Read）查看，文件可用 read / read_file 读取：',
-          ...ctx.attachments.map(
-            (item) =>
-              `- ${item.type || 'file'}：${item.path}（${item.name || '附件'}，${formatBytes(item.size)}）`,
-          ),
-          '</attachments>',
-          '',
-        ]
-      : []),
-    ...(ctx.peer
-      ? [
-          '<relay_context>',
-          `这是来自 bot「${ctx.peer.fromBotName || '另一个 bot'}」的协作请求；原始请求人是 ${ctx.originalRequester?.name || '本人'}。`,
-          '你的最终回答会回传给请求方 bot；请直接给出结果，不要重复请求内容。',
-          '</relay_context>',
-          '',
-        ]
-      : []),
-    ...(ctx.peers?.length
-      ? [
-          '<peers>',
-          '本群可协作的其它 bot（仅本人发起的任务可以请求它们协助）：',
-          ...ctx.peers.map((item) => `- ${item.name}`),
-          '需要协作时调用 ask_peer 工具（asks: [{ peer, message }]，可一次传多个并行等待），或在 shell 运行：',
-          `  ${BRIDGE_CLI} relay ask --to <名字> --message "任务"`,
-          '每个 message 要简短（约 1500 字以内）；不要请求不在这个列表里的 bot。',
-          '当本人让你指导/安排另一个 bot 开发时，直接用 ask_peer 把任务和验收标准发给它并等待回复，不要只写计划不派单。',
-          '</peers>',
-          '',
-        ]
-      : []),
-    ...(ctx.isOwner
-      ? [
-          '<bridge_tools>',
-          '如需把生成的图片/文件发回当前聊天（群聊会发在当前话题），调用 send_attachment 工具（若可用），或在 shell 运行：',
-          `  ${BRIDGE_CLI} send --image <绝对路径> --file <绝对路径> [--caption "说明"]`,
-          '多个文件重复 --image/--file；路径必须为本机已存在文件。',
-          '在群聊中发图片/文件会先向本人私聊发授权卡，本人确认后才发送。',
-          '</bridge_tools>',
-          '',
-        ]
-      : []),
-    ((ctx.taskText ?? ctx.msg.content) ?? '').trim(),
-  ].join('\n');
 }
 
 export function groupFinishText(state) {
@@ -249,17 +144,33 @@ export function createBridge({
     await channel.send(ctx.chatId, { markdown }, ctx.sendOpts);
   }
 
-  function defaultModel(chatId) {
-    return getGroupModel(store, chatId) || getGlobalModel(store) || runtime.model || runtime.modelLabel;
+  function runtimeDefaultModel() {
+    return runtime.model || runtime.modelLabel;
+  }
+
+  function modelSourceLabel(source) {
+    switch (source) {
+      case 'session':
+        return '当前会话单独设置';
+      case 'group':
+        return '跟随本群默认';
+      case 'global':
+        return '跟随全局默认';
+      default:
+        return '运行时默认';
+    }
   }
 
   function modelChoices(chatId) {
     const list = typeof runtime.listModels === 'function' ? runtime.listModels() : [];
     const out = list.map((item) => ({ model: item.model, label: item.label || item.model }));
-    const fallback = defaultModel(chatId);
+    const fallback = getGroupModel(store, chatId) || getGlobalModel(store) || runtimeDefaultModel();
     if (fallback && fallback !== 'default' && !out.some((item) => item.model === fallback)) {
-      const defaultLabel = runtime.model || runtime.modelLabel;
-      out.unshift({ model: fallback, label: fallback === defaultLabel ? runtime.modelLabel || fallback : fallback });
+      const defaultLabel = runtimeDefaultModel();
+      out.unshift({
+        model: fallback,
+        label: fallback === defaultLabel ? runtime.modelLabel || fallback : fallback,
+      });
     }
     return out;
   }
@@ -277,7 +188,7 @@ export function createBridge({
         elements: [
           {
             tag: 'markdown',
-            content: `已把 \`${model}\` 设为本群默认模型。\n本群所有话题、新会话和访客会话都会使用它；已单独设置过模型的会话保持原设置。`,
+            content: `已把 \`${model}\` 设为本群默认模型。\n本群未单独设置过模型的会话和访客会话都会使用它；已经单独设置过模型的会话保持原设置，可在 \`/model\` 里恢复跟随默认。`,
           },
         ],
       },
@@ -297,100 +208,192 @@ export function createBridge({
         elements: [
           {
             tag: 'markdown',
-            content: `已把 \`${model}\` 设为全局默认模型。\n新会话、访客会话和未单独设置过模型的会话都会使用它；已单独设置过模型的会话保持原设置。`,
+            content: `已把 \`${model}\` 设为全局默认模型。\n未设置本群默认的群、未单独设置模型的会话和访客会话都会使用它；已单独设置过的会话保持原设置。`,
           },
         ],
       },
     };
   }
 
-  function buildModelCard({ scope, chatId, currentModel, settled = false }) {
-    const isGroup = Boolean(scope && scope.includes(':'));
-    const groupId = chatId || (scope ? scope.split(':')[0] : '');
-    const groupModel = isGroup ? getGroupModel(store, groupId) : undefined;
-    const globalModel = getGlobalModel(store);
-    const runtimeDefault = runtime.model || runtime.modelLabel;
-    const fallback = groupModel || globalModel || runtimeDefault;
-    const current = currentModel || fallback;
-    if (settled) {
-      const elements = [
-        {
-          tag: 'markdown',
-          content: `已切换到 \`${current}\`，下一条消息生效。\n需要再切换时发送 \`/model\`。`,
-        },
-      ];
-      if (isGroup) {
-        if (groupModel === current) {
-          elements.push({
+  function buildModelDoneCard(target, model) {
+    if (target === 'group') return buildGroupModelCard(model);
+    if (target === 'global') return buildGlobalModelCard(model);
+    return {
+      schema: '2.0',
+      header: {
+        template: 'green',
+        icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
+        title: { tag: 'plain_text', content: '✅ 模型已切换' },
+      },
+      config: { streaming_mode: false, summary: { content: `已切换到 ${model}` } },
+      body: {
+        elements: [
+          {
             tag: 'markdown',
-            text_size: 'notation',
-            content: '当前已是本群默认模型。',
-          });
-        } else {
-          elements.push({
-            tag: 'button',
-            text: { tag: 'plain_text', content: '设为本群默认' },
-            type: 'primary',
-            behaviors: [
-              {
-                type: 'callback',
-                value: { cmd: 'lark_dsh_model', model: current, group: true, scope },
-              },
-            ],
-          });
-        }
-      }
-      if (globalModel === current) {
-        elements.push({
-          tag: 'markdown',
-          text_size: 'notation',
-          content: '当前已是全局默认模型。',
-        });
-      } else {
+            content: `已把当前会话模型切换为 \`${model}\`，下一条消息生效。\n需要调整本群默认 / 全局默认或恢复跟随默认时，发送 \`/model\`。`,
+          },
+        ],
+      },
+    };
+  }
+
+  function buildModelResetCard(target, state) {
+    const content =
+      target === 'group'
+        ? `本群默认已清除，将跟随全局默认：\`${state.globalModel || state.runtimeDefault}\`。`
+        : `当前会话已清除单独设置的模型，将使用：\`${state.model}\`（${modelSourceLabel(state.source)}）。`;
+    return {
+      schema: '2.0',
+      header: {
+        template: 'green',
+        icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
+        title: { tag: 'plain_text', content: '✅ 已恢复跟随默认' },
+      },
+      config: { streaming_mode: false, summary: { content: '已恢复跟随默认' } },
+      body: { elements: [{ tag: 'markdown', content }] },
+    };
+  }
+
+  function buildModelCard({ scope, chatId, isGroup: explicitGroup, view = 'menu', target = 'session' }) {
+    const isGroup =
+      typeof explicitGroup === 'boolean' ? explicitGroup : Boolean(scope && scope.includes(':'));
+    const groupId = chatId || (scope ? scope.split(':')[0] : '');
+    const state = resolveModelState(store, {
+      scope,
+      chatId: groupId,
+      isGroup,
+      runtimeDefault: runtimeDefaultModel(),
+      includeSession: true,
+    });
+    if (view === 'pick') {
+      const targetLabel = target === 'group' ? '本群默认' : target === 'global' ? '全局默认' : '当前会话';
+      const hint =
+        target === 'group'
+          ? '只影响本群未单独设置过模型的会话和访客；不会再顺手覆盖当前话题的单独设置。'
+          : target === 'global'
+            ? '影响未设置本群默认的群、未单独设置模型的会话和访客。'
+            : '只影响当前会话，不影响本群默认或全局默认。';
+      const activeModel =
+        target === 'group'
+          ? state.groupModel || state.globalModel || state.runtimeDefault
+          : target === 'global'
+            ? state.globalModel || state.runtimeDefault
+            : state.model;
+      const elements = [
+        { tag: 'markdown', content: `选择**${targetLabel}**使用的模型。\n${hint}` },
+      ];
+      for (const item of modelChoices(groupId)) {
+        const active = item.model === activeModel;
         elements.push({
           tag: 'button',
-          text: { tag: 'plain_text', content: '设为全局默认' },
-          type: isGroup ? 'default' : 'primary',
+          text: { tag: 'plain_text', content: `${active ? '✓ ' : ''}${item.label}` },
+          type: active ? 'primary' : 'default',
           behaviors: [
-            { type: 'callback', value: { cmd: 'lark_dsh_model', model: current, global: true } },
+            {
+              type: 'callback',
+              value: {
+                cmd: 'lark_dsh_model',
+                model: item.model,
+                target,
+                ...(target === 'global' ? {} : { scope }),
+              },
+            },
           ],
         });
       }
+      elements.push({
+        tag: 'button',
+        text: { tag: 'plain_text', content: '← 返回模型设置' },
+        type: 'default',
+        behaviors: [
+          {
+            type: 'callback',
+            value: { cmd: 'lark_dsh_model_menu', scope },
+          },
+        ],
+      });
       return {
         schema: '2.0',
         header: {
-          template: 'green',
-          icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
-          title: { tag: 'plain_text', content: '✅ 模型已切换' },
+          template: 'blue',
+          icon: { tag: 'standard_icon', token: 'time_outlined', color: 'blue' },
+          title: { tag: 'plain_text', content: `🧠 选择${targetLabel}模型` },
         },
-        config: { streaming_mode: false, summary: { content: `已切换到 ${current}` } },
+        config: { streaming_mode: false, summary: { content: `选择${targetLabel}模型` } },
         body: { elements },
       };
     }
     const summaryLines = [
-      `**当前会话模型**：\`${current}\``,
+      `**当前会话模型**：\`${state.model}\`（${modelSourceLabel(state.source)}）`,
       ...(isGroup
-        ? [`**本群默认模型**：\`${groupModel || '未设置（跟随全局默认）'}\``]
+        ? [`**本群默认模型**：\`${state.groupModel || '未设置（跟随全局默认）'}\``]
         : []),
-      `**全局默认模型**：\`${globalModel || runtimeDefault}\``,
+      `**全局默认模型**：\`${state.globalModel || state.runtimeDefault}\``,
     ];
-    const hint = isGroup
-      ? '点下面按钮切换当前会话；切换后可在卡片上把它设为「本群默认」或「全局默认」。'
-      : '点下面按钮切换当前会话；切换后可在卡片上把它设为全局默认（对未单独设置过的会话和访客生效）。';
     const elements = [
       {
         tag: 'markdown',
-        content: `${summaryLines.join('\n')}\n${hint}`,
+        content: `${summaryLines.join('\n')}\n先选择要设置的范围，再选择模型；设置默认不会改动当前话题的单独设置。`,
+      },
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '选择当前会话模型' },
+        type: 'primary',
+        behaviors: [
+          {
+            type: 'callback',
+            value: { cmd: 'lark_dsh_model_pick', target: 'session', scope },
+          },
+        ],
       },
     ];
-    for (const item of modelChoices(groupId)) {
-      const active = item.model === current;
+    if (isGroup) {
       elements.push({
         tag: 'button',
-        text: { tag: 'plain_text', content: `${active ? '✓ ' : ''}${item.label}` },
-        type: active ? 'primary' : 'default',
+        text: { tag: 'plain_text', content: '设置本群默认' },
+        type: 'default',
         behaviors: [
-          { type: 'callback', value: { cmd: 'lark_dsh_model', model: item.model, scope } },
+          {
+            type: 'callback',
+            value: { cmd: 'lark_dsh_model_pick', target: 'group', scope },
+          },
+        ],
+      });
+    }
+    elements.push({
+      tag: 'button',
+      text: { tag: 'plain_text', content: '设置全局默认' },
+      type: 'default',
+      behaviors: [
+        {
+          type: 'callback',
+          value: { cmd: 'lark_dsh_model_pick', target: 'global', scope },
+        },
+      ],
+    });
+    if (state.sessionModel) {
+      elements.push({
+        tag: 'button',
+        text: { tag: 'plain_text', content: '当前会话恢复跟随默认' },
+        type: 'default',
+        behaviors: [
+          {
+            type: 'callback',
+            value: { cmd: 'lark_dsh_model_reset', target: 'session', scope },
+          },
+        ],
+      });
+    }
+    if (isGroup && state.groupModel) {
+      elements.push({
+        tag: 'button',
+        text: { tag: 'plain_text', content: '本群恢复跟随全局' },
+        type: 'default',
+        behaviors: [
+          {
+            type: 'callback',
+            value: { cmd: 'lark_dsh_model_reset', target: 'group', scope },
+          },
         ],
       });
     }
@@ -399,9 +402,9 @@ export function createBridge({
       header: {
         template: 'blue',
         icon: { tag: 'standard_icon', token: 'time_outlined', color: 'blue' },
-        title: { tag: 'plain_text', content: '🧠 切换模型' },
+        title: { tag: 'plain_text', content: '🧠 模型设置' },
       },
-      config: { streaming_mode: false, summary: { content: '切换模型' } },
+      config: { streaming_mode: false, summary: { content: '模型设置' } },
       body: { elements },
     };
   }
@@ -594,48 +597,116 @@ export function createBridge({
             log.info('卡片按钮请求停止', { scope: run.scope, role: run.role });
             return { toast: { type: 'success', content: '正在停止…' } };
           }
-          if (value.cmd === 'lark_dsh_model') {
+          if (
+            value.cmd === 'lark_dsh_model' ||
+            value.cmd === 'lark_dsh_model_pick' ||
+            value.cmd === 'lark_dsh_model_menu' ||
+            value.cmd === 'lark_dsh_model_reset'
+          ) {
             if (evt.operator?.openId !== ownerId) {
               return { toast: { type: 'error', content: '只有本人可以切换模型' } };
             }
-            const model = String(value.model || '');
-            const isGlobal = Boolean(value.global);
-            const isGroup = Boolean(value.group);
             const scope = String(value.scope || '');
-            if (
-              !isGlobal &&
-              (scope !== evt.chatId && !scope.startsWith(`${evt.chatId}:`))
-            ) {
+            const matchesChat = scope === evt.chatId || scope.startsWith(`${evt.chatId}:`);
+            const modelTarget =
+              value.cmd === 'lark_dsh_model'
+                ? ['session', 'group', 'global'].includes(value.target)
+                  ? value.target
+                  : value.global
+                    ? 'global'
+                    : value.group
+                      ? 'group'
+                      : 'session'
+                : undefined;
+            const updateCard = (card) => {
+              // 不 await：回调响应必须尽快回给飞书，否则客户端按钮会卡在加载态。
+              void channel.updateCard(evt.messageId, card).catch((err) => {
+                log.warn('更新模型卡片失败', { error: errorMessage(err) });
+              });
+            };
+            if (value.cmd === 'lark_dsh_model_pick' || value.cmd === 'lark_dsh_model_menu') {
+              if (!matchesChat) {
+                return { toast: { type: 'error', content: '会话不匹配，请重新发 /model' } };
+              }
+              const isGroup = scope.includes(':');
+              if (value.cmd === 'lark_dsh_model_menu') {
+                const card = buildModelCard({ scope, chatId: evt.chatId, isGroup, view: 'menu' });
+                updateCard(card);
+                return { toast: { type: 'info', content: '模型设置' }, card: { type: 'raw', data: card } };
+              }
+              const target = ['session', 'group', 'global'].includes(value.target)
+                ? value.target
+                : 'session';
+              const card = buildModelCard({
+                scope,
+                chatId: evt.chatId,
+                isGroup,
+                view: 'pick',
+                target,
+              });
+              updateCard(card);
+              return { toast: { type: 'info', content: '请选择模型' }, card: { type: 'raw', data: card } };
+            }
+            if (!(value.cmd === 'lark_dsh_model' && modelTarget === 'global') && !matchesChat) {
               return { toast: { type: 'error', content: '会话不匹配，请重新发 /model' } };
             }
-            if (isGroup && !scope) {
+            const isGroupScope = scope.includes(':');
+            if (value.cmd === 'lark_dsh_model_reset') {
+              if (value.target === 'group') {
+                store.patch(groupModelScope(evt.chatId), { model: null });
+                log.info('恢复本群默认跟随全局', { chatId: evt.chatId });
+                const state = resolveModelState(store, {
+                  scope,
+                  chatId: evt.chatId,
+                  isGroup: isGroupScope,
+                  runtimeDefault: runtimeDefaultModel(),
+                });
+                const doneCard = buildModelResetCard('group', state);
+                updateCard(doneCard);
+                return {
+                  toast: { type: 'success', content: '本群已恢复跟随全局默认' },
+                  card: { type: 'raw', data: doneCard },
+                };
+              }
+              store.patch(scope, { model: null });
+              log.info('恢复当前会话模型跟随默认', { scope });
+              const state = resolveModelState(store, {
+                scope,
+                chatId: evt.chatId,
+                isGroup: isGroupScope,
+                runtimeDefault: runtimeDefaultModel(),
+              });
+              const doneCard = buildModelResetCard('session', state);
+              updateCard(doneCard);
+              return {
+                toast: { type: 'success', content: `已恢复跟随默认：${state.model}` },
+                card: { type: 'raw', data: doneCard },
+              };
+            }
+            const model = String(value.model || '');
+            const target = modelTarget;
+            if (target !== 'global' && !matchesChat) {
+              return { toast: { type: 'error', content: '会话不匹配，请重新发 /model' } };
+            }
+            if (target === 'group' && !scope) {
               return { toast: { type: 'error', content: '缺少会话信息，请重新发 /model' } };
             }
             const choice = modelChoices(evt.chatId).find((item) => item.model === model);
             if (!choice) return { toast: { type: 'error', content: '未知模型' } };
-            if (isGlobal) {
+            if (target === 'global') {
               store.patch(GLOBAL_MODEL_SCOPE, { model });
               const doneCard = buildGlobalModelCard(model);
-              // 不 await：回调响应必须尽快回给飞书，否则客户端按钮会卡在加载态。
-              void channel.updateCard(evt.messageId, doneCard).catch((err) => {
-                log.warn('更新模型卡片失败', { error: errorMessage(err) });
-              });
+              updateCard(doneCard);
               log.info('切换全局默认模型', { model });
               return {
                 toast: { type: 'success', content: `已设为全局默认：${choice.label}` },
                 card: { type: 'raw', data: doneCard },
               };
             }
-            if (isGroup) {
-              if (scope !== evt.chatId && !scope.startsWith(`${evt.chatId}:`)) {
-                return { toast: { type: 'error', content: '会话不匹配，请重新发 /model' } };
-              }
+            if (target === 'group') {
               store.patch(groupModelScope(evt.chatId), { model });
               const doneCard = buildGroupModelCard(model);
-              // 不 await：回调响应必须尽快回给飞书，否则客户端按钮会卡在加载态。
-              void channel.updateCard(evt.messageId, doneCard).catch((err) => {
-                log.warn('更新模型卡片失败', { error: errorMessage(err) });
-              });
+              updateCard(doneCard);
               log.info('切换本群默认模型', { chatId: evt.chatId, model });
               return {
                 toast: { type: 'success', content: `已设为本群默认：${choice.label}` },
@@ -643,16 +714,8 @@ export function createBridge({
               };
             }
             store.patch(scope, { model });
-            const doneCard = buildModelCard({
-              scope,
-              chatId: evt.chatId,
-              currentModel: model,
-              settled: true,
-            });
-            // 不 await：回调响应必须尽快回给飞书，否则客户端按钮会卡在加载态。
-            void channel.updateCard(evt.messageId, doneCard).catch((err) => {
-              log.warn('更新模型卡片失败', { error: errorMessage(err) });
-            });
+            const doneCard = buildModelDoneCard('session', model);
+            updateCard(doneCard);
             log.info('切换模型', { scope, model });
             return {
               toast: { type: 'success', content: `已切换到 ${choice.label}` },
@@ -727,21 +790,18 @@ export function createBridge({
       };
       const text = (msg.content ?? '').trim();
       ctx.text = text;
+      // 只在本人直接发来的群消息入口记录，不能从引用、定时任务或协作任务推断授权。
+      if (isOwner && msg.chatType === 'group' && msg.messageId) {
+        ctx.directAttachmentRequest = text;
+      }
 
       const quotedId =
         msg.replyToMessageId ||
         (msg.rootId && msg.rootId !== msg.messageId ? msg.rootId : undefined);
-      if (quotedId && typeof channel.fetchMessage === 'function') {
+      if (quotedId && channel) {
         try {
-          const quoted = await channel.fetchMessage(quotedId);
-          const quotedText = String(quoted?.content ?? '').trim();
-          if (quotedText) {
-            const maxLen = 8000;
-            ctx.quotedMessage = {
-              sender: quoted.senderName || (quoted.senderIsBot ? '机器人' : '用户'),
-              content: quotedText.length > maxLen ? `${quotedText.slice(0, maxLen)}…` : quotedText,
-            };
-          }
+          const quoted = await fetchQuotedMessage({ channel, messageId: quotedId });
+          if (quoted) ctx.quotedMessage = quoted;
         } catch (err) {
           log.debug('读取被回复消息失败', { messageId: quotedId, error: errorMessage(err) });
         }
@@ -890,12 +950,18 @@ export function createBridge({
     const resumeSession =
       saved.sessionId && (saved.agentType || 'dsh') === runtime.type ? saved.sessionId : undefined;
     const agentCwd = ctx.guest && runtime.guestCwd ? runtime.guestCwd : cwd;
-    const scopeModel = ctx.isOwner && typeof saved.model === 'string' && saved.model ? saved.model : undefined;
-    const runModel = scopeModel || getGroupModel(store, ctx.chatId) || getGlobalModel(store);
+    const modelState = resolveModelState(store, {
+      scope: ctx.scope,
+      chatId: ctx.chatId,
+      isGroup: ctx.msg?.chatType === 'group',
+      runtimeDefault: runtimeDefaultModel(),
+      includeSession: ctx.isOwner,
+    });
+    const runModel = modelState.model;
     const stopId = randomBytes(8).toString('hex');
     const state = createRunState({
       cwd,
-      model: runModel || runtime.model || runtime.modelLabel,
+      model: runModel,
       guest: ctx.guest,
       peer: Boolean(ctx.peer),
       pricing,
@@ -944,6 +1010,8 @@ export function createBridge({
       relayAsk: null,
       listPeers: null,
       linear: ctx.linear ?? null,
+      startedAt: state.startedAt,
+      directAttachmentRequest: ctx.directAttachmentRequest,
       requestText: (ctx.taskText ?? ctx.msg.content ?? '').trim().slice(0, 20000),
       roundAllowed: new Set(),
       updateCard: null,

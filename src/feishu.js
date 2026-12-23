@@ -717,6 +717,12 @@ export async function fetchDocContent({
   return { ok: true, content: truncate(result.content, maxChars) };
 }
 
+function messageContent(item) {
+  return typeof item?.content === 'string'
+    ? item.content
+    : item?.content?.text ?? item?.body?.content ?? item?.summary ?? '';
+}
+
 function formatSearchResult(data) {
   const items =
     (Array.isArray(data?.items) && data.items) ||
@@ -730,15 +736,53 @@ function formatSearchResult(data) {
     const sender = item.sender?.name || item.sender_name || item.sender?.id || '';
     const chat = item.chat_name || item.chat?.name || item.chat_id || '';
     const time = item.create_time || item.createTime || '';
-    const content =
-      typeof item.content === 'string'
-        ? item.content
-        : item.content?.text ?? item.body?.content ?? item.summary ?? '';
+    const messageId = item.message_id || item.messageId || '';
+    const content = messageContent(item);
     lines.push(
-      `- [${chat}] ${sender}${time ? ` (${time})` : ''}: ${truncate(String(content).replace(/\s+/g, ' '), 400)}`,
+      `- [${chat}] ${sender}${time ? ` (${time})` : ''}${messageId ? ` [message_id=${messageId}]` : ''}: ${truncate(String(content).replace(/\s+/g, ' '), 400)}`,
     );
   }
   return lines.join('\n');
+}
+
+function formatMessageBlock(item, indent = '') {
+  const sender = item.sender?.name || item.sender_name || item.sender?.id || '未知发送人';
+  const chat = item.chat_name || item.chat?.name || item.chat_id || '';
+  const time = item.create_time || item.createTime || '';
+  const messageId = item.message_id || item.messageId || '';
+  const content = String(messageContent(item)).trim();
+  const meta = [chat && `群聊：${chat}`, time && `时间：${time}`, messageId && `message_id：${messageId}`]
+    .filter(Boolean)
+    .join(' · ');
+  const lines = [`${indent}【${sender}】${meta ? `\n${indent}${meta}` : ''}`];
+  for (const line of (content || '（无文本内容）').split('\n')) {
+    lines.push(`${indent}${line}`);
+  }
+  const replies = Array.isArray(item.thread_replies) ? item.thread_replies : [];
+  if (replies.length > 0) {
+    lines.push(`${indent}话题回复：`);
+    for (const reply of replies) {
+      if (reply && typeof reply === 'object') lines.push(formatMessageBlock(reply, `${indent}  `));
+    }
+  }
+  if (item.thread_has_more) lines.push(`${indent}（话题回复未全部列出）`);
+  if (item.thread_replies_error) lines.push(`${indent}（话题回复读取失败，未展开）`);
+  return lines.join('\n');
+}
+
+export function formatMessageDetail(data) {
+  const items =
+    (Array.isArray(data?.messages) && data.messages) ||
+    (Array.isArray(data?.items) && data.items) ||
+    (Array.isArray(data?.data?.items) && data.data.items) ||
+    null;
+  if (!items || items.length === 0) return null;
+  const blocks = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    blocks.push(formatMessageBlock(item));
+  }
+  return blocks.join('\n\n---\n\n');
 }
 
 /** 以本人 user 身份搜索飞书消息。 */
@@ -763,6 +807,30 @@ export async function searchFeishuMessages({ cliPath, query, limit = 10, log }) 
   }
   const data = res.json?.data ?? res.json;
   const pretty = formatSearchResult(data);
+  const content = pretty || truncate(JSON.stringify(data ?? res.stdout, null, 2), MESSAGE_CONTENT_LIMIT);
+  return { ok: true, content: truncate(content, MESSAGE_CONTENT_LIMIT) };
+}
+
+/** 按 message_id 读取完整消息正文（含展开的卡片文本、话题回复等）。 */
+export async function readFeishuMessage({ cliPath, messageId, log }) {
+  const id = String(messageId ?? '').trim();
+  if (!id) return { ok: false, error: 'message_id 不能为空' };
+  const res = await runLarkCli(cliPath, [
+    'im',
+    '+messages-mget',
+    '--message-ids',
+    id,
+    '--as',
+    'user',
+    '--json',
+  ]);
+  const err = larkError(res);
+  if (err) {
+    log?.warn('读取飞书消息失败', { error: err, messageId: id });
+    return { ok: false, error: err };
+  }
+  const data = res.json?.data ?? res.json;
+  const pretty = formatMessageDetail(data);
   const content = pretty || truncate(JSON.stringify(data ?? res.stdout, null, 2), MESSAGE_CONTENT_LIMIT);
   return { ok: true, content: truncate(content, MESSAGE_CONTENT_LIMIT) };
 }

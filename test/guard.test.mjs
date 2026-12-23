@@ -84,7 +84,10 @@ if (args[0] === 'docs' && args[1] === '+fetch') {
   out({ ok: true, data: { document: { content: '# 测试文档 ' + (flag('--doc') || '') } } });
 }
 if (args[0] === 'im' && args[1] === '+messages-search') {
-  out({ ok: true, data: { items: [{ chat_name: '产品群', sender: { name: '张三' }, create_time: '123', content: 'hello search' }] } });
+  out({ ok: true, data: { items: [{ message_id: 'om_search_1', chat_name: '产品群', sender: { name: '张三' }, create_time: '123', content: 'hello search' }] } });
+}
+if (args[0] === 'im' && args[1] === '+messages-mget') {
+  out({ ok: true, data: { messages: [{ message_id: flag('--message-ids'), chat_name: '产品群', sender: { name: '张三' }, create_time: '123', content: '完整正文', thread_replies: [{ message_id: 'om_reply', sender: { name: '李四' }, content: '话题结论' }] }] } });
 }
 out({ ok: false, error: { message: 'fake lark-cli unsupported: ' + args.join(' ') } });
 `,
@@ -515,7 +518,86 @@ test('guard server：消息搜索出口审计命中敏感时转本人授权，�
     assert.equal(approvals.decide(approvalIdFromCard(msg.input.card), 'once', 'ou_owner').ok, true);
     res = await req;
     assert.ok(res.content.includes('hello search'));
+    assert.ok(res.content.includes('message_id=om_search_1'));
     assert.ok(res.content.includes('经本人授权返回'));
+  } finally {
+    await guard.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('guard server：按 message_id 读取完整消息，访客同样走出口审计', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-mget-'));
+  const channel = new FakeChannel();
+  const approvals = new ApprovalManager({
+    channel,
+    getOwnerId: () => 'ou_owner',
+    timeoutMs: 1000,
+  });
+  let auditCalls = 0;
+  const guard = await startGuardServer({
+    approvals,
+    config: { larkCli: fakeLarkCli(dir) },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+    outboundAudit: async ({ content }) => {
+      auditCalls += 1;
+      return { decision: 'pass', content: `${content}（审计）`, passContent: content, masked: false, flagged: [], reason: '' };
+    },
+  });
+  try {
+    approvals.registerRun('owner-token', { role: 'owner', guest: {}, roundAllowed: new Set(), onPendingChange: () => {} });
+    // 本人直接读取，不经过审计
+    let res = await post(guard.url, '/feishu/message', { token: 'owner-token', messageId: 'om_search_1' });
+    assert.equal(res.ok, true);
+    assert.ok(res.content.includes('完整正文'));
+    assert.ok(res.content.includes('话题结论'));
+    assert.ok(res.content.includes('om_search_1'));
+    assert.equal(auditCalls, 0);
+
+    // 访客需要审计
+    approvals.registerRun('guest-token', guestRun());
+    res = await post(guard.url, '/feishu/message', { token: 'guest-token', message_id: 'om_search_1' });
+    assert.equal(res.ok, true);
+    assert.ok(res.content.includes('完整正文'));
+    assert.ok(res.content.includes('（审计）'));
+    assert.equal(auditCalls, 1);
+
+    // 缺少 messageId
+    res = await post(guard.url, '/feishu/message', { token: 'owner-token' });
+    assert.equal(res.ok, false);
+    assert.match(res.error, /message/);
+  } finally {
+    await guard.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('guard server：出口审计异常时走本人授权，拒绝不返回原始消息', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-audit-err-'));
+  const channel = new FakeChannel();
+  const approvals = new ApprovalManager({
+    channel,
+    getOwnerId: () => 'ou_owner',
+    timeoutMs: 1000,
+  });
+  const guard = await startGuardServer({
+    approvals,
+    config: { larkCli: fakeLarkCli(dir) },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+    outboundAudit: async () => {
+      throw new Error('audit boom');
+    },
+  });
+  try {
+    approvals.registerRun('guest-token', guestRun());
+    const req = post(guard.url, '/feishu/messages', { token: 'guest-token', query: 'meta' });
+    const msg = await channel.nextSend();
+    assert.ok(msg.input.card.body.elements[0].content.includes('出口审计异常'));
+    assert.equal(approvals.decide(approvalIdFromCard(msg.input.card), 'deny', 'ou_owner').ok, true);
+    const res = await req;
+    assert.equal(res.ok, true);
+    assert.ok(res.content.includes('已过滤'));
+    assert.ok(!res.content.includes('hello search'));
   } finally {
     await guard.close();
     rmSync(dir, { recursive: true, force: true });

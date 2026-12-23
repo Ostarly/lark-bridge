@@ -146,3 +146,41 @@ test('Claude profile：guest 使用干净配置/hook，owner 保留用户配置'
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Claude runTask：model=default 不显式传 --model', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-agent-default-'));
+  try {
+    const configDir = join(dir, 'empty-claude');
+    mkdirSync(configDir);
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({}));
+    const executable = makeScript(dir, 'fake-claude', `
+      const fs = require('node:fs');
+      process.stdin.resume();
+      process.stdin.on('end', () => {
+        fs.writeFileSync(process.env.CAPTURE_FILE, JSON.stringify({ argv: process.argv.slice(2) }));
+        process.stdout.write(JSON.stringify({ type: 'result', is_error: false, session_id: 's', result: 'OK', usage: {} }) + '\\n');
+      });
+    `);
+    const stateDir = join(dir, 'state');
+    const agent = prepareClaudeAgent({
+      config: { agent: 'claude', claude: { executable, configDir } },
+      stateDir,
+    });
+    assert.equal(agent.model, 'default');
+    const capture = join(dir, 'capture.json');
+    const run = agent.runTask({
+      task: 'hello',
+      cwd: dir,
+      role: 'owner',
+      model: 'default',
+      runEnv: { CAPTURE_FILE: capture },
+      onEvent: () => {},
+      log: { warn() {}, error() {}, debug() {} },
+    });
+    await run.done;
+    const { argv } = JSON.parse(readFileSync(capture, 'utf8'));
+    assert.equal(argv.includes('--model'), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

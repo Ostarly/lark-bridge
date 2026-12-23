@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createBridge } from '../src/bridge.js';
 import { ApprovalManager } from '../src/approvals.js';
 import { startGuardServer } from '../src/guard-server.js';
 
@@ -147,7 +148,104 @@ test('guard /attachment：本人可发图片/文件与说明，访客被拒，�
   }
 });
 
-test('guard /attachment：本人在群聊发文件需先授权，本轮允许后不再弹卡', async () => {
+test('本人群聊明确要求打包发回：只免一次，只发到原话题', { timeout: 5000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-att-owner-'));
+  const file = join(dir, 'metadata-pack-review-20261223.zip');
+  const channel = new FakeChannel();
+  const handlers = {};
+  channel.on = (h) => Object.assign(handlers, h);
+  channel.getChatInfo = async () => ({ name: '测试群' });
+  channel.stream = async (_, input) => input.card.producer({ messageId: 'card', async update() {} });
+  const approvals = new ApprovalManager({ channel, getOwnerId: () => 'owner', timeoutMs: 1500 });
+  const config = { ownerOpenId: 'owner', workspace: dir, notify: { groupOnFinish: 'off' } };
+  const guard = await startGuardServer({ approvals, channel, config });
+  let pending;
+  const bridge = createBridge({
+    config, approvals, channel, guardUrl: guard.url,
+    store: { get() {}, patch() {} },
+    agent: {
+      type: 'claude', label: 'mock', modelLabel: 'default',
+      runTask({ guard: run }) {
+        writeFileSync(file, 'zip');
+        const send = () => post(run.url, '/attachment', { token: run.token, files: [file] });
+        pending = Promise.all([send(), send()]);
+        return { done: pending.then(() => ({ code: 0 })) };
+      },
+    },
+  });
+  t.after(async () => {
+    await bridge.shutdown();
+    await guard.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await bridge.init();
+  await handlers.message({
+    senderId: 'owner', chatType: 'group', chatId: 'oc_group', messageId: 'om_request',
+    content: '最新的 skill 打包发给我', resources: [],
+  });
+  const first = await channel.nextSend();
+  assert.equal(first.input.file?.source, file);
+  assert.equal(first.to, 'oc_group');
+  assert.deepEqual(first.opts, { replyTo: 'om_request', replyInThread: true });
+  const approval = await channel.nextSend();
+  assert.equal(approvals.decide(approvalIdFromCard(approval.input.card), 'deny', 'owner').ok, true);
+  assert.deepEqual((await pending).map((r) => r.ok).sort(), [false, true]);
+});
+
+test('guard /attachment：不明确、非本人直接发起或附件不符时保留群内确认', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-att-confirm-'));
+  const file = join(dir, 'report.zip');
+  writeFileSync(file, 'zip');
+  const channel = new FakeChannel();
+  const approvals = new ApprovalManager({ channel, getOwnerId: () => 'owner' });
+  const guard = await startGuardServer({ approvals, channel, config: {} });
+  t.after(async () => {
+    await guard.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const text = '把 report.zip 发给我';
+  const owner = {
+    role: 'owner', chatType: 'group', chatId: 'oc_group', cwd: dir,
+    sendOpts: { replyTo: 'om_request', replyInThread: true }, directAttachmentRequest: text,
+    startedAt: Date.now() + 1000, guest: {}, roundAllowed: new Set(),
+  };
+  approvals.registerRun('named', { ...owner });
+  const named = await post(guard.url, '/attachment', { token: 'named', files: [file] });
+  assert.equal(named.ok, true);
+  assert.equal((await channel.nextSend()).input.file.source, file);
+  for (const [i, overrides] of [
+    { directAttachmentRequest: '最新的 skill 打包发给我' },
+    { directAttachmentRequest: '先不要把 report.zip 发给我' },
+    { directAttachmentRequest: '解释一下「把 report.zip 发给我」' },
+    { directAttachmentRequest: '把 report.zip 发给我同事' },
+    { directAttachmentRequest: '把 report.zip 私聊发给我' },
+    { directAttachmentRequest: '把 report.zip 发到别的群' },
+    { directAttachmentRequest: '把 other.zip 发给我' },
+    { directAttachmentRequest: '截图发给我' },
+    { directAttachmentRequest: undefined, requestText: text },
+    { sendOpts: {} }, { roundDenied: true }, { role: 'guest' },
+  ].entries()) {
+    const token = `task-${i}`;
+    approvals.registerRun(token, { ...owner, ...overrides });
+    const req = post(guard.url, '/attachment', { token, files: [file], caption: text });
+    if (!overrides.role && !overrides.roundDenied) {
+      const msg = await channel.nextSend();
+      assert.ok(msg.input.card, JSON.stringify(overrides));
+      approvals.decide(approvalIdFromCard(msg.input.card), 'deny', 'owner');
+    }
+    assert.equal((await req).ok, false);
+  }
+  approvals.registerRun('batch', { ...owner });
+  const extra = join(dir, 'extra.zip');
+  writeFileSync(extra, 'zip');
+  const batch = post(guard.url, '/attachment', { token: 'batch', files: [file, extra] });
+  const card = (await channel.nextSend()).input.card;
+  approvals.decide(approvalIdFromCard(card), 'deny', 'owner');
+  assert.equal((await batch).ok, false);
+  assert.ok(channel.sent.slice(1).every((m) => m.input.card));
+});
+
+test('guard /attachment：本人未明确要求群发时需授权，本轮允许后不再弹卡', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lb-att-'));
   const channel = new FakeChannel();
   const approvals = new ApprovalManager({

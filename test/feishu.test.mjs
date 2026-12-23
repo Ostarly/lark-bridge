@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { writeFileSync } from 'node:fs';
-import { fetchDocContent, parseFeishuDocUrl } from '../src/feishu.js';
+import { fetchDocContent, formatMessageDetail, parseFeishuDocUrl } from '../src/feishu.js';
 
 const ok = (data) => ({ code: 0, stdout: '', stderr: '', json: { ok: true, data } });
 
@@ -211,4 +211,35 @@ test('多维表格、演示文稿、思维笔记、妙记和云盘文件按类�
   });
   assert.equal(file.ok, true);
   assert.equal(file.content, '文件文本内容');
+});
+
+test('formatMessageDetail 展示话题回复及未展开标记', () => {
+  const text = formatMessageDetail({
+    messages: [
+      {
+        message_id: 'om_root',
+        sender: { name: '张三' },
+        content: '初步方案',
+        thread_replies: [
+          { message_id: 'om_reply', sender: { name: '李四' }, content: '最终决定' },
+        ],
+        thread_has_more: true,
+      },
+      { message_id: 'om_err', sender: { name: '王五' }, content: '一条消息', thread_replies_error: true },
+    ],
+  });
+  assert.ok(text.includes('初步方案'));
+  assert.ok(text.includes('话题回复：'));
+  assert.ok(text.includes('【李四】'));
+  assert.ok(text.includes('最终决定'));
+  assert.ok(text.includes('话题回复未全部列出'));
+  assert.ok(text.includes('话题回复读取失败'));
+});
+
+test('话题尚有回复但本页为空或未附带回复时保留未展开提示', () => {
+  for (const replies of [[], undefined]) {
+    const text = formatMessageDetail({ messages: [{ content: '方案', thread_replies: replies, thread_has_more: true }] });
+    assert.match(text, /话题回复未全部列出/);
+    assert.doesNotMatch(text, /话题回复：/);
+  }
 });

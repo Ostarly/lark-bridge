@@ -8,13 +8,14 @@ import {
   parseFeishuDocUrl,
   resolveLarkCliPath,
   searchFeishuMessages,
+  readFeishuMessage,
 } from './feishu.js';
 import { normalizeUpdateInput, updateFeishuDoc } from './feishu-doc-write.js';
 import { evaluateGuestReadRisk } from './guest-risk.js';
 import { errorMessage, log as defaultLog } from './log.js';
 import { formatBytes } from './media.js';
 import { listRecentNotices } from './notices.js';
-import { auditSearchResults } from './outbound-audit.js';
+import { auditSearchResults, maskSensitiveText } from './outbound-audit.js';
 
 const GUEST_AUTO_ALLOW = new Set([
   'web_search',
@@ -64,6 +65,26 @@ function expandPath(input, base) {
   if (p === '~') p = homedir();
   else if (p.startsWith('~/')) p = join(homedir(), p.slice(2));
   return resolve(base, p);
+}
+
+/** 只认短的直接发送指令；不从长任务、转述或工具的 caption 中提取授权。 */
+function requestedAttachment(run, item) {
+  const request = run.directAttachmentRequest;
+  if (!request || request.length > 160 || /[\r\n]/.test(request)) return false;
+  const text = request.trim().replace(/[。！!]$/, '').trim().replace(/^(?:麻烦|请)?(?:帮我)?\s*(?:把|将)?\s*/, '');
+  const name = basename(item.fullPath);
+  const send = '(?:发送?|传)(?:给我|到这里|到本群|到当前话题|回来|过来)';
+  const match = text.match(new RegExp(`^(.+?)\\s*${send}(?:一份|一下)?$`))
+    || text.match(new RegExp(`^${send}\\s*(?:一份|一张)?(.+)$`));
+  if (!match) return false;
+  const target = match[1].trim();
+  if (target === name || target === item.fullPath) return true;
+  if (!Number.isFinite(run.startedAt) || !(item.createdAt >= run.startedAt)) return false;
+  if (/^(?:最新的?\s*)?(?:skill|技能|项目|代码|原型|文件)?\s*打包(?:成\s*zip)?$/i.test(target)) {
+    return item.kind === 'file' && /\.(?:zip|tar\.gz|tgz|7z)$/i.test(name);
+  }
+  if (/^(?:截图|图片|这张图|图表)$/.test(target)) return /\.(?:png|jpe?g|webp|gif)$/i.test(name);
+  return /^(?:这个|这份|该)?(?:文件|附件)$/.test(target) && item.kind === 'file';
 }
 
 function isOwnAttachmentRead(tool, input, run) {
@@ -146,6 +167,73 @@ export async function startGuardServer({
 }) {
   const cliPath = resolveLarkCliPath(config);
 
+  async function auditAndSendGuestMessages({ res, run, token, content, query, title }) {
+    if (run.role !== 'guest') {
+      sendJson(res, 200, { ok: true, content });
+      return;
+    }
+    let audit;
+    try {
+      audit = await outboundAudit({
+        content,
+        requestText: run.requestText,
+        query,
+        log,
+      });
+    } catch (err) {
+      const masked = maskSensitiveText(content);
+      audit = {
+        decision: 'ask',
+        content: masked.text,
+        passContent: '',
+        masked: masked.count > 0,
+        flagged: [],
+        reason: `出口审计异常：${errorMessage(err)}`,
+      };
+    }
+    if (audit.decision === 'ask' && !run.roundAllowed?.has('messages')) {
+      const flaggedSummary =
+        Array.isArray(audit.flagged) && audit.flagged.length > 0
+          ? `命中 ${audit.flagged.length} 条：${audit.flagged
+              .map((item) => `#${item.index + 1} ${item.reason}`)
+              .join('；')}`
+          : '';
+      const detail = truncate(
+        [`关键词：${query}`, audit.reason || '', flaggedSummary].filter(Boolean).join('；'),
+        500,
+      );
+      const decision = await approvals.request({
+        token,
+        kind: 'messages',
+        title,
+        detail,
+      });
+      if (decision === 'deny') {
+        log.info('访客敏感消息访问被拒绝', {
+          scope: run.scope,
+          flagged: audit.flagged?.length ?? 0,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          content: audit.passContent || '（已过滤：消息涉及未授权的敏感信息）',
+        });
+        return;
+      }
+    }
+    let out = typeof audit.content === 'string' ? audit.content : content;
+    const notes = [];
+    if (audit.masked) notes.push('部分敏感信息已脱敏');
+    if (audit.decision === 'ask') notes.push('经本人授权返回');
+    if (notes.length > 0) out = `${out}\n\n（${notes.join('；')}）`;
+    log.info('访客消息出口审计', {
+      scope: run.scope,
+      decision: audit.decision,
+      masked: Boolean(audit.masked),
+      flagged: audit.flagged?.length ?? 0,
+    });
+    sendJson(res, 200, { ok: true, content: out });
+  }
+
   const server = createServer(async (req, res) => {
     try {
       if (req.method !== 'POST') {
@@ -206,12 +294,21 @@ export async function startGuardServer({
               errors.push(`${basename(fullPath)} 超过大小限制（${formatBytes(maxBytes)}）`);
               continue;
             }
-            prepared.push({ ...item, fullPath, size: stat.size });
+            prepared.push({ ...item, fullPath, createdAt: stat.birthtimeMs });
           } catch {
             errors.push(`文件不存在或无法读取：${item.input}`);
           }
         }
-        if (run.chatType === 'group' && prepared.length > 0 && !run.roundAllowed?.has('attachment')) {
+        const groupDelivery = run.chatType === 'group' && prepared.length > 0;
+        if (groupDelivery && run.roundDenied) {
+          sendJson(res, 200, { ok: false, error: '本人已拒绝本轮发送' });
+          return;
+        }
+        if (groupDelivery && run.sendOpts?.replyInThread && run.sendOpts.replyTo &&
+            items.length === 1 && requestedAttachment(run, prepared[0])) {
+          // 在首次 await 前消费；不能把一次明确请求扩大为整轮放行。
+          run.directAttachmentRequest = undefined;
+        } else if (groupDelivery && !run.roundAllowed?.has('attachment')) {
           const names = prepared.map((item) => basename(item.fullPath)).join('、');
           const imageCount = prepared.filter((item) => item.kind === 'image').length;
           const fileCount = prepared.filter((item) => item.kind === 'file').length;
@@ -473,7 +570,16 @@ export async function startGuardServer({
           log,
         });
         if (!result.ok) {
-          sendJson(res, 200, { ok: false, error: result.error, notFound: result.notFound });
+          sendJson(res, 200, {
+            ok: false,
+            status: result.status || 'failed',
+            error: result.error,
+            docToken: result.docToken,
+            titleUpdated: Boolean(result.titleUpdated),
+            updatedBlocks: result.updatedBlocks || [],
+            notFound: result.notFound || [],
+            errors: result.errors || [],
+          });
           return;
         }
         log.info('修改飞书文档', {
@@ -501,69 +607,36 @@ export async function startGuardServer({
           sendJson(res, 200, { ok: false, error: `搜索飞书消息失败：${result.error}` });
           return;
         }
-        if (run.role !== 'guest') {
-          sendJson(res, 200, { ok: true, content: result.content });
+        await auditAndSendGuestMessages({
+          res,
+          run,
+          token: body.token,
+          content: result.content,
+          query,
+          title: '搜索本人飞书消息（含敏感内容）',
+        });
+        return;
+      }
+
+      if (pathname === '/feishu/message') {
+        const messageId = String(body.messageId ?? body.message_id ?? '').trim();
+        if (!messageId) {
+          sendJson(res, 200, { ok: false, error: 'messageId 不能为空' });
           return;
         }
-        let audit;
-        try {
-          audit = await outboundAudit({
-            content: result.content,
-            requestText: run.requestText,
-            query,
-            log,
-          });
-        } catch (err) {
-          audit = {
-            decision: 'ask',
-            content: result.content,
-            passContent: '',
-            masked: false,
-            flagged: [],
-            reason: `出口审计异常：${errorMessage(err)}`,
-          };
+        const result = await readFeishuMessage({ cliPath, messageId, log });
+        if (!result.ok) {
+          sendJson(res, 200, { ok: false, error: `读取飞书消息失败：${result.error}` });
+          return;
         }
-        if (audit.decision === 'ask' && !run.roundAllowed?.has('messages')) {
-          const flaggedSummary =
-            Array.isArray(audit.flagged) && audit.flagged.length > 0
-              ? `命中 ${audit.flagged.length} 条：${audit.flagged
-                  .map((item) => `#${item.index + 1} ${item.reason}`)
-                  .join('；')}`
-              : '';
-          const detail = truncate(
-            [`关键词：${query}`, audit.reason || '', flaggedSummary].filter(Boolean).join('；'),
-            500,
-          );
-          const decision = await approvals.request({
-            token: body.token,
-            kind: 'messages',
-            title: '搜索本人飞书消息（含敏感内容）',
-            detail,
-          });
-          if (decision === 'deny') {
-            log.info('访客敏感消息检索被拒绝', {
-              scope: run.scope,
-              flagged: audit.flagged?.length ?? 0,
-            });
-            sendJson(res, 200, {
-              ok: true,
-              content: audit.passContent || '（已过滤：搜索结果涉及未授权的敏感信息）',
-            });
-            return;
-          }
-        }
-        let content = audit.content || result.content;
-        const notes = [];
-        if (audit.masked) notes.push('部分敏感信息已脱敏');
-        if (audit.decision === 'ask') notes.push('经本人授权返回');
-        if (notes.length > 0) content = `${content}\n\n（${notes.join('；')}）`;
-        log.info('访客消息搜索出口审计', {
-          scope: run.scope,
-          decision: audit.decision,
-          masked: Boolean(audit.masked),
-          flagged: audit.flagged?.length ?? 0,
+        await auditAndSendGuestMessages({
+          res,
+          run,
+          token: body.token,
+          content: result.content,
+          query: messageId,
+          title: '读取本人飞书消息（含敏感内容）',
         });
-        sendJson(res, 200, { ok: true, content });
         return;
       }
 

@@ -80,7 +80,7 @@ test('全局默认模型：设为全局后新会话与访客继承，单会话�
   });
   assert.equal(scoped.toast.type, 'success');
   assert.equal(saved.oc_new.model, 'gateway/a');
-  assert.ok(JSON.stringify(scoped.card.data).includes('设为全局默认'));
+  assert.ok(JSON.stringify(scoped.card.data).includes('模型已切换'));
 
   handlers.message({
     messageId: 'om-2',
@@ -216,11 +216,16 @@ test('本群默认模型：覆盖全局默认，新话题与访客继承，单�
     chatId: 'oc_group_a',
     operator: { openId: 'owner' },
     action: {
-      value: { cmd: 'lark_dsh_model', model: 'gateway/b', scope: 'oc_group_a:om_root' },
+      value: {
+        cmd: 'lark_dsh_model',
+        target: 'session',
+        model: 'gateway/b',
+        scope: 'oc_group_a:om_root',
+      },
     },
   });
   assert.equal(scoped.toast.type, 'success');
-  assert.ok(JSON.stringify(scoped.card.data).includes('设为本群默认'));
+  assert.ok(JSON.stringify(scoped.card.data).includes('模型已切换'));
 
   handlers.message({
     messageId: 'om_g4',
@@ -234,4 +239,151 @@ test('本群默认模型：覆盖全局默认，新话题与访客继承，单�
   });
   await waitFor(() => requests.length === 4);
   assert.equal(requests[3], 'gateway/b');
+});
+
+
+test('模型设置：先选范围再选模型，设默认不隐式覆盖会话，且可恢复跟随默认', async (t) => {
+  const handlers = {};
+  const saved = {};
+  const requests = [];
+  const cards = [];
+  const channel = {
+    on(h) {
+      Object.assign(handlers, h);
+    },
+    async send(_chatId, payload) {
+      if (payload.card) cards.push(payload.card);
+      return { messageId: 'card' };
+    },
+    async updateCard() {},
+    async getChatInfo() {
+      return { name: '测试群' };
+    },
+    async stream(_, input) {
+      await input.card.producer({ messageId: 'm', async update() {} });
+    },
+  };
+  const bridge = createBridge({
+    channel,
+    config: { ownerOpenId: 'owner', workspace: tmpdir(), guest: { openAllGroups: true } },
+    approvals: { registerRun() {}, finishRun() {} },
+    access: { isGroupEnabled: () => true },
+    store: {
+      get: (key) => saved[key],
+      patch: (key, patch) => {
+        saved[key] = { ...saved[key], ...patch };
+      },
+    },
+    agent: {
+      type: 'claude',
+      label: 'local',
+      supportsModelSwitch: true,
+      modelLabel: 'gateway/a',
+      listModels: () => ['gateway/a', 'gateway/b', 'gateway/c'].map((model) => ({ model })),
+      runTask({ model }) {
+        requests.push(model);
+        return { done: Promise.resolve({ code: 0 }) };
+      },
+    },
+  });
+  await bridge.init();
+  t.after(() => bridge.shutdown());
+  const click = (value, chatId = 'oc_group') =>
+    handlers.cardAction({
+      chatId,
+      messageId: 'card',
+      operator: { openId: 'owner' },
+      action: { value },
+    });
+  const sendTopic = async (messageId, content, rootId = messageId) => {
+    const before = requests.length;
+    handlers.message({
+      chatType: 'group',
+      chatId: 'oc_group',
+      messageId,
+      rootId,
+      senderId: 'owner',
+      senderName: '本人',
+      content,
+      resources: [],
+    });
+    await waitFor(() => requests.length > before);
+  };
+
+  // 菜单卡片先展示设置范围
+  handlers.message({
+    chatType: 'group',
+    chatId: 'oc_group',
+    messageId: 'om_menu',
+    senderId: 'owner',
+    senderName: '本人',
+    content: '/model',
+    resources: [],
+  });
+  await waitFor(() => cards.length === 1);
+  const menuJson = JSON.stringify(cards[0]);
+  assert.ok(menuJson.includes('选择当前会话模型'));
+  assert.ok(menuJson.includes('设置本群默认'));
+  assert.ok(menuJson.includes('设置全局默认'));
+
+  // 选择本群默认 -> 选择模型 -> 只写本群默认，不写当前话题覆盖
+  const pick = await click({ cmd: 'lark_dsh_model_pick', target: 'group', scope: 'oc_group:om_menu' });
+  assert.equal(pick.toast.type, 'info');
+  assert.ok(JSON.stringify(pick.card.data).includes('gateway/b'));
+  const setGroup = await click({
+    cmd: 'lark_dsh_model',
+    target: 'group',
+    model: 'gateway/b',
+    scope: 'oc_group:om_menu',
+  });
+  assert.equal(setGroup.toast.type, 'success');
+  assert.equal(saved['__group__:oc_group'].model, 'gateway/b');
+  assert.equal(saved['oc_group:om_menu'], undefined);
+
+  // 话题 A 未覆盖时跟随本群默认
+  requests.length = 0;
+  await sendTopic('om_a', 'topic a');
+  assert.equal(requests[0], 'gateway/b');
+
+  // 这个话题单独选 gateway/c
+  await click({
+    cmd: 'lark_dsh_model',
+    target: 'session',
+    model: 'gateway/c',
+    scope: 'oc_group:om_a',
+  });
+  assert.equal(saved['oc_group:om_a'].model, 'gateway/c');
+
+  // 本群默认改成 gateway/a：已单独覆盖的话题 A 保持 c，新话题跟随 a
+  await click({
+    cmd: 'lark_dsh_model',
+    target: 'group',
+    model: 'gateway/a',
+    scope: 'oc_group:om_menu',
+  });
+  requests.length = 0;
+  await sendTopic('om_a', 'same topic', 'om_a');
+  await sendTopic('om_b', 'new topic');
+  assert.deepEqual(requests, ['gateway/c', 'gateway/a']);
+
+  // 恢复话题会话跟随默认
+  const resetSession = await click({
+    cmd: 'lark_dsh_model_reset',
+    target: 'session',
+    scope: 'oc_group:om_a',
+  });
+  assert.equal(resetSession.toast.type, 'success');
+  assert.equal(saved['oc_group:om_a'].model, null);
+  requests.length = 0;
+  await sendTopic('om_a', 'after reset', 'om_a');
+  assert.equal(requests[0], 'gateway/a');
+
+  // 恢复本群默认跟随全局
+  const resetGroup = await click({
+    cmd: 'lark_dsh_model_reset',
+    target: 'group',
+    scope: 'oc_group:om_menu',
+  });
+  assert.equal(resetGroup.toast.type, 'success');
+  assert.equal(saved['__group__:oc_group'].model, null);
 });

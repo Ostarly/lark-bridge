@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { startGuardServer } from '../src/guard-server.js';
 
 const HOOK = fileURLToPath(new URL('../bin/lark-bridge-hook', import.meta.url));
 const MCP = fileURLToPath(new URL('../bin/lark-bridge-mcp', import.meta.url));
@@ -184,7 +185,51 @@ function startMcp(env) {
   return { child, client: new McpClient(child) };
 }
 
-test('MCP：guest 只暴露只读工具，read_file/glob/grep 经 guard 授权', async () => {
+test('MCP → Guard：文档标题只写一次，正文失败报部分完成，分页异常零写入', async (t) => {
+  const url = 'https://example.feishu.cn/docx/Doc123';
+  const run = { role: 'guest', requestText: `请修改 ${url}`, chatId: 'oc_local' };
+  const guard = await startGuardServer({
+    config: { appId: 'fixture', appSecret: 'fixture' },
+    approvals: { getRun: (token) => token === 'fixture' ? run : undefined },
+    log: { info() {}, error() {}, warn() {} },
+  });
+  t.after(() => guard.close());
+  const { client } = startMcp({
+    LARK_DSH_GUARD_ROLE: 'guest', LARK_DSH_GUARD_URL: guard.url, LARK_DSH_GUARD_TOKEN: 'fixture',
+  });
+  t.after(() => client.close());
+  const writes = [];
+  const old = { elements: [{ text_run: { content: '旧' } }] };
+  let page = { items: [
+    { block_id: 'Doc123', block_type: 1, page: old },
+    { block_id: 'B1', block_type: 2, text: old },
+  ], has_more: false };
+  t.mock.method(globalThis, 'fetch', async (endpoint, init) => {
+    if (init.method === 'POST') return Response.json({ code: 0, tenant_access_token: 'fixture' });
+    if (init.method === 'GET') return Response.json({ code: 0, data: page });
+    const id = new URL(endpoint).pathname.split('/').at(-1);
+    const content = JSON.parse(init.body).update_text_elements.elements[0].text_run.content;
+    writes.push([id, content]);
+    return Response.json(id === 'B1' ? { code: 1, msg: '正文失败' } : { code: 0, data: {} });
+  });
+  await client.request('initialize', {});
+  client.notify('notifications/initialized', {});
+  const update = async () => {
+    const reply = await client.request('tools/call', {
+      name: 'feishu_update_doc',
+      arguments: { url, title: '指定标题', replacements: [{ old_text: '旧', new_text: '新' }] },
+    });
+    return reply.result.content[0].text;
+  };
+  const summary = await update();
+  assert.deepEqual(writes, [['Doc123', '指定标题'], ['B1', '新']]);
+  assert.match(summary, /标题已更新.*正文失败.*部分完成/);
+  page = { has_more: false };
+  assert.match(await update(), /无法修改文档.*读取文档块失败/);
+  assert.equal(writes.length, 2);
+});
+
+test('MCP：guest 只暴露受控工具，read_file/glob/grep 经 guard 授权', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lb-mcp-test-'));
   const guard = await startGuard();
   try {

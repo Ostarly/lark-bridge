@@ -216,11 +216,16 @@ export function prepareDshHome(dsh) {
   }
 
   // 安装访客权限守卫插件（相对 patch 文件的本地模块，DSH loader 直接加载）。
-  const guardSource = fileURLToPath(new URL('../dsh-plugin/guard.mjs', import.meta.url));
-  const guardDest = join(profileDir, 'lark-dsh-guard.mjs');
-  const guardCode = readFileSync(guardSource, 'utf8');
-  if (!existsSync(guardDest) || readFileSync(guardDest, 'utf8') !== guardCode) {
-    writeFileSync(guardDest, guardCode);
+  for (const [sourceName, destName] of [
+    ['guard.mjs', 'lark-dsh-guard.mjs'],
+    ['lark-dsh-guard-shared.mjs', 'lark-dsh-guard-shared.mjs'],
+  ]) {
+    const source = fileURLToPath(new URL(`../dsh-plugin/${sourceName}`, import.meta.url));
+    const dest = join(profileDir, destName);
+    const code = readFileSync(source, 'utf8');
+    if (!existsSync(dest) || readFileSync(dest, 'utf8') !== code) {
+      writeFileSync(dest, code);
+    }
   }
 
   const patchPath = join(profileDir, 'cordis.patch.yml');

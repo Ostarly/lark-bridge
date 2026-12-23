@@ -235,7 +235,8 @@ export function prepareClaudeAgent({ config, stateDir }) {
       args.push('--permission-mode', 'bypassPermissions');
     }
     args.push('--mcp-config', JSON.stringify(mcpConfig));
-    const activeModel = modelOverride || configuredModel;
+    const requestedModel = modelOverride || configuredModel;
+    const activeModel = requestedModel && requestedModel !== 'default' ? requestedModel : undefined;
     if (activeModel) args.push('--model', activeModel);
     if (sessionId) args.push('--resume', sessionId);
 

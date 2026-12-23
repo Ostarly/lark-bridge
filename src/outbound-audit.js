@@ -44,25 +44,31 @@ export function maskSensitiveText(text) {
   return { text: out, count };
 }
 
+const MAX_AUDIT_CHARS = 30_000;
+
+/** 搜索结果按行拆分；其它内容（如单条完整消息）整体作为一项，保留全部正文不被丢弃。 */
 function parseItems(content) {
-  const lines = String(content ?? '').split('\n');
-  const items = [];
-  const otherLines = [];
-  for (const line of lines) {
-    if (/^-\s*\[/.test(line)) {
-      items.push(line);
-    } else if (line.trim()) {
-      otherLines.push(line);
-    }
+  const raw = String(content ?? '');
+  const lines = raw
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim());
+  if (lines.length > 0 && lines.every((line) => /^-\s*\[/.test(line))) {
+    return { items: lines };
   }
-  if (items.length === 0) {
-    const text = otherLines.join('\n').trim();
-    return text ? { items: [text], otherLines: [] } : { items: [], otherLines: [] };
-  }
-  return { items, otherLines };
+  const text = raw.trim();
+  return { items: text ? [text] : [] };
 }
 
-function readAuditConfig() {
+function readAuditConfig(override) {
+  if (override && typeof override === 'object') {
+    return {
+      base: String(override.base || '').replace(/\/+$/, ''),
+      authToken: override.authToken,
+      apiKey: override.apiKey,
+      model: override.model || 'claude-haiku-4-5-20251001',
+    };
+  }
   let env = {};
   try {
     const settings = JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8'));
@@ -93,12 +99,22 @@ function extractJsonObject(text) {
   }
 }
 
-async function callAuditModel({ requestText, query, items, fetchImpl, timeoutMs = 15_000 }) {
-  const cfg = readAuditConfig();
+async function callAuditModel({
+  requestText,
+  query,
+  items,
+  fetchImpl,
+  config,
+  timeoutMs = 15_000,
+}) {
+  const cfg = readAuditConfig(config);
   if (!cfg.base || (!cfg.authToken && !cfg.apiKey)) {
     return { ok: false, error: '审计模型未配置' };
   }
   const lines = items.map((item, index) => `[${index}] ${item}`).join('\n');
+  if (lines.length > MAX_AUDIT_CHARS) {
+    return { ok: false, error: '待审计内容过长，无法完整审计' };
+  }
   const payload = {
     model: cfg.model,
     max_tokens: 1200,
@@ -113,7 +129,7 @@ async function callAuditModel({ requestText, query, items, fetchImpl, timeoutMs 
           `访客当前任务：${String(requestText ?? '').slice(0, 2000)}`,
           `搜索词：${String(query ?? '').slice(0, 200)}`,
           '待审计结果（每行前缀 [序号]）：',
-          lines.slice(0, 12_000),
+          lines,
           '',
           '输出 JSON：{"items":[{"index":0,"decision":"pass"|"ask","reason":"简短原因"}]}',
           '规则：与任务相关且无敏感信息 → pass；含与任务无关的敏感信息、或你不确定是否适合给访客看 → ask。',
@@ -152,7 +168,7 @@ async function callAuditModel({ requestText, query, items, fetchImpl, timeoutMs 
         });
       }
     }
-    if (byIndex.size !== items.length) {
+    if (byIndex.size !== items.length || items.some((_, index) => !byIndex.has(index))) {
       return { ok: false, error: '审计结果条目不完整' };
     }
     return { ok: true, items: byIndex };
@@ -164,9 +180,9 @@ async function callAuditModel({ requestText, query, items, fetchImpl, timeoutMs 
 }
 
 /**
- * 飞书消息搜索结果的出口审计。
+ * 飞书消息（搜索结果或完整消息）的出口审计。
  * 返回 { decision: 'pass'|'ask', content, passContent, masked, flagged, reason }。
- * 审计失败或不确定时一律 decision='ask'（fail closed）。
+ * 返回的 content 一定是经过脱敏且完整送审的版本；审计失败、内容过长或不确定时一律 decision='ask'（fail closed）。
  */
 export async function auditSearchResults({
   content,
@@ -174,6 +190,7 @@ export async function auditSearchResults({
   query = '',
   log,
   fetchImpl = fetch,
+  auditConfig,
 }) {
   const parsed = parseItems(content);
   if (parsed.items.length === 0) {
@@ -198,6 +215,7 @@ export async function auditSearchResults({
     query,
     items: maskedItems,
     fetchImpl,
+    config: auditConfig,
   });
   if (!audit.ok) {
     log?.warn('消息搜索出口审计失败，转本人授权', { error: audit.error });
