@@ -11,6 +11,7 @@ import { createTaskRunner } from './tasks/runner.js';
 import { createTaskQueueManager } from './tasks/queue.js';
 import { createCardSession } from './card-session.js';
 import { createCommandHandler } from './commands/index.js';
+import { GLOBAL_MODEL_SCOPE, getGlobalModel } from './sessions.js';
 import { buildScope, buildSendOpts, canStopRun, isBotSender } from './routing.js';
 import {
   CARD_TEXT_LIMIT,
@@ -223,19 +224,68 @@ export function createBridge({
     await channel.send(ctx.chatId, { markdown }, ctx.sendOpts);
   }
 
+  function defaultModel() {
+    return getGlobalModel(store) || runtime.model || runtime.modelLabel;
+  }
+
   function modelChoices() {
     const list = typeof runtime.listModels === 'function' ? runtime.listModels() : [];
     const out = list.map((item) => ({ model: item.model, label: item.label || item.model }));
-    const fallback = runtime.model || runtime.modelLabel;
+    const fallback = defaultModel();
     if (fallback && fallback !== 'default' && !out.some((item) => item.model === fallback)) {
-      out.unshift({ model: fallback, label: runtime.modelLabel || fallback });
+      const defaultLabel = runtime.model || runtime.modelLabel;
+      out.unshift({ model: fallback, label: fallback === defaultLabel ? runtime.modelLabel || fallback : fallback });
     }
     return out;
   }
 
+  function buildGlobalModelCard(model) {
+    return {
+      schema: '2.0',
+      header: {
+        template: 'green',
+        icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
+        title: { tag: 'plain_text', content: '✅ 已设为全局默认' },
+      },
+      config: { streaming_mode: false, summary: { content: `全局默认已设为 ${model}` } },
+      body: {
+        elements: [
+          {
+            tag: 'markdown',
+            content: `已把 \`${model}\` 设为全局默认模型。\n新会话、访客会话和未单独设置过模型的会话都会使用它；已单独设置过模型的会话保持原设置。`,
+          },
+        ],
+      },
+    };
+  }
+
   function buildModelCard({ scope, currentModel, settled = false }) {
-    const current = currentModel || runtime.model || runtime.modelLabel;
+    const globalModel = getGlobalModel(store);
+    const fallback = globalModel || runtime.model || runtime.modelLabel;
+    const current = currentModel || fallback;
     if (settled) {
+      const elements = [
+        {
+          tag: 'markdown',
+          content: `已切换到 \`${current}\`，下一条消息生效。\n需要再切换时发送 \`/model\`。`,
+        },
+      ];
+      if (globalModel === current) {
+        elements.push({
+          tag: 'markdown',
+          text_size: 'notation',
+          content: '当前已是全局默认模型。',
+        });
+      } else {
+        elements.push({
+          tag: 'button',
+          text: { tag: 'plain_text', content: '设为全局默认' },
+          type: 'primary',
+          behaviors: [
+            { type: 'callback', value: { cmd: 'lark_dsh_model', model: current, global: true } },
+          ],
+        });
+      }
       return {
         schema: '2.0',
         header: {
@@ -244,20 +294,13 @@ export function createBridge({
           title: { tag: 'plain_text', content: '✅ 模型已切换' },
         },
         config: { streaming_mode: false, summary: { content: `已切换到 ${current}` } },
-        body: {
-          elements: [
-            {
-              tag: 'markdown',
-              content: `已切换到 \`${current}\`，下一条消息生效。\n需要再切换时发送 \`/model\`。`,
-            },
-          ],
-        },
+        body: { elements },
       };
     }
     const elements = [
       {
         tag: 'markdown',
-        content: `**当前模型**：\`${current}\`\n点下面按钮切换，只对当前会话生效。`,
+        content: `**当前会话模型**：\`${current}\`\n**全局默认模型**：\`${fallback}\`\n点下面按钮切换当前会话；切换后可在卡片上把它设为全局默认（对未单独设置过的会话和访客生效）。`,
       },
     ];
     for (const item of modelChoices()) {
@@ -476,12 +519,26 @@ export function createBridge({
               return { toast: { type: 'error', content: '只有本人可以切换模型' } };
             }
             const model = String(value.model || '');
+            const isGlobal = Boolean(value.global);
             const scope = String(value.scope || '');
-            if (scope !== evt.chatId && !scope.startsWith(`${evt.chatId}:`)) {
+            if (!isGlobal && scope !== evt.chatId && !scope.startsWith(`${evt.chatId}:`)) {
               return { toast: { type: 'error', content: '会话不匹配，请重新发 /model' } };
             }
             const choice = modelChoices().find((item) => item.model === model);
             if (!choice) return { toast: { type: 'error', content: '未知模型' } };
+            if (isGlobal) {
+              store.patch(GLOBAL_MODEL_SCOPE, { model });
+              const doneCard = buildGlobalModelCard(model);
+              // 不 await：回调响应必须尽快回给飞书，否则客户端按钮会卡在加载态。
+              void channel.updateCard(evt.messageId, doneCard).catch((err) => {
+                log.warn('更新模型卡片失败', { error: errorMessage(err) });
+              });
+              log.info('切换全局默认模型', { model });
+              return {
+                toast: { type: 'success', content: `已设为全局默认：${choice.label}` },
+                card: { type: 'raw', data: doneCard },
+              };
+            }
             store.patch(scope, { model });
             const doneCard = buildModelCard({ scope, currentModel: model, settled: true });
             // 不 await：回调响应必须尽快回给飞书，否则客户端按钮会卡在加载态。
@@ -726,10 +783,11 @@ export function createBridge({
       saved.sessionId && (saved.agentType || 'dsh') === runtime.type ? saved.sessionId : undefined;
     const agentCwd = ctx.guest && runtime.guestCwd ? runtime.guestCwd : cwd;
     const scopeModel = ctx.isOwner && typeof saved.model === 'string' && saved.model ? saved.model : undefined;
+    const runModel = scopeModel || getGlobalModel(store);
     const stopId = randomBytes(8).toString('hex');
     const state = createRunState({
       cwd,
-      model: scopeModel || runtime.model || runtime.modelLabel,
+      model: runModel || runtime.model || runtime.modelLabel,
       guest: ctx.guest,
       peer: Boolean(ctx.peer),
       pricing,
@@ -741,7 +799,7 @@ export function createBridge({
     if (pricingSnapshot) {
       state.priceForModel = await pricingSnapshot();
       state.pricing = state.priceForModel(state.model);
-    } else if (scopeModel && scopeModel !== (runtime.model || runtime.modelLabel)) {
+    } else if (runModel && runModel !== (runtime.model || runtime.modelLabel)) {
       state.pricing = null;
     }
     state.subtitle = await subtitleFor(ctx);
@@ -849,7 +907,7 @@ export function createBridge({
           log,
           onStarted: (run) => activeRuns?.update(stopId, { pid: run.pid, cmdHint: run.cmdHint }),
           start: (onEvent) => taskRunner.startTask({
-            ctx, cwd, agentCwd, sessionId: resumeSession, role: runCtx.role, model: scopeModel,
+            ctx, cwd, agentCwd, sessionId: resumeSession, role: runCtx.role, model: runModel,
             permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
             approvalPolicy: ctx.isOwner ? undefined : 'never',
             guardUrl, token, profile,

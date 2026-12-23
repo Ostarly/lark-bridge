@@ -1,6 +1,14 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+/** sessions.json 里保存全局默认模型的保留键（不是真实会话 scope）。 */
+export const GLOBAL_MODEL_SCOPE = '__global__';
+
+export function getGlobalModel(store) {
+  const model = store?.get?.(GLOBAL_MODEL_SCOPE)?.model;
+  return typeof model === 'string' && model ? model : undefined;
+}
+
 /**
  * 每个飞书 scope（私聊/群，群话题再按 threadId 隔离）一条记录：
  * { sessionId?, cwd?, updatedAt }
