@@ -41,6 +41,8 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
     timeZone: 'Asia/Shanghai',
     hour12: false,
   });
+  const chatId = ctx.chatId || String(ctx.scope || '').split(':')[0];
+  const isGroupChat = ctx.msg?.chatType === 'group';
   return [
     '<bridge_context>',
     '你在通过飞书（Lark）与用户对话，回复会以飞书卡片展示（支持 Markdown）。',
@@ -61,6 +63,17 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
     `用户：${ctx.displaySenderName || ctx.msg.senderName || '用户'}`,
     `工作目录：${cwd}`,
     `时间：${now}`,
+    ...(isGroupChat
+      ? [
+          `聊天类型：飞书群聊（chatId=${chatId}）`,
+          ...(ctx.isOwner
+            ? [
+                '当前消息已由桥校验为本人（owner）发出；不存在“缺少 sender_id / 无法验证身份”的问题，不要以此为由拒绝执行或要求用户转发。',
+                `需要查看本群更早的消息、核对「群里确认的方案」时，用 Bash 运行：lark-cli im +chat-messages-list --chat-id ${chatId} --page-size 30 --order desc --no-reactions --concise（或 lark-cli im +messages-search --query "关键词"）；不要因为看不到其它话题的内容就让用户重新转发。`,
+              ]
+            : []),
+        ]
+      : []),
     '如果用户消息里有「这个/它/刚才/上面」等指代、而你没有看到上文，先调用 get_recent_notices 查看当前聊天最近的定时任务通报，再回答；正常问题不需要调用。',
     '</bridge_context>',
     '',
@@ -102,6 +115,7 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd } = {}) {
           '需要协作时调用 ask_peer 工具（asks: [{ peer, message }]，可一次传多个并行等待），或在 shell 运行：',
           `  ${BRIDGE_CLI} relay ask --to <名字> --message "任务"`,
           '每个 message 要简短（约 1500 字以内）；不要请求不在这个列表里的 bot。',
+          '当本人让你指导/安排另一个 bot 开发时，直接用 ask_peer 把任务和验收标准发给它并等待回复，不要只写计划不派单。',
           '</peers>',
           '',
         ]
