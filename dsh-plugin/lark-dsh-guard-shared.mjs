@@ -106,7 +106,9 @@ export function toDshParameters(spec) {
       );
     }
     if (out.items) out.items = convert(out.items);
-    delete out.additionalProperties;
+    // DSH 要求每个对象（包括数组项）显式声明是否接受额外字段。
+    if (out.type === 'object') out.additionalProperties = schema.additionalProperties === true;
+    else delete out.additionalProperties;
     return out;
   }
   const params = convert({ ...spec, required: spec.required ?? [] });
