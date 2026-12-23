@@ -23,7 +23,7 @@ test('buildTaskPrompt：附件路径与本人 CLI 工具说明；访客不带 CL
   assert.ok(prompt.includes('<bridge_tools>'));
   assert.ok(prompt.includes('send_attachment'));
   assert.ok(prompt.includes('lark-bridge send'));
-  assert.ok(prompt.includes('lark-bridge-github gh --repo <owner/repo>'));
+  assert.ok(prompt.includes('lark-bridge-git gh --repo <host/owner/repo>'));
   assert.ok(prompt.includes('lark-bridge service restart --profile default'));
   assert.ok(prompt.includes('禁止用 launchctl submit / launchctl kickstart'));
 
@@ -39,7 +39,7 @@ test('buildTaskPrompt：附件路径与本人 CLI 工具说明；访客不带 CL
   assert.ok(gp.includes('访客只读'));
   assert.ok(!gp.includes('<bridge_tools>'));
   assert.ok(!gp.includes('send_attachment'));
-  assert.ok(!gp.includes('lark-bridge-github'));
+  assert.ok(!gp.includes('lark-bridge-git'));
   assert.ok(!gp.includes('service restart'));
 });
 

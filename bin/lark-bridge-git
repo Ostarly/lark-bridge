@@ -1,0 +1,365 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import {
+  apiBase,
+  apiHeaders,
+  defaultStateDir,
+  findBinary,
+  gitOriginRef,
+  loadTokenConfig,
+  normalizeRulePattern,
+  normalizeToken,
+  parseRepoRef,
+  resolveToken,
+  saveTokenConfig,
+  tokenConfigPath,
+} from '../src/git-auth.js';
+
+const TOOL = 'lark-bridge-git';
+
+function usage() {
+  return [
+    `${TOOL} — 按仓库选择 GitHub / GitLab token 的工具`,
+    '',
+    '用法：',
+    `  ${TOOL} set <host/owner/repo|host/group/*|*> [--token-file <path>]  # 不给文件则从 stdin 读取`,
+    `  ${TOOL} list`,
+    `  ${TOOL} remove <pattern>`,
+    `  ${TOOL} resolve [--repo <仓库引用>]`,
+    `  ${TOOL} whoami [--repo <仓库引用>]`,
+    `  ${TOOL} gh [--repo <仓库引用>] -- <gh 参数...>`,
+    `  ${TOOL} glab [--repo <仓库引用>] -- <glab 参数...>`,
+    `  ${TOOL} api [--repo <仓库引用>] -- <METHOD> <API 路径> [JSON 正文]`,
+    `  ${TOOL} run [--repo <仓库引用>] -- <命令> [参数...]`,
+    '',
+    '说明：',
+    '  <仓库引用> 支持 https/ssh 地址、host/group/project，或省略 host 的 owner/repo（默认 github.com）。',
+    `  配置文件：${tokenConfigPath(defaultStateDir())}（600，不入库）；兼容旧 github-tokens.json。`,
+    '  --repo 省略时从当前目录的 git origin 识别；自动注入对应平台的环境变量，不打印 token。',
+  ].join('\n');
+}
+
+function readStdin() {
+  return readFileSync(0, 'utf8');
+}
+
+function parseOptionArgs(argv, { allowPositional = false } = {}) {
+  const options = { repo: undefined, tokenFile: undefined, positional: [] };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--repo') {
+      const value = argv[++i];
+      if (!value) throw new Error('--repo 需要仓库引用');
+      options.repo = value;
+      continue;
+    }
+    if (arg.startsWith('--repo=')) {
+      options.repo = arg.slice('--repo='.length);
+      continue;
+    }
+    if (arg === '--token-file') {
+      const value = argv[++i];
+      if (!value) throw new Error('--token-file 需要路径');
+      options.tokenFile = value;
+      continue;
+    }
+    if (arg.startsWith('--token-file=')) {
+      options.tokenFile = arg.slice('--token-file='.length);
+      continue;
+    }
+    if (arg.startsWith('-')) throw new Error(`未知参数：${arg}`);
+    if (!allowPositional) throw new Error(`不支持的位置参数：${arg}`);
+    options.positional.push(arg);
+  }
+  return options;
+}
+
+/** gh/glab/api/run：只解析 `--` 前的 --repo，`--` 之后原样交给子命令。 */
+function splitPassthrough(argv) {
+  let repo;
+  let i = 0;
+  while (i < argv.length) {
+    const arg = argv[i];
+    if (arg === '--repo') {
+      const value = argv[++i];
+      if (!value) throw new Error('--repo 需要仓库引用');
+      repo = value;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--repo=')) {
+      repo = arg.slice('--repo='.length);
+      i += 1;
+      continue;
+    }
+    if (arg === '--') {
+      i += 1;
+      break;
+    }
+    break;
+  }
+  return { repo, args: argv.slice(i) };
+}
+
+function pickRepo(explicit) {
+  if (explicit) return parseRepoRef(explicit);
+  try {
+    return gitOriginRef(process.cwd());
+  } catch {
+    throw new Error('无法从当前目录识别仓库，请用 --repo <host/owner/repo> 或 <owner/repo>');
+  }
+}
+
+function repoLabel(ref) {
+  return `${ref.host}/${ref.path}`;
+}
+
+function loadMatch(ref) {
+  const stateDir = defaultStateDir();
+  const config = loadTokenConfig(stateDir);
+  const match = resolveToken(config, ref);
+  if (!match) {
+    throw new Error(
+      `没有找到仓库 ${repoLabel(ref)} 对应的 Git token 规则；先运行 ${TOOL} set ${repoLabel(ref)} --token-file <path>`,
+    );
+  }
+  return { stateDir, config, match };
+}
+
+function providerEnv(provider, host, ref, token) {
+  if (provider === 'github') {
+    return {
+      GH_TOKEN: token,
+      GITHUB_TOKEN: token,
+      GH_PROMPT_DISABLED: '1',
+      GH_REPO: ref.path,
+    };
+  }
+  if (provider === 'gitlab') {
+    return {
+      GITLAB_TOKEN: token,
+      GL_TOKEN: token,
+      GITLAB_HOST: host,
+      GITLAB_REPO: ref.path,
+    };
+  }
+  return { GIT_TOKEN: token };
+}
+
+async function commandSet(argv) {
+  const { positional, tokenFile } = parseOptionArgs(argv, { allowPositional: true });
+  if (positional.length !== 1) {
+    throw new Error(`用法：${TOOL} set <host/owner/repo|host/group/*|*> [--token-file <path>]`);
+  }
+  const pattern = normalizeRulePattern(positional[0]);
+  const raw = tokenFile ? readFileSync(tokenFile, 'utf8') : readStdin();
+  const token = normalizeToken(raw);
+  const stateDir = defaultStateDir();
+  const config = loadTokenConfig(stateDir);
+  config.rules[pattern] = token;
+  saveTokenConfig(stateDir, config);
+  console.log(`✅ 已保存 Git 凭据规则 ${pattern}`);
+}
+
+function commandList() {
+  const stateDir = defaultStateDir();
+  const config = loadTokenConfig(stateDir);
+  const patterns = Object.keys(config.rules).sort();
+  if (patterns.length === 0) {
+    console.log(`尚未配置 Git 凭据规则（${tokenConfigPath(stateDir)}）`);
+    return;
+  }
+  console.log(`Git 凭据规则（${tokenConfigPath(stateDir)}）：`);
+  for (const pattern of patterns) console.log(`- ${pattern}`);
+}
+
+function commandRemove(argv) {
+  const { positional } = parseOptionArgs(argv, { allowPositional: true });
+  if (positional.length !== 1) throw new Error(`用法：${TOOL} remove <pattern>`);
+  const pattern = normalizeRulePattern(positional[0]);
+  const stateDir = defaultStateDir();
+  const config = loadTokenConfig(stateDir);
+  if (!(pattern in config.rules)) throw new Error(`没有找到凭据规则：${pattern}`);
+  delete config.rules[pattern];
+  saveTokenConfig(stateDir, config);
+  console.log(`✅ 已删除 Git 凭据规则 ${pattern}`);
+}
+
+function commandResolve(argv) {
+  const { repo: repoArg } = parseOptionArgs(argv);
+  const ref = pickRepo(repoArg);
+  const { match } = loadMatch(ref);
+  console.log(`仓库：${repoLabel(ref)}`);
+  console.log(`平台：${match.provider}`);
+  console.log(`命中规则：${match.pattern}`);
+}
+
+const GITLAB_ACCESS = {
+  0: 'No access',
+  5: 'Minimal access',
+  10: 'Guest',
+  20: 'Reporter',
+  30: 'Developer',
+  40: 'Maintainer',
+  50: 'Owner',
+};
+
+async function gitlabWhoami(ref, token) {
+  const headers = apiHeaders('gitlab', token);
+  const userRes = await fetch(`${apiBase(ref.host, 'gitlab')}/user`, { headers });
+  if (userRes.ok) {
+    const user = await userRes.json();
+    console.log(`账号：${user.username || user.name || '未知'}`);
+  } else {
+    console.log(`账号：未知（token 缺少 User:Read 权限，HTTP ${userRes.status}）`);
+  }
+  const projectRes = await fetch(
+    `${apiBase(ref.host, 'gitlab')}/projects/${encodeURIComponent(ref.path)}`,
+    { headers },
+  );
+  if (!projectRes.ok) {
+    console.log(`仓库：${repoLabel(ref)}`);
+    console.log(`仓库权限：读取失败（HTTP ${projectRes.status}）`);
+    return;
+  }
+  const detail = await projectRes.json();
+  const level =
+    detail.permissions?.project_access?.access_level ??
+    detail.permissions?.group_access?.access_level ??
+    detail.permissions?.access_level;
+  const label = GITLAB_ACCESS[level] ? `${GITLAB_ACCESS[level]} (${level})` : '未知';
+  console.log(`仓库：${detail.path_with_namespace || repoLabel(ref)}`);
+  console.log(`仓库权限：${label}`);
+}
+
+async function commandWhoami(argv) {
+  const { repo: repoArg } = parseOptionArgs(argv);
+  const ref = pickRepo(repoArg);
+  const { match } = loadMatch(ref);
+  if (match.provider === 'gitlab') {
+    await gitlabWhoami(ref, match.token);
+    return;
+  }
+  if (match.provider !== 'github') {
+    throw new Error(`暂不支持 ${ref.host} 的 whoami（仅 GitHub / GitLab）`);
+  }
+  const headers = apiHeaders('github', match.token);
+  const userRes = await fetch(`${apiBase(ref.host, 'github')}/user`, { headers });
+  if (!userRes.ok) throw new Error(`GitHub 鉴权失败：HTTP ${userRes.status}`);
+  const user = await userRes.json();
+  console.log(`账号：${user.login}`);
+  const segments = ref.path.split('/');
+  if (segments.length !== 2) throw new Error(`GitHub 仓库路径不合法：${ref.path}`);
+  const repoRes = await fetch(
+    `${apiBase(ref.host, 'github')}/repos/${encodeURIComponent(segments[0])}/${encodeURIComponent(segments[1])}`,
+    { headers },
+  );
+  if (!repoRes.ok) {
+    console.log(`仓库：${repoLabel(ref)}`);
+    console.log(`仓库权限：读取失败（HTTP ${repoRes.status}）`);
+    return;
+  }
+  const detail = await repoRes.json();
+  const permissions = detail.permissions ?? {};
+  const labels = [
+    permissions.admin && 'admin',
+    permissions.push && 'push',
+    permissions.pull && 'pull',
+  ].filter(Boolean);
+  console.log(`仓库：${detail.full_name || repoLabel(ref)}`);
+  console.log(`仓库权限：${labels.length > 0 ? labels.join(', ') : '无'}`);
+}
+
+function commandPassthrough(cmd, argv) {
+  const { repo: repoArg, args } = splitPassthrough(argv);
+  const ref = pickRepo(repoArg);
+  const { stateDir, match } = loadMatch(ref);
+  if (args.length === 0) {
+    throw new Error(`用法：${TOOL} ${cmd} [--repo <仓库引用>] -- <参数...>`);
+  }
+
+  let file;
+  let childArgs;
+  if (cmd === 'gh' || cmd === 'glab') {
+    if (match.provider !== (cmd === 'gh' ? 'github' : 'gitlab')) {
+      throw new Error(`${cmd} 只适用于 ${cmd === 'gh' ? 'GitHub' : 'GitLab'} 仓库，当前仓库是 ${ref.host}`);
+    }
+    file = findBinary(cmd, { stateDir });
+    if (!file) {
+      throw new Error(
+        `未找到 ${cmd} 可执行文件；请设置 LARK_BRIDGE_${cmd.toUpperCase()}，或把 ${cmd} 放到 ~/.lark-dsh-bridge/bin/${cmd}`,
+      );
+    }
+    childArgs = args;
+  } else {
+    [file, ...childArgs] = args;
+  }
+
+  const env = {
+    ...process.env,
+    ...providerEnv(match.provider, ref.host, ref, match.token),
+  };
+  const res = spawnSync(file, childArgs, { stdio: 'inherit', env });
+  if (res.error) throw res.error;
+  process.exit(res.status ?? 1);
+}
+
+async function commandApi(argv) {
+  const { repo: repoArg, args } = splitPassthrough(argv);
+  const ref = pickRepo(repoArg);
+  const { match } = loadMatch(ref);
+  if (args.length < 2) {
+    throw new Error(`用法：${TOOL} api [--repo <仓库引用>] -- <METHOD> <API 路径> [JSON 正文]`);
+  }
+  const [method, target, data] = args;
+  const base = apiBase(ref.host, match.provider);
+  let url;
+  if (/^https?:\/\//i.test(target)) {
+    let parsed;
+    try {
+      parsed = new URL(target);
+    } catch {
+      throw new Error(`API 地址不合法：${target}`);
+    }
+    const allowedHost = match.provider === 'github' ? 'api.github.com' : ref.host;
+    if (parsed.host.toLowerCase() !== allowedHost) {
+      throw new Error(`只能请求该仓库对应的 API 地址（${allowedHost}）`);
+    }
+    url = parsed.toString();
+  } else {
+    url = `${base}${target.startsWith('/') ? '' : '/'}${target}`;
+  }
+  const headers = { ...apiHeaders(match.provider, match.token) };
+  if (data) headers['content-type'] = 'application/json';
+  const res = await fetch(url, {
+    method: String(method).toUpperCase(),
+    headers,
+    body: data || undefined,
+  });
+  const text = await res.text();
+  console.log(`HTTP ${res.status}`);
+  console.log(text);
+  if (!res.ok) process.exitCode = 1;
+}
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
+    console.log(usage());
+    return;
+  }
+  if (cmd === 'set') return commandSet(rest);
+  if (cmd === 'list') return commandList();
+  if (cmd === 'remove') return commandRemove(rest);
+  if (cmd === 'resolve') return commandResolve(rest);
+  if (cmd === 'whoami') return commandWhoami(rest);
+  if (cmd === 'gh' || cmd === 'glab' || cmd === 'run') return commandPassthrough(cmd, rest);
+  if (cmd === 'api') return commandApi(rest);
+  throw new Error(`未知命令：${cmd}\n\n${usage()}`);
+}
+
+main().catch((err) => {
+  console.error(`错误：${err?.message || String(err)}`);
+  process.exit(1);
+});

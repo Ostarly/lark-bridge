@@ -4,7 +4,7 @@ import { formatBytes } from './media.js';
 
 const BRIDGE_BIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'bin');
 const BRIDGE_CLI = join(BRIDGE_BIN_DIR, 'lark-bridge');
-const GITHUB_CLI = join(BRIDGE_BIN_DIR, 'lark-bridge-github');
+const GIT_CLI = join(BRIDGE_BIN_DIR, 'lark-bridge-git');
 
 export function buildTaskPrompt(ctx, { cwd, agentCwd, profile = 'default' } = {}) {
   const now = new Date().toLocaleString('zh-CN', {
@@ -105,11 +105,15 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd, profile = 'default' } = {}
           `  ${BRIDGE_CLI} send --image <绝对路径> --file <绝对路径> [--caption "说明"]`,
           '多个文件重复 --image/--file；路径必须为本机已存在文件。',
           '本人在群里明确要求将单个附件发回当前话题时，直接调用发送工具一次，不要重复询问。其它群内附件由桥向本人私聊确认；不要把指定私聊或其它群的附件发到当前群。',
-          '处理 GitHub 仓库（查看/创建 PR、合并、核对检查）用仓库凭据工具，按仓库自动选择 token：',
-          `  ${GITHUB_CLI} resolve --repo <owner/repo>`,
-          `  ${GITHUB_CLI} whoami --repo <owner/repo>`,
-          `  ${GITHUB_CLI} gh --repo <owner/repo> -- <gh 参数...>`,
-          '不要自己搜索或直接读取 GitHub token 文件，也不要把 token 打印到输出里。',
+          '处理 GitHub / GitLab 仓库（PR/MR、合并、核对权限）用仓库凭据工具，按仓库自动选择 token：',
+          `  ${GIT_CLI} resolve --repo <host/owner/repo>`,
+          `  ${GIT_CLI} whoami --repo <host/owner/repo>`,
+          `  ${GIT_CLI} gh --repo <host/owner/repo> -- <gh 参数...>          # GitHub`,
+          `  ${GIT_CLI} glab --repo <host/owner/repo> -- <glab 参数...>      # GitLab（装了 glab 时）`,
+          `  ${GIT_CLI} api --repo <host/owner/repo> -- <METHOD> <API 路径> [JSON 正文]`,
+          `  ${GIT_CLI} run --repo <host/owner/repo> -- <命令> [参数...]`,
+          'GitHub 仓库可省略 host（owner/repo）；GitLab 用 host/group/project 或从当前目录 git origin 自动识别。',
+          '不要自己搜索或直接读取 Git token 文件，也不要把 token 打印到输出里。',
           `需要重启桥接服务时运行 ${BRIDGE_CLI} service restart --profile ${profile}（默认延迟 8 秒，先让当前回复发出去）；禁止用 launchctl submit / launchctl kickstart 直接重启，launchctl submit 会留下常驻重启任务导致桥反复重启。`,
           '</bridge_tools>',
           '',
