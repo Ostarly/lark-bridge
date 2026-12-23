@@ -6,6 +6,8 @@ import { errorMessage } from './log.js';
 export function createCardSession({ channel, chatId, sendOpts, log, onMessage }) {
   let closed = false;
   let terminalUpdated = false;
+  let terminalAccepted = false;
+  let streamCompleted = false;
   let messageId = null;
   let controller = null;
   let updateSeq = 0;
@@ -26,8 +28,10 @@ export function createCardSession({ channel, chatId, sendOpts, log, onMessage })
     updates = updates.then(async () => {
       try {
         await controller.update(card);
+        if (terminal) terminalAccepted = true;
         return true;
       } catch (err) {
+        if (terminal) terminalAccepted = false;
         recordError(terminal ? '卡片最终更新失败' : '卡片更新失败', err);
         return false;
       }
@@ -56,6 +60,7 @@ export function createCardSession({ channel, chatId, sendOpts, log, onMessage })
           },
         },
       }, sendOpts);
+      streamCompleted = true;
     } catch (err) {
       // SDK 在 producer 成功后还会 flush；此时失败不能反转任务结果。
       if (!produced) throw err;
@@ -81,6 +86,10 @@ export function createCardSession({ channel, chatId, sendOpts, log, onMessage })
     errors,
     get isTerminal() {
       return terminalUpdated || closed;
+    },
+    /** 只有最终更新被接受且流完成 flush 才算主卡已确认。 */
+    get delivered() {
+      return terminalAccepted && streamCompleted;
     },
   };
 }

@@ -1300,9 +1300,10 @@ test('任务卡：短成功只发结果，普通对话、失败、终态更新�
   ok = true;
   failUpdate = true;
   await send('总结今日任务');
-  assert.match(env.channel.sent[2].input.text, /跑完了/);
+  assert.equal(env.channel.sent[2].input.text, '今日完成 1');
+  assert.match(env.channel.sent[3].input.text, /跑完了/);
   failUpdate = false;
   slow = true;
   await send('总结今日任务');
-  assert.match(env.channel.sent[3].input.text, /跑完了/);
+  assert.match(env.channel.sent[4].input.text, /跑完了/);
 });
