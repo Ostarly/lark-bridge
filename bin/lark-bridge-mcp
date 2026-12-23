@@ -150,6 +150,14 @@ const FEISHU_TOOLS = [
     required: ['query'],
   }),
   toolDefinition({
+    name: 'get_recent_notices',
+    description:
+      '查看当前聊天最近由定时任务自动推送的通报/报告（默认最近 3 条，7 天内）。当用户说「这个/它/刚才那个」等指代、而消息里没有引用上文时，先调用它补齐上下文再回答；正常问题不需要调用。',
+    properties: {
+      limit: { type: 'number', description: '返回条数（默认 3，最大 3）' },
+    },
+  }),
+  toolDefinition({
     name: 'feishu_update_doc',
     description:
       '修改飞书/Lark 云文档（docx/wiki）内的文本：按原有原文精确匹配替换（replacements），可选修改标题。适合审校后直接改错字/措辞；不支持增删块、改图片等结构改动。访客只能修改自己发来或已对本群开放的文档，其它文档需本人授权。',
@@ -216,6 +224,14 @@ const OWNER_TOOLS = [
 
 function listTools() {
   return [...READ_TOOLS, ...FEISHU_TOOLS, ...(ROLE === 'owner' ? OWNER_TOOLS : [])];
+}
+
+function formatNotice(notice) {
+  const time = notice?.sentAt
+    ? new Date(notice.sentAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+    : '未知时间';
+  const title = notice?.jobName || notice?.jobId || '定时任务';
+  return `【${time} · ${title}】\n${notice?.text || ''}`;
 }
 
 function formatDocUpdateResult(r) {
@@ -393,6 +409,13 @@ async function callTool(name, args) {
       const r = await postJson('/feishu/messages', { query: args?.query, limit: args?.limit });
       if (!r.ok) return `无法搜索消息：${r.error || '未知错误'}`;
       return r.content || '（没有找到消息）';
+    }
+    case 'get_recent_notices': {
+      const r = await postJson('/notices', { limit: args?.limit });
+      if (!r.ok) return `无法读取最近通报：${r.error || '未知错误'}`;
+      const list = Array.isArray(r.notices) ? r.notices : [];
+      if (list.length === 0) return '当前聊天最近 7 天没有定时任务推送的通报。';
+      return list.map(formatNotice).join('\n\n');
     }
     case 'feishu_update_doc': {
       const r = await postJson('/feishu/doc/update', {

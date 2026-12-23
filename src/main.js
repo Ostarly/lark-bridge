@@ -14,6 +14,7 @@ import { InstanceLock } from './lock.js';
 import { cleanupOldMedia } from './media.js';
 import { createLinearService } from './linear.js';
 import { errorMessage, initLog, log } from './log.js';
+import { appendNotice } from './notices.js';
 import { createPricingCatalog } from './pricing.js';
 import { ensureRelaySecret } from './relay.js';
 import { resolveProfile } from './profiles.js';
@@ -161,8 +162,18 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
           timeoutMinutes: job.timeoutMinutes,
         });
       },
-      sendText: async (chatId, markdown) => {
+      sendText: async (chatId, markdown, job) => {
         await channel.send(chatId, { markdown }, {});
+        try {
+          appendNotice(stateDir, {
+            chatId,
+            jobId: job?.id,
+            jobName: job?.name,
+            text: markdown,
+          });
+        } catch (err) {
+          log.warn('保存定时任务通报失败', { job: job?.id, error: errorMessage(err) });
+        }
       },
     });
     const approvals = new ApprovalManager({
@@ -170,7 +181,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       getOwnerId: () => bridge?.getOwnerId() ?? config.ownerOpenId,
       timeoutMs: config.guest?.approvalTimeoutMs,
     });
-    guard = await startGuardServer({ approvals, config, log, channel });
+    guard = await startGuardServer({ approvals, config, log, channel, stateDir });
     bridge = createBridge({
       config,
       channel,
