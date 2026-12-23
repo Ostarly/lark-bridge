@@ -53,6 +53,7 @@ export function buildInvocation({
       LARK_BRIDGE_PROFILE: profile ?? 'default',
       LARK_BRIDGE_CWD: cwd,
       LARK_BRIDGE_AGENT: runtime.type,
+      LARK_BRIDGE_TASK_ONLY: ctx?.taskOnly ? '1' : '',
       LARK_BRIDGE_PLUGIN_TOOLS: serializedPluginTools,
       LARK_BRIDGE_PLUGIN_TOOLS_TRUSTED: guestToolsTrusted,
     },
@@ -85,12 +86,16 @@ export function createTaskRunner({ runtime, store, log }) {
     onEvent,
     onStderr,
   }) {
+    const recordSession = (id) => store.patch(ctx.scope, {
+      sessionId: id, cwd, agentType: runtime.type,
+      ...(ctx.taskOnly || store.get?.(ctx.scope)?.taskOnly ? { taskOnly: Boolean(ctx.taskOnly) } : {}),
+    });
     const handleEvent = (evt) => {
       if (evt?.type === 'session' && evt.sessionId) {
-        store.patch(ctx.scope, { sessionId: evt.sessionId, cwd, agentType: runtime.type });
+        recordSession(evt.sessionId);
       }
       if (evt?.type === 'final' && evt.sessionId && evt.sessionId !== sessionId) {
-        store.patch(ctx.scope, { sessionId: evt.sessionId, cwd, agentType: runtime.type });
+        recordSession(evt.sessionId);
       }
       onEvent?.(evt);
     };

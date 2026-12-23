@@ -7,6 +7,7 @@ import { fetchQuotedMessage } from './quoted.js';
 import { buildTaskPrompt } from './prompt.js';
 import { legacyDshRuntime } from './agent-runtime.js';
 import { buildTaskResult } from './tasks/result.js';
+import { taskIntent } from './tasks/intent.js';
 import { executeTask } from './tasks/execution.js';
 import { createTaskRunner } from './tasks/runner.js';
 import { createTaskQueueManager } from './tasks/queue.js';
@@ -83,6 +84,35 @@ function buildPluginRunContext(ctx) {
     mentions: buildTrustedMentions(msg.mentions),
     role: ctx.isOwner ? 'owner' : 'guest',
   });
+}
+
+const TASK_TOOLS = new Set([
+  'task_summary', 'task_create', 'task_query', 'task_update', 'task_confirm_delete',
+  'task_assigned_query', 'task_assigned_update',
+]);
+
+// 直接调用注册表的只读入口，沿用队列、停用、卡片和终态处理。不把任务正文交给模型。
+function startSummary({ runCtx, pluginRegistry, onEvent }) {
+  let stopped = false;
+  const guest = runCtx.role === 'guest';
+  const allowed = () => !stopped && (!guest || runCtx.guestAccessCheck());
+  const done = (async () => {
+    try {
+      if (allowed() && runCtx.pluginTools.some((tool) => tool.name === 'task_summary')) {
+        const context = Object.freeze({ ...runCtx.pluginContext, guestAccessCheck: allowed });
+        const result = guest ? await pluginRegistry.handleGuestTool(context, 'task_summary', {})
+          : await pluginRegistry.handleTool(context, 'task_summary', {});
+        if (allowed() && result?.ok && typeof result.text === 'string' && result.text.trim()) {
+          onEvent({ type: 'final', text: result.text, reason: { kind: 'completed' } });
+          return { code: 0 };
+        }
+      }
+    } catch {
+      // 不向群聊透传接口响应或插件异常。
+    }
+    return { spawnError: '本群任务功能暂不可用或未授权，请稍后重试。' };
+  })();
+  return { done, stop() { stopped = true; } };
 }
 
 export function groupFinishText(state) {
@@ -1000,8 +1030,13 @@ export function createBridge({
     let runError = null;
     const saved = store.get(ctx.scope) ?? {};
     const cwd = saved.cwd || config.workspace;
+    const pluginContext = buildPluginRunContext(ctx);
+    const taskGroup = pluginContext && pluginRegistry?.taskConfigured?.(ctx.chatId);
+    const intent = taskGroup ? taskIntent(pluginContext.text, saved.taskOnly) : null;
+    ctx.taskOnly = Boolean(intent);
     const resumeSession =
-      saved.sessionId && (saved.agentType || 'dsh') === runtime.type ? saved.sessionId : undefined;
+      Boolean(saved.taskOnly) === ctx.taskOnly && (saved.agentType || 'dsh') === runtime.type
+        ? saved.sessionId : undefined;
     const agentCwd = ctx.guest && runtime.guestCwd ? runtime.guestCwd : cwd;
     const modelState = resolveModelState(store, {
       scope: ctx.scope,
@@ -1023,7 +1058,11 @@ export function createBridge({
     });
     const active = { stopping: false, stop: null, state, updateCard: null, timeoutKind: null };
     st.active = active;
-    if (pricingSnapshot) {
+    if (intent === 'summary') {
+      state.pricing = null;
+      state.model = null;
+      state.agentLabel = '任务助手';
+    } else if (pricingSnapshot) {
       state.priceForModel = await pricingSnapshot();
       state.pricing = state.priceForModel(state.model);
     } else if (runModel && runModel !== (runtime.model || runtime.modelLabel)) {
@@ -1040,7 +1079,6 @@ export function createBridge({
     let followUp = null;
     active.lastActivityAt = Date.now();
     const token = randomBytes(16).toString('hex');
-    const pluginContext = buildPluginRunContext(ctx);
     let pluginTools = [];
     const acceptPluginTools = (list) => {
       if (!Array.isArray(list) || list.length === 0) return [];
@@ -1096,7 +1134,15 @@ export function createBridge({
         pluginTools = [];
       }
     }
+    if (taskGroup && !ctx.taskOnly) {
+      pluginTools = pluginTools.filter(({ name }) => !TASK_TOOLS.has(name));
+    } else if (ctx.taskOnly) {
+      const names = ctx.guest ? ['task_assigned_query', 'task_assigned_update']
+        : ['task_create', 'task_query', 'task_update', 'task_confirm_delete'];
+      pluginTools = pluginTools.filter(({ name }) => intent === 'summary' ? name === 'task_summary' : names.includes(name));
+    }
     const runCtx = {
+      taskOnly: ctx.taskOnly,
       token,
       stopId,
       role: ctx.isOwner ? 'owner' : 'guest',
@@ -1204,15 +1250,20 @@ export function createBridge({
           label: runtime.label,
           log,
           onStarted: (run) => activeRuns?.update(stopId, { pid: run.pid, cmdHint: run.cmdHint }),
-          start: (onEvent) => taskRunner.startTask({
-            ctx, cwd, agentCwd, sessionId: resumeSession, role: runCtx.role, model: runModel,
-            pluginTools,
-            permissionMode: ctx.isOwner ? config.permissionMode : 'read-only',
-            approvalPolicy: ctx.isOwner ? undefined : 'never',
-            guardUrl, token, profile,
-            task: buildTaskPrompt(ctx, { cwd, agentCwd, profile: profile || 'default' }),
-            onEvent,
-          }),
+          start: (onEvent) => {
+            if (ctx.taskOnly && (intent === 'summary' || !pluginTools.length)) {
+              return startSummary({ runCtx, pluginRegistry, onEvent });
+            }
+            return taskRunner.startTask({
+              ctx, cwd, agentCwd, sessionId: resumeSession, role: runCtx.role, model: runModel,
+              pluginTools,
+              permissionMode: ctx.isOwner && !ctx.taskOnly ? config.permissionMode : 'read-only',
+              approvalPolicy: ctx.isOwner && !ctx.taskOnly ? undefined : 'never',
+              guardUrl, token, profile,
+              task: buildTaskPrompt(ctx, { cwd, agentCwd, profile: profile || 'default' }),
+              onEvent,
+            });
+          },
         });
         await finish(renderCard(state));
         runCtx.updateCard = null;

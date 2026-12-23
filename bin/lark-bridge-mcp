@@ -160,7 +160,10 @@ const OWNER_TOOLS = [
   toolDefinition({ name: 'ask_peer', ...TOOL_SPECS.ask_peer }),
 ];
 
+const taskOnly = process.env.LARK_BRIDGE_TASK_ONLY === '1';
+
 function listTools() {
+  if (taskOnly) return PLUGIN_TOOLS;
   return [
     ...READ_TOOLS,
     ...FEISHU_TOOLS,
@@ -321,6 +324,7 @@ async function grepTool(args) {
 }
 
 async function callTool(name, args) {
+  if (taskOnly) throw new Error('当前仅允许使用任务工具');
   switch (name) {
     case 'read_file':
       return readFileTool(args ?? {});

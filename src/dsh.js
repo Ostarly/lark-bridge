@@ -331,6 +331,10 @@ export function runDshTask(dsh, opts) {
   if (runEnv && typeof runEnv === 'object') Object.assign(env, runEnv);
   if (pathPrepend) env.PATH = env.PATH ? `${pathPrepend}:${env.PATH}` : pathPrepend;
 
+  const restricted = env.LARK_BRIDGE_TASK_ONLY === '1';
+  const requireGuard = opts.probe || opts.role === 'guest' || guard?.role === 'guest' || restricted;
+  delete env.LARK_DSH_READY_FD;
+  if (requireGuard) env.LARK_DSH_READY_FD = '3';
   const cleanupPatch = () => {
     if (!patchDir) return;
     try {
@@ -347,7 +351,7 @@ export function runDshTask(dsh, opts) {
       {
         cwd,
         env,
-        stdio: ['pipe', 'pipe', 'pipe'],
+        stdio: requireGuard ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
       },
     );
@@ -357,12 +361,15 @@ export function runDshTask(dsh, opts) {
   }
   // 子进程可能早退，stdin 写入的 EPIPE 不应变成未捕获异常。
   child.stdin.on('error', () => {});
-  child.stdin.end(task);
+  let ready = !requireGuard;
+  let guardError = requireGuard ? '权限守卫未就绪，已阻止执行' : null;
+  let readyTimer;
+  if (!requireGuard) child.stdin.end(task);
 
   const stderrLines = [];
   const rl = createInterface({ input: child.stdout });
   rl.on('line', (line) => {
-    if (!line.trim()) return;
+    if (!ready || opts.probe || !line.trim()) return;
     let event;
     try {
       event = JSON.parse(line);
@@ -395,11 +402,13 @@ export function runDshTask(dsh, opts) {
   let stopTimer = null;
   const done = new Promise((resolve) => {
     child.on('error', (err) => {
+      clearTimeout(readyTimer);
       exited = true;
       cleanupPatch();
       resolve({ code: null, signal: null, stderrTail: stderrLines.join('\n'), spawnError: err.message });
     });
     child.on('close', (code, signal) => {
+      clearTimeout(readyTimer);
       exited = true;
       cleanupPatch();
       if (stopTimer) clearTimeout(stopTimer);
@@ -407,7 +416,12 @@ export function runDshTask(dsh, opts) {
         stderrLines.push(stderrBuf.trim());
         if (stderrLines.length > 20) stderrLines.shift();
       }
-      resolve({ code, signal, stderrTail: stderrLines.join('\n') });
+      const stderrTail = stderrLines.join('\n');
+      if (guardError) return resolve({ code, signal, spawnError: guardError });
+      if (/\bNO_ADAPTER\b/.test(stderrTail)) {
+        return resolve({ code, signal, spawnError: '模型适配器不可用，请联系管理员检查模型配置' });
+      }
+      resolve({ code, signal, stderrTail });
     });
   });
 
@@ -427,12 +441,44 @@ export function runDshTask(dsh, opts) {
     }
   };
 
+  let stopping = false;
   const stop = (graceMs = 5000) => {
-    if (exited) return;
+    if (exited || stopping) return;
+    stopping = true;
+    clearTimeout(readyTimer);
     signalTree('SIGTERM');
     stopTimer = setTimeout(() => signalTree('SIGKILL'), graceMs);
     stopTimer.unref?.();
   };
 
+  if (requireGuard) {
+    const pipe = child.stdio[3];
+    const lines = createInterface({ input: pipe });
+    readyTimer = setTimeout(() => stop(500), 12_000);
+    readyTimer.unref?.();
+    pipe.on('error', () => { if (!ready) stop(500); });
+    lines.on('error', () => { if (!ready) stop(500); });
+    lines.once('line', (line) => {
+      if (exited || stopping) return;
+      try {
+        const reply = JSON.parse(line);
+        if (reply.ready !== true || !Array.isArray(reply.tools)) return stop(500);
+        if (restricted) {
+          const tools = JSON.parse(env.LARK_BRIDGE_PLUGIN_TOOLS);
+          if (!tools.length || !tools.every(({ name }) => reply.tools.includes(name))) {
+            guardError = '任务工具未完整加载，已阻止执行';
+            return stop(500);
+          }
+        }
+      } catch {
+        return stop(500);
+      }
+      clearTimeout(readyTimer);
+      ready = true;
+      guardError = null;
+      if (opts.probe) stop(500);
+      else child.stdin.end(task);
+    });
+  }
   return { pid: child.pid, done, stop };
 }

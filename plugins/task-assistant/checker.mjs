@@ -432,6 +432,102 @@ function invalidateStaleFeedback(association, task) {
   return changed;
 }
 
+function activeAssociations(chat) {
+  const associations =
+    chat.associations && typeof chat.associations === 'object' && !Array.isArray(chat.associations)
+      ? chat.associations
+      : {};
+  const byGuid = new Map();
+  for (const association of Object.values(associations)) {
+    if (!association || typeof association !== 'object') continue;
+    if (association.cancelled === true) continue;
+    if (typeof association.taskGuid !== 'string' || !association.taskGuid) continue;
+    if (!byGuid.has(association.taskGuid)) byGuid.set(association.taskGuid, association);
+  }
+  return byGuid;
+}
+
+function reportBuckets() {
+  return {
+    completedToday: [], overdueOpen: [], blockedProgress: [], tomorrowDue: [], unverified: [],
+    createdToday: [], dueToday: [], estimated: [],
+  };
+}
+
+function classifyTask(buckets, task, association, now, today, timezone) {
+  const day = (ms) => getZonedParts(ms, timezone).date;
+  const created = parseStrictTimestampMs(association.createdAt);
+  if (created !== null && day(created) === today) buckets.createdToday.push(task.summary);
+  if (task.completed) {
+    if (task.completedAt !== null && day(task.completedAt) === today) buckets.completedToday.push(task.summary);
+    return;
+  }
+  if (isBlocked(association)) buckets.blockedProgress.push(labelBlocked(task, association));
+  if (now > task.dueMs) buckets.overdueOpen.push(labelOverdue(task, association, timezone));
+  const due = day(task.dueMs);
+  if (due === today) buckets.dueToday.push(task.summary);
+  if (due === addDays(today, 1)) buckets.tomorrowDue.push(task.summary);
+  if (formatEtaForReport(association, timezone)) buckets.estimated.push(task.summary);
+}
+
+// 手动汇总不运行定时检查器，不写入催办、反馈或日报发送状态。
+export async function summarizeTasks({ group, chat, readTask, canSend, mine, byPerson, getMembers, now = Date.now() }) {
+  const { timezone, invalidTimezone } = getTimeConfig(group);
+  if (invalidTimezone) return { ok: false, code: 'invalid_timezone' };
+  const today = getZonedParts(now, timezone).date;
+  const buckets = reportBuckets();
+  const open = [];
+  let unknown = 0;
+  const disabled = { ok: false, code: 'disabled' };
+  for (const [guid, association] of activeAssociations(chat)) {
+    if (!canSend()) return disabled;
+    let raw;
+    try {
+      raw = await readTask(guid);
+    } catch {
+      unknown++;
+      continue;
+    }
+    if (!canSend()) return disabled;
+    const task = parseTask(raw, guid);
+    if (!task || (task.completed && task.completedAt === null)) {
+      unknown++;
+      continue;
+    }
+    if (mine && !task.assignees.some((person) => person.openId === mine)) continue;
+    invalidateStaleFeedback(association, task);
+    classifyTask(buckets, task, association, now, today, timezone);
+    if (!task.completed) open.push({ task, association });
+  }
+  if (!canSend()) return disabled;
+  const safe = (text) => String(text).replace(/[\r\n<>@`*\[\]()_~|#\\]/g, ' ').slice(0, 96);
+  const names = new Map();
+  if (byPerson && !mine && open.length) {
+    const members = await getMembers();
+    if (!canSend()) return disabled;
+    for (const m of members) {
+      if (!m.isBot && m.name) names.set(m.id ?? m.openId ?? m.open_id, safe(m.name));
+    }
+  }
+  const b = buckets;
+  const lines = [`${mine ? '我负责的任务' : '本群任务'} · ${today}（${timezone}）`];
+  if (unknown) lines.push(mine ? '部分数据未核实，仅展示已确认结果。' : `${unknown} 项未核实，未计入以下统计。`);
+  lines.push(`今日新增 ${b.createdToday.length} · 今日完成 ${b.completedToday.length} · 今日到期未完 ${b.dueToday.length}`,
+    `逾期未完 ${b.overdueOpen.length} · 明日到期 ${b.tomorrowDue.length} · 阻塞 ${b.blockedProgress.length} · 已反馈预计完成 ${b.estimated.length}`);
+  const rows = [];
+  for (const { task, association } of open) {
+    if (byPerson && getZonedParts(task.dueMs, timezone).date > today) continue;
+    const eta = formatEtaForReport(association, timezone);
+    const label = `${safe(task.summary)} · ${formatZonedDateTime(task.dueMs, timezone)} 到期${eta ? ` · 预计 ${eta}` : ''}${isBlocked(association) ? ' · 阻塞' : ''}`;
+    const owners = byPerson && !mine ? task.assignees.map((a) => names.get(a.openId) || '负责人未解析') : [];
+    rows.push(owners.length ? `${owners.join('、')}：${label}` : label);
+  }
+  if (byPerson) rows.sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  lines.push(...rows.slice(0, 20).map((r) => `- ${r}`));
+  if (rows.length > 20) lines.push(`另有 ${rows.length - 20} 项未展开。`);
+  return { ok: true, partial: unknown > 0, text: lines.join('\n') };
+}
+
 function buildReportText({ buckets, today, timeZone }) {
   const {
     completedToday,
@@ -495,25 +591,8 @@ export async function checkGroup({
   );
   if (!followupWindow && !reportConfig) return result;
 
-  const associations =
-    chat.associations && typeof chat.associations === 'object' && !Array.isArray(chat.associations)
-      ? chat.associations
-      : {};
-  const byGuid = new Map();
-  for (const association of Object.values(associations)) {
-    if (!association || typeof association !== 'object') continue;
-    if (association.cancelled === true) continue;
-    if (typeof association.taskGuid !== 'string' || !association.taskGuid) continue;
-    if (!byGuid.has(association.taskGuid)) byGuid.set(association.taskGuid, association);
-  }
-  const buckets = {
-    completedToday: [],
-    overdueOpen: [],
-    blockedProgress: [],
-    tomorrowDue: [],
-    unverified: [],
-  };
-  const tomorrow = addDays(timing.date, 1);
+  const byGuid = activeAssociations(chat);
+  const buckets = reportBuckets();
   let disabled = false;
 
   for (const [guid, association] of byGuid) {
@@ -540,26 +619,7 @@ export async function checkGroup({
         // 本地状态保存失败时仍按失效后的内存反馈判定本次跟进。
       }
     }
-    // 逐条读取后立即判定当日日报分类。
-    if (reportConfig) {
-      if (task.completed) {
-        if (
-          task.completedAt !== null &&
-          getZonedParts(task.completedAt, timeConfig.timezone).date === timing.date
-        ) {
-          buckets.completedToday.push(task.summary);
-        }
-      } else {
-        const blocked = isBlocked(association);
-        if (blocked) buckets.blockedProgress.push(labelBlocked(task, association));
-        if (now > task.dueMs) {
-          buckets.overdueOpen.push(labelOverdue(task, association, timeConfig.timezone));
-        }
-        if (getZonedParts(task.dueMs, timeConfig.timezone).date === tomorrow) {
-          buckets.tomorrowDue.push(task.summary);
-        }
-      }
-    }
+    if (reportConfig) classifyTask(buckets, task, association, now, timing.date, timeConfig.timezone);
     if (!followupWindow) continue;
     if (task.completed || task.isAllDay) continue;
     if (association.followupStopped === true) continue;

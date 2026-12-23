@@ -9,6 +9,7 @@ import { createBridge } from './bridge.js';
 import { expandHome, loadConfig } from './config.js';
 import { createCronScheduler } from './cron.js';
 import { resolveAgentRuntime } from './agent-runtime.js';
+import { checkStartup } from './startup-check.js';
 import { startGuardServer } from './guard-server.js';
 import { InstanceLock } from './lock.js';
 import { cleanupOldMedia } from './media.js';
@@ -158,7 +159,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       });
     } catch {
       log.warn('初始化插件加载失败，插件功能已禁用', { profile: profileInfo.name });
-      pluginRegistry = null;
+      pluginRegistry = { taskConfigured: () => true, taskExpected: true, start: async () => false, stop: async () => {} };
     }
 
     let bridgeRef = null;
@@ -251,14 +252,10 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       bot: channel.botIdentity?.name ?? '未知',
     });
 
-    if (pluginRegistry) {
-      void pluginRegistry.start().then(
-        (started) => {
-          if (started) log.info('插件已启动', { profile: profileInfo.name });
-        },
-        () => log.warn('插件启动失败', { profile: profileInfo.name }),
-      );
-    }
+    void checkStartup({
+      agent, pluginRegistry, channel, ownerId: bridge.getOwnerId(), profile: profileInfo.name,
+      cwd: config.workspace, log,
+    }).catch(() => log.warn('启动自检异常', { profile: profileInfo.name }));
 
     try {
       await bridge.registerRelayPeer?.();

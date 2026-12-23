@@ -104,7 +104,7 @@ function readPluginConfig(stateDir, id, log) {
     logIssue(log, id, 'config');
     return { ok: false, pluginStateDir };
   }
-  if (config.enabled !== true) return { ok: true, enabled: false, pluginStateDir };
+  if (config.enabled !== true) return { ok: true, enabled: false, config, pluginStateDir };
   if (hasExecutablePathConfig(config)) {
     logIssue(log, id, 'config');
     return { ok: false, pluginStateDir };
@@ -124,6 +124,7 @@ export function discoverPluginEntries({
   appId,
   channel,
   log,
+  taskConfig,
 } = {}) {
   if (!isRealDirectory(pluginsRoot)) return [];
   let dirents;
@@ -147,7 +148,7 @@ export function discoverPluginEntries({
     } catch {
       continue;
     }
-    const configInfo = readPluginConfig(stateDir, id, log);
+    const configInfo = id === 'task-assistant' && taskConfig ? taskConfig : readPluginConfig(stateDir, id, log);
     if (!configInfo.ok || !configInfo.enabled) continue;
     const { config, pluginStateDir } = configInfo;
     const entry = {
@@ -182,12 +183,18 @@ export function discoverPluginEntries({
 }
 
 export function createPlugins(opts = {}) {
-  const entries = discoverPluginEntries(opts);
-  return createPluginRegistry({
+  const task = opts.stateDir ? readPluginConfig(opts.stateDir, 'task-assistant', opts.log) : { ok: true };
+  const entries = discoverPluginEntries({ ...opts, taskConfig: task });
+  const registry = createPluginRegistry({
     entries,
     log: opts.log,
     ...(opts.stopTimeoutMs ? { stopTimeoutMs: opts.stopTimeoutMs } : {}),
   });
+  // 即使插件启动失败，仍需识别已配置的群，不能降级到通用工具。
+  registry.taskConfigured = (chatId) => !task.ok || Boolean(task.config?.groups?.[chatId]);
+  registry.taskExpected = task.enabled === true || !task.ok;
+  registry.taskGroups = Object.keys(task.config?.groups ?? {}).filter((id) => task.config.groups[id]?.enabled === true);
+  return registry;
 }
 
 export default createPlugins;

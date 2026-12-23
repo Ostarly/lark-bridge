@@ -229,7 +229,11 @@ export function prepareClaudeAgent({ config, stateDir }) {
     } = opts;
     const guest = role === 'guest';
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
-    if (guest) {
+    const taskOnly = runEnv?.LARK_BRIDGE_TASK_ONLY === '1';
+    if (taskOnly) {
+      args.push('--permission-mode', 'dontAsk', '--tools', '', '--strict-mcp-config',
+        '--allowedTools', 'mcp__lark_bridge');
+    } else if (guest) {
       args.push('--permission-mode', 'dontAsk', '--tools', GUEST_TOOLS, '--strict-mcp-config');
     } else {
       args.push('--permission-mode', 'bypassPermissions');
@@ -242,7 +246,7 @@ export function prepareClaudeAgent({ config, stateDir }) {
 
     const env = { ...process.env };
     env.LARK_BRIDGE_AGENT = 'claude';
-    if (guest) {
+    if (guest || taskOnly) {
       Object.assign(env, userEnv);
       env.CLAUDE_CONFIG_DIR = guestConfigDir;
     } else if (config.claude?.configDir) {

@@ -460,5 +460,6 @@ export function createPluginRegistry({
     return stopPromise;
   }
 
-  return { start, stop, toolsForRun, handleTool, guestToolsForRun, handleGuestTool };
+  const running = (id) => activePlugins().some((plugin) => plugin.id === id);
+  return { start, stop, toolsForRun, handleTool, guestToolsForRun, handleGuestTool, running };
 }

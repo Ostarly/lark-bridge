@@ -1,3 +1,4 @@
+import { writeSync } from 'node:fs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { request as httpRequest } from 'node:http';
 import {
@@ -97,7 +98,8 @@ async function post(path, payload, signal) {
 }
 
 export function apply(ctx) {
-  const registeredGuestPluginTools = new Set();
+  const registeredPluginTools = new Set();
+  const taskOnly = process.env.LARK_BRIDGE_TASK_ONLY === '1';
   function register(name, execute) {
     ctx.tools.register(
       defineTool({
@@ -240,7 +242,7 @@ export function apply(ctx) {
           },
         });
         ctx.tools.register(spec);
-        if (pluginGuard.role === 'guest') registeredGuestPluginTools.add(tool.name);
+        registeredPluginTools.add(tool.name);
       } catch {
         // 忽略该动态工具失败。
       }
@@ -250,11 +252,16 @@ export function apply(ctx) {
   }
 
   ctx.on('tools/pre-execute', async (exec, next) => {
+    if (taskOnly) {
+      if (exec.signal?.aborted) return { kind: 'cancel' };
+      if (!registeredPluginTools.has(exec.name)) return { kind: 'deny', reason: '本轮只允许使用任务工具' };
+      return next();
+    }
     if (role() !== 'guest') return next();
     if (exec.signal?.aborted) return { kind: 'cancel' };
     const tool = exec.name;
     if (AUTO_ALLOW.has(tool)) return next();
-    if (registeredGuestPluginTools.has(tool)) return next();
+    if (registeredPluginTools.has(tool)) return next();
     if (!APPROVAL_TOOLS.has(tool)) {
       return { kind: 'deny', reason: `访客只读模式：不允许使用工具 ${tool}` };
     }
@@ -267,4 +274,8 @@ export function apply(ctx) {
       return { kind: 'deny', reason: `授权检查失败，已拒绝：${err.message}` };
     }
   });
+  // 使用独立管道，不能用模型输出或 stderr 代替守卫安装确认。
+  if (process.env.LARK_DSH_READY_FD === '3') {
+    writeSync(3, JSON.stringify({ ready: true, tools: [...registeredPluginTools] }) + '\n');
+  }
 }
