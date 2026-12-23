@@ -3,10 +3,26 @@ import { dirname } from 'node:path';
 
 /** sessions.json 里保存全局默认模型的保留键（不是真实会话 scope）。 */
 export const GLOBAL_MODEL_SCOPE = '__global__';
+export const GROUP_MODEL_PREFIX = '__group__:';
 
 export function getGlobalModel(store) {
   const model = store?.get?.(GLOBAL_MODEL_SCOPE)?.model;
   return typeof model === 'string' && model ? model : undefined;
+}
+
+export function groupModelScope(chatId) {
+  return `${GROUP_MODEL_PREFIX}${chatId}`;
+}
+
+export function getGroupModel(store, chatId) {
+  if (!chatId) return undefined;
+  const model = store?.get?.(groupModelScope(chatId))?.model;
+  return typeof model === 'string' && model ? model : undefined;
+}
+
+/** 会话默认模型：本群默认优先于全局默认（单会话覆盖由调用方再叠一层）。 */
+export function getDefaultModel(store, chatId) {
+  return getGroupModel(store, chatId) || getGlobalModel(store);
 }
 
 /**
