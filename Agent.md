@@ -38,6 +38,9 @@ src/
   claude.js         Claude Code 适配（stream-json、session 续接、费用、干净访客配置）
   dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装、模型列表与按任务 --patch 切换模型）
   card.js        卡片 2.0 状态与渲染（agent 标签、streaming_mode、费用、停止按钮）
+  card-session.js 卡片流式生命周期（终态一次更新、迟到更新忽略、失败隔离）
+  db/            Node 24 内置 SQLite 存储（专用 Worker、迁移互斥与备份恢复）
+  delivery/      消息分页与可靠投递（Markdown 解析、容量预算、顺序发送与降级）
   cron.js        内置定时任务兼容导出入口
   cron/          定时任务模块：expression（表达式/调度时刻）、store（配置/状态/历史/中断恢复）、exec（进程组超时）、scheduler（依赖/错过策略/并发/历史）
   sessions.js    per-scope 会话/工作目录存储
@@ -76,7 +79,7 @@ node bin/lark-bridge service restart [--profile <name>]   # 延迟重启用这�
 npm test
 ```
 
-要求：macOS，Node >= 20.12。默认 agent 需要 DeepSeek Harness.app；`agent: claude` profile 需要本机可用的 `claude` CLI。
+要求：macOS，Node >= 24（使用内置 `node:sqlite`）。默认 agent 需要 DeepSeek Harness.app；`agent: claude` profile 需要本机可用的 `claude` CLI。
 DSH 模型来自 `~/.dsh/settings.yaml`，可在 `config.json` 的 `dsh.provider` / `dsh.model` 指定；Claude 沿用用户配置。
 访客：DSH 用 guard 插件，Claude 用干净配置 + PreToolUse hook + 桥 MCP；两者都禁止 Bash/shell，读文件/飞书文档/消息逐次授权。
 

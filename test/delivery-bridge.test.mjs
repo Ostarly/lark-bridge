@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { AccessStore } from '../src/access.js';
 import { ApprovalManager } from '../src/approvals.js';
 import { createBridge } from '../src/bridge.js';
+import { openDatabase } from '../src/db/client.js';
 import { DEFAULT_LIMITS, cardFits, inspectCard } from '../src/delivery/limits.js';
 import { SessionStore } from '../src/sessions.js';
 
@@ -266,6 +267,22 @@ test('Bridge 主卡终态 flush 失败：完整内容在原话题以纯文本补
   assert.equal(env.channel.sent.length, 1);
   assert.equal(env.channel.sent[0].input.text, '最终完整结论');
   assert.ok(env.channel.sent[0].opts);
+});
+
+test('数据库不可用不影响普通对话分卡与降级投递', async (t) => {
+  const dbDir = mkdtempSync(join(tmpdir(), 'lb-db-down-'));
+  t.after(() => rmSync(dbDir, { recursive: true, force: true }));
+  const blocker = join(dbDir, 'blocker');
+  writeFileSync(blocker, 'x');
+  await assert.rejects(openDatabase({ dbPath: join(blocker, 'collab.db') }));
+
+  const env = await setup();
+  t.after(env.cleanup);
+  const result = await env.bridge.runCronPrompt({
+    chatId: 'oc_dm', chatType: 'p2p', prompt: '方案', jobId: 'no-db-1',
+  });
+  assert.equal(result.status, 'succeeded');
+  assert.ok(env.channel.sent.filter((entry) => entry.input.card).length >= 1);
 });
 
 test('群聊话题：后续卡片沿用 replyTo 与 replyInThread，不另开公屏消息', async (t) => {

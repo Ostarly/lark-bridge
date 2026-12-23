@@ -7,7 +7,7 @@
 
 ## 前置
 
-- macOS，Node.js >= 20.12
+- macOS，Node.js >= 24（使用内置 `node:sqlite`）
 - 默认 agent 需要已安装 DeepSeek Harness.app；用 Claude Code 的 profile 需要对应 `claude` CLI（本机已登录/可用）
 - 飞书开放平台应用（自建应用）已开启：
   - **机器人**能力
