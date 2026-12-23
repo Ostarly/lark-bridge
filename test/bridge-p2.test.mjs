@@ -128,5 +128,6 @@ test('buildTaskPrompt：群聊本人消息带 chatId、身份校验与读群历�
   const prompt = buildTaskPrompt(ctx, { cwd: '/tmp' });
   assert.ok(prompt.includes('聊天类型：飞书群聊（chatId=oc_group）'));
   assert.ok(prompt.includes('已由桥校验为本人'));
+  assert.ok(prompt.includes('feishu_search_messages'));
   assert.ok(prompt.includes('lark-cli im +chat-messages-list --chat-id oc_group'));
 });
