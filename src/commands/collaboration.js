@@ -22,7 +22,8 @@ function parseCreateArgs(arg) {
 function helpText() {
   return [
     '协作命令：',
-    '- `/collab status` 查看本群团队与最近项目',
+    '- `/collab status` 查看本群团队、最近项目与待对账分片',
+    '- `/collab reconcile <outboxId> confirmed <messageId>` 确认已送达；确认未送达用 `not_found`',
     '- `/collab create manager=<bot> workers=<a,b> reviewers=<c,d>` 生成创建预览',
     '- `/collab confirm <proposalId> <token>` 由创建者本人确认',
     '- `/collab dispatch <需求>` 由 Manager 生成计划并派单',
@@ -67,7 +68,18 @@ export async function handleCollaboration(ctx, arg, deps) {
       } else {
         lines.push('最近没有项目。');
       }
+      for (const row of await collaboration.listUnresolved(team.teamId, ctx.chatId)) {
+        lines.push(`待对账：${row.outbox_id}｜${row.project_id} 第 ${row.chunk_index + 1} 片｜${row.status}`);
+      }
       await reply(ctx, lines.join('\n'));
+      return true;
+    }
+    if (action === 'reconcile') {
+      const [outboxId, result, remoteMessageId] = rest.split(/\s+/);
+      const updated = await collaboration.reconcileForChat({
+        chatId: ctx.chatId, actorUserId: ctx.senderId, outboxId, result, remoteMessageId,
+      });
+      await reply(ctx, `投递 ${outboxId} 已更新为 ${updated.status}`);
       return true;
     }
     if (action === 'create') {
@@ -98,7 +110,7 @@ export async function handleCollaboration(ctx, arg, deps) {
         return true;
       }
       const team = await collaboration.confirmForChat({
-        proposalId, token, actorUserId: ctx.senderId,
+        chatId: ctx.chatId, proposalId, token, actorUserId: ctx.senderId,
       });
       await reply(ctx, `✅ 已创建协作团队 ${team.teamId}，Manager：${team.managerBotId}。`);
       return true;

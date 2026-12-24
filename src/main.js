@@ -203,7 +203,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
     guard = await startGuardServer({ approvals, config, log, channel, stateDir, pluginRegistry });
     try {
       collaboration = await createCollaborationService({
-        config, agent, channel, approvals, guardUrl: guard.url,
+        config, agent, channel, approvals, guardUrl: guard.url, pricingSnapshot,
         profileInfo, stateDir, profile: profileInfo.name, log,
       });
     } catch (err) {

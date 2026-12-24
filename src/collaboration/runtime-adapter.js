@@ -20,7 +20,6 @@ export function createRuntimeExecutor({
     const token = randomBytes(16).toString('hex');
     const saved = sessions.get(ctx.sessionKey) || {};
     const cwd = ctx.workdir || runtime.guestCwd || config.workspace;
-    const agentCwd = runtime.type === 'claude' && runtime.guestCwd ? runtime.guestCwd : cwd;
     const state = createRunState({
       cwd,
       model: runtime.model,
@@ -77,7 +76,7 @@ export function createRuntimeExecutor({
         runtime,
         ctx: { taskOnly: false },
         cwd,
-        agentCwd,
+        agentCwd: cwd,
         sessionId: saved.sessionId,
         role: 'guest',
         model: runtime.model,
@@ -109,7 +108,7 @@ export function createRuntimeExecutor({
         log,
       });
       run = runtime.runTask(invocation);
-      active.set(token, { stop: () => run.stop?.() });
+      active.set(token, { jobId: ctx.job?.jobId, stop: () => run.stop?.() });
       if (Number.isFinite(ctx.timeoutMs) && ctx.timeoutMs > 0) {
         timer = setTimeout(() => {
           timedOut = true;
@@ -137,6 +136,8 @@ export function createRuntimeExecutor({
       };
     } catch (err) {
       runError = err;
+      const cost = taskCostUsd(state);
+      if (Number.isFinite(cost) && err instanceof Error) err.costUsd = cost;
       throw err;
     } finally {
       if (timer) clearTimeout(timer);
@@ -148,6 +149,9 @@ export function createRuntimeExecutor({
     }
   }
 
+  execute.stopJob = (jobId) => {
+    for (const item of active.values()) if (item.jobId === jobId) item.stop();
+  };
   execute.stopAll = () => {
     for (const item of active.values()) {
       try { item.stop?.(); } catch { /* 尽力停止 */ }

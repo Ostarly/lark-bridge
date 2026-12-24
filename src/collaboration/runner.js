@@ -66,7 +66,7 @@ function resolveActualCost(result, job) {
 
 function buildWorkerPrompt({ contract, workItem, job }) {
   const lines = [
-    '你是协作团队中的 Worker。请严格按合同完成工作并给出可冻结的成果。',
+    '你是协作团队中的 Worker。请严格按合同完成工作并给出可冻结的成果。不得代写独立审查结论。',
     `工作项：${workItem.title}`,
     `目标：${contract.objective || workItem.objective}`,
   ];
@@ -77,6 +77,9 @@ function buildWorkerPrompt({ contract, workItem, job }) {
   }
   if (Array.isArray(contract.constraints) && contract.constraints.length) {
     lines.push(`约束：${contract.constraints.join('；')}`);
+  }
+  if (contract.exactOutput != null) {
+    lines.push(`完整成果必须逐字等于以下 JSON 字符串的内容（不含引号，不附加包装）：${JSON.stringify(contract.exactOutput)}`);
   }
   if (Array.isArray(contract.acceptance) && contract.acceptance.length) {
     lines.push('验收标准：');
@@ -92,9 +95,14 @@ function buildWorkerPrompt({ contract, workItem, job }) {
 function buildReviewerPrompt({ contract, workItem, artifacts, job, excerpts = [] }) {
   const lines = [
     '你是协作团队中的独立 Reviewer。请只读检查冻结成果，独立给出 PASS / REWORK / BLOCKED 结论。',
+    '本次独立核对由你执行，在 evidence 写明依据。只对 Worker 能修正的成果问题要求 REWORK；无法核实的必要流程证据应标记 BLOCKED，不可虚构。',
+    ...((contract.constraints || []).map((constraint) => `约束：${constraint}`)),
     `工作项：${workItem.title}`,
     `目标：${contract.objective || workItem.objective}`,
   ];
+  if (contract.exactOutput != null) {
+    lines.push(`完整成果必须逐字等于以下 JSON 字符串的内容（不含引号，不附加包装）：${JSON.stringify(contract.exactOutput)}`);
+  }
   if (Array.isArray(contract.acceptance) && contract.acceptance.length) {
     lines.push('验收标准：');
     for (const item of contract.acceptance) lines.push(`- ${item}`);
@@ -124,7 +132,7 @@ function buildReviewerPrompt({ contract, workItem, artifacts, job, excerpts = []
 export class CollaborationRunner {
   constructor({
     workflow, db, botId, execute, artifactStore, isolation,
-    notify = () => {}, log = null, pollIntervalMs = 2000, workRoot = null,
+    notify = () => {}, log = null, pollIntervalMs = 2000, workRoot = null, leaseMs = 60_000,
   } = {}) {
     if (!workflow || !db || !botId || typeof execute !== 'function' || !artifactStore) {
       throw new CollabError('CollaborationRunner 参数不完整', 'invalid_config');
@@ -138,7 +146,8 @@ export class CollaborationRunner {
     this.notify = notify;
     this.log = log;
     this.pollIntervalMs = pollIntervalMs;
-    this.workRoot = workRoot || join(artifactStore.rootDir, 'work');
+    this.leaseMs = leaseMs;
+    this.workRoot = workRoot || this.isolation.isolatedWorkspaceRoot || join(artifactStore.rootDir, 'work');
     this.stopped = true;
     this.timer = null;
     this.running = false;
@@ -208,7 +217,7 @@ export class CollaborationRunner {
       while (true) {
         let job;
         try {
-          job = await this.workflow.claimJob({ botId: this.botId });
+          job = await this.workflow.claimJob({ botId: this.botId, leaseMs: this.leaseMs });
         } catch (err) {
           this._log('warn', '领取 Job 失败', { error: err.message });
           break;
@@ -224,6 +233,23 @@ export class CollaborationRunner {
   }
 
   async runJob(job) {
+    const timer = setInterval(() => {
+      void this.workflow.renewLease({
+        jobId: job.jobId, botId: this.botId, leaseGeneration: job.leaseGeneration, leaseMs: this.leaseMs,
+      }).catch((err) => {
+        this._log('warn', '协作租约续期失败', { jobId: job.jobId, error: err.message });
+        if (err.code === 'lease_invalid') this.execute.stopJob?.(job.jobId);
+      });
+    }, Math.max(1, Math.floor(this.leaseMs / 3)));
+    timer.unref?.();
+    try {
+      return await this._executeJob(job);
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
+  async _executeJob(job) {
     if (job.jobType === 'worker') return this._runWorker(job);
     if (job.jobType === 'reviewer') return this._runReviewer(job);
     return this._fail(job, `不支持的 Job 类型：${job.jobType}`);
@@ -279,7 +305,7 @@ export class CollaborationRunner {
         timeoutMs: Number(contract.maxExecutionMinutes || 30) * 60_000,
       });
     } catch (err) {
-      return this._fail(job, `worker_execute_failed:${err.message}`);
+      return this._fail(job, `worker_execute_failed:${err.message}`, err.costUsd ?? null);
     }
     if (!result || typeof result !== 'object') return this._fail(job, 'worker_empty_result');
     const cost = resolveActualCost(result, job);
@@ -350,6 +376,7 @@ export class CollaborationRunner {
       String(job.projectId).replace(/[^A-Za-z0-9._-]/g, '_'),
       String(job.workItemId).replace(/[^A-Za-z0-9._-]/g, '_'),
       `${String(job.attemptId).replace(/[^A-Za-z0-9._-]/g, '_')}-review`,
+      job.jobId,
     );
     mkdirSync(workdir, { recursive: true });
     let result;
@@ -368,12 +395,17 @@ export class CollaborationRunner {
         timeoutMs: Number(contract.maxExecutionMinutes || 30) * 60_000,
       });
     } catch (err) {
-      return this._fail(job, `reviewer_execute_failed:${err.message}`);
+      return this._fail(job, `reviewer_execute_failed:${err.message}`, err.costUsd ?? null);
     }
     const cost = resolveActualCost(result, job);
     const review = normalizeReviewResult(result);
     try {
-      await this.workflow.submitReview({
+      for (const artifact of artifacts) this.artifactStore.verify(artifact.location, artifact.checksum);
+    } catch (err) {
+      return this._fail(job, `artifact_verify_failed:${err.message}`, cost);
+    }
+    try {
+      const submitted = await this.workflow.submitReview({
         jobId: job.jobId,
         botId: this.botId,
         leaseGeneration: job.leaseGeneration,
@@ -387,6 +419,7 @@ export class CollaborationRunner {
         },
         actualCostUsd: cost,
       });
+      review.verdict = submitted.review.verdict;
     } catch (err) {
       return { jobId: job.jobId, status: 'submit_failed', reason: err.message };
     }

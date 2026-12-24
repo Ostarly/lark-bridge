@@ -191,6 +191,9 @@ export function loadConfig(stateDir) {
     typeof value === 'string' && value.trim() ? expandHome(value.trim()) : undefined;
   const optionalText = (value) =>
     typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  const identityMap = (value) => Object.fromEntries(Object.entries(value ?? {})
+    .filter(([key, id]) => key && typeof id === 'string' && id.trim())
+    .map(([key, id]) => [key, id.trim()]));
   const collaboration = {
     enabled: collabRaw.enabled === true,
     tenantId: optionalText(collabRaw.tenantId) || 'default',
@@ -199,6 +202,8 @@ export function loadConfig(stateDir) {
     dbPath: optionalPath(collabRaw.dbPath),
     artifactsDir: optionalPath(collabRaw.artifactsDir),
     allowedUsers: stringList(collabRaw.allowedUsers),
+    userIdentities: identityMap(collabRaw.userIdentities),
+    botOpenIds: identityMap(collabRaw.botOpenIds),
     allowedChats: stringList(collabRaw.allowedChats),
     allowedBotIds: stringList(collabRaw.allowedBotIds),
     maxConcurrency: positiveInt(collabRaw.maxConcurrency, 2),

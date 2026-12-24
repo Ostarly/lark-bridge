@@ -1,3 +1,4 @@
+import { classifyDeliveryError } from '../delivery/sender.js';
 import { CollabError } from './errors.js';
 
 function contentText(record) {
@@ -94,7 +95,10 @@ export class OutboxDeliveryWorker {
         throw error;
       }
     } catch (err) {
-      if (err?.definite === true) {
+      const code = String(err?.response?.data?.code ?? err?.code ?? '');
+      const kind = classifyDeliveryError(err);
+      if (err?.definite === true || ['permission', 'content_limit', 'table_limit'].includes(kind) ||
+          ['230099', 'permission_denied', 'invalid_argument'].includes(code)) {
         await this.outbox.markFailed({ outboxId: record.outboxId });
         this._log('warn', 'Outbox 明确发送失败', { outboxId: record.outboxId, error: err.message });
         return { outboxId: record.outboxId, status: 'failed', error: err.message };
@@ -120,6 +124,14 @@ export class OutboxDeliveryWorker {
       remoteMessageId: confirmed.remoteMessageId,
       projectDelivered: delivered,
     };
+  }
+
+  async recoverConfirmed() {
+    const rows = await this.db.all(`SELECT p.project_id FROM projects p
+      JOIN outbox o ON o.project_id = p.project_id AND o.event_type = 'project.accepted'
+      WHERE p.status = 'ACCEPTED' GROUP BY p.project_id
+      HAVING COUNT(*) = MAX(o.chunk_count) AND SUM(o.status <> 'confirmed') = 0`);
+    for (const row of rows) await this.workflow.markProjectDelivered(row.project_id);
   }
 
   async _maybeDelivered(record) {

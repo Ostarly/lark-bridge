@@ -141,16 +141,20 @@ Claude owner 和访客都由同一个 stdio MCP server 提供工具：
 
 ## 多 Bot 团队协作
 
-`collaboration.enabled` 默认 `false`。启用后各 profile 共享同一个协作 SQLite（默认 `<状态目录>/collaboration/collab.db`），注册本机 Bot，并由后台 Runner 领取本 Bot 的 Worker/Reviewer Job、通过独立会话执行，Outbox 按分片顺序投递到原话题。
+`collaboration.enabled` 默认 `false`。启用后各 profile 须显式配置相同的 `dbPath`、`artifactsDir`（默认各自位于 profile 状态目录中，不共享），注册本机 Bot，并由后台 Runner 领取本 Bot 的 Worker/Reviewer Job、通过独立会话执行，Outbox 按分片顺序投递到原话题。
 
 ```jsonc
 "collaboration": {
   "enabled": true,
   "tenantId": "default",
-  "botId": "worker-a",                 // 可选；默认为 profile 名
+  "dbPath": "~/.lark-dsh-bridge/collaboration/collab.db",
+  "artifactsDir": "~/.lark-dsh-bridge/collaboration/artifacts",
+  "botId": "bot-a",                    // 可选；默认为 profile 名
   "displayName": "Worker A",           // 可选
   "allowedUsers": ["ou_owner"],        // 部署级白名单，支持 tenant:userId 或 *
   "allowedChats": ["oc_xxx"],          // 部署级白名单，支持 tenant:chatId 或 *
+  "botOpenIds": { "bot-a": "ou_a", "bot-b": "ou_b" }, // 当前应用视角下的群机器人 open_id
+  "userIdentities": { "ou_owner": "owner-1" }, // 可选，跨应用使用相同的稳定身份
   "allowedBotIds": ["bot-a", "bot-b"], // 允许加入团队的本机 Bot
   "allowWrites": false,                // Worker 写入需同时配置 isolatedWorkspaceRoot
   "isolatedWorkspaceRoot": "~/.lark-dsh-bridge/collaboration/workspaces",
@@ -161,7 +165,10 @@ Claude owner 和访客都由同一个 stdio MCP server 提供工具：
 
 团队由群内 `/collab create manager=<bot> workers=<a,b> reviewers=<c,d>` 预览，创建者本人 `/collab confirm <proposalId> <token>` 确认；Owner 唯一且不可变，Manager 单选，Worker/Reviewer 多选，可按群独立配置。派单使用 `/collab dispatch <需求>`（Manager 生成计划）或 `/collab plan <JSON>`（受校验计划）；`/collab status`、`pause`、`resume`、`cancel` 管理项目。
 
+- 各应用的 open_id 不通用。每个 profile 按自己视角填写 `botOpenIds`，建队/确认/调角色均按实时群名单核验，不按显示名匹配。`allowedUsers` 使用本应用的 open_id；只有明确配置 `userIdentities` 的本地 ID 才映射为共享身份，映射需与既有 Owner 一致。未配置时保留原身份。
+- 从该群当前 Manager 发起 `/collab dispatch` 或 `/collab plan`，仅 Manager 投递结果。`/collab status` 列出异常分片。Owner 核对话题后用 `/collab reconcile <outboxId> confirmed <messageId>` 确认送达，或确认未送达后用 `/collab reconcile <outboxId> not_found` 重新排队。未知结果不会直接重发。
 - 隔离门禁：Claude 需要 `guestCwd`，DSH 需要 `guardUrl` 与 `dsh.installDir`；Worker 写入还要求 `allowWrites` 与 `isolatedWorkspaceRoot`。隔离不达标时 Job 失败，不调用模型。
+- 若交付内容要求精确匹配，在工作项设置 `exactOutput`（非空字符串）。系统核对完整冻结原文，包括空白；不匹配不得通过，不能用 JSON 内的某个字段替代。未设置时只走常规审查。
 - 成果冻结：Worker 产出按团队/项目/工作项/尝试冻结并校验 sha256；Reviewer 只读校验后给出 `PASS / REWORK / BLOCKED`，全部主张通过后才 `ACCEPTED`。
 - 交付：项目验收后按 `chunkText` 分片写入 Outbox；仅必要分片全部确认后才标记 `DELIVERED`。未知回包保留 `unknown` 等待对账，不盲目重发；重启只补投未确认分片，不重跑已冻结成果。
 
