@@ -4,10 +4,12 @@ import { errorMessage } from '../log.js';
 import { openDatabase } from '../db/client.js';
 import { MIGRATIONS } from '../db/migrations.js';
 import { ArtifactStore } from './artifacts.js';
+import { createDelegation } from './delegation.js';
 import { OutboxDeliveryWorker } from './delivery.js';
 import { resolveIsolation } from './isolation.js';
 import { OutboxService } from './outbox.js';
 import { dispatchPlan, dispatchRequirement } from './planner.js';
+import { createProgress } from './progress.js';
 import { CollaborationRunner } from './runner.js';
 import { createRuntimeExecutor } from './runtime-adapter.js';
 import { TeamService } from './teams.js';
@@ -23,7 +25,7 @@ function allowList(values) {
 
 /** 部署级协作服务：默认关闭；启用时共享 SQLite、启动本机 Runner 与 Outbox 投递。 */
 export async function createCollaborationService({
-  config, agent, channel, approvals, guardUrl, pricingSnapshot, profileInfo, stateDir, profile, log,
+  config, agent, channel, approvals, guardUrl, pricingSnapshot, profileInfo, stateDir, profile, log, readDoc,
 } = {}) {
   const cfg = config?.collaboration;
   if (!cfg?.enabled) return null;
@@ -82,8 +84,11 @@ export async function createCollaborationService({
   const workflow = new WorkflowService({ db, teams, outbox });
   const artifactStore = new ArtifactStore({ rootDir: artifactsDir });
   const isolation = resolveIsolation({ config, runtime: agent, guardUrl });
+  const delegation = createDelegation({ db, teams, localBotId, tenantId: cfg.tenantId || 'default', config, isolation,
+    root: isolation.isolatedWorkspaceRoot || join(artifactStore.rootDir, 'work'),
+    channel, approvals, log, readDoc, assess: ctx => execute(ctx), pollIntervalMs: cfg.pollIntervalMs || 2000 });
   const execute = createRuntimeExecutor({
-    runtime: agent, config, stateDir, profile, guardUrl, approvals, pricingSnapshot, log,
+    runtime: agent, config, stateDir, profile, guardUrl, approvals, pricingSnapshot, log, delegation,
   });
   const runner = new CollaborationRunner({
     workflow,
@@ -116,6 +121,8 @@ export async function createCollaborationService({
       };
     },
   });
+  const progress = createProgress({ db, channel, localBotId, tenantId: cfg.tenantId || 'default', teams, log,
+    pollIntervalMs: cfg.pollIntervalMs || 2000 });
   let heartbeatTimer = null;
 
   const scopeForChat = (chatId) => ({ tenantId: cfg.tenantId || 'default', chatId });
@@ -236,20 +243,20 @@ export async function createCollaborationService({
     return recovering;
   }
 
-  async function manageProject({ chatId, actorUserId, projectId, action, reason }) {
+  async function manageProject({ chatId, actorUserId, projectId, action, reason, expectedVersion }) {
     const team = await getTeamForChat(chatId);
     if (!team) throw Object.assign(new Error('本群尚未创建协作团队'), { code: 'team_not_found' });
     const scope = scopeForChat(chatId);
     if (action === 'pause') {
-      return workflow.pauseProject({ teamId: team.teamId, scope, actor: actorFor(actorUserId), projectId, reason });
+      return workflow.pauseProject({ teamId: team.teamId, scope, actor: actorFor(actorUserId), projectId, reason, expectedVersion });
     }
     if (action === 'resume') {
-      const result = await workflow.resumeProject({ teamId: team.teamId, scope, actor: actorFor(actorUserId), projectId });
+      const result = await workflow.resumeProject({ teamId: team.teamId, scope, actor: actorFor(actorUserId), projectId, expectedVersion });
       void runner.wake().catch(() => {});
       return result;
     }
     if (action === 'cancel') {
-      return workflow.cancelProject({ teamId: team.teamId, scope, actor: actorFor(actorUserId), projectId, reason });
+      return workflow.cancelProject({ teamId: team.teamId, scope, actor: actorFor(actorUserId), projectId, reason, expectedVersion });
     }
     throw Object.assign(new Error('未知项目操作'), { code: 'invalid_action' });
   }
@@ -276,11 +283,15 @@ export async function createCollaborationService({
     dispatch,
     dispatchConcretePlan,
     manageProject,
+    progress,
+    delegation,
     start() {
       if (heartbeatTimer) return;
       void recover();
       runner.start();
       delivery.start();
+      progress.start();
+      delegation.start();
       heartbeatTimer = setInterval(recover, 30_000);
       heartbeatTimer.unref?.();
     },
@@ -290,7 +301,7 @@ export async function createCollaborationService({
       runner.stop();
       delivery.stop();
       execute.stopAll?.();
-      await recovering;
+      await Promise.all([recovering, progress.stop(), delegation.stop()]);
       await db.close().catch(() => {});
     },
   };

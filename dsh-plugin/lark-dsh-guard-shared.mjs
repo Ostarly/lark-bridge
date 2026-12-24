@@ -306,7 +306,7 @@ export async function invokePluginTool({
   tool,
   args,
   signal,
-  timeoutMs = 10000,
+  timeoutMs = tool === 'collab_document' ? 180000 : 10000,
   fetchImpl = fetch,
 }) {
   const failText = '插件工具调用失败';

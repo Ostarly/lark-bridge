@@ -154,6 +154,7 @@ export async function dispatchRequirement({
   const prompt = [
     '你是协作团队的 Manager。请把需求拆成可独立执行和验收的工作项，并只输出 JSON。',
     'objective 只写 Worker 要完成的工作；acceptance 只写能根据冻结成果直接判定的交付标准。',
+    '原需求要求参考飞书文档时，把原始文档链接和用途写入需要它的工作项 objective，要求先用 collab_document 申请；不得自行添加链接、访问个人消息或绕过审批。',
     '审查人的独立核对由 Reviewer 执行；角色、任务数、预算及工具限制是流程约束，放在对应字段或 constraints，不要求 Worker 自证。',
     '用户明确要求逐字输出特定字符串时，必须把原文填入工作项 exactOutput 字符串字段，否则省略。不得要求成果包含之后才产生的审查结论。',
     ...(intake ? [`成员显示名与角色映射：${JSON.stringify(intake.members)}。按用户指定分工，字段必须填写 id，必须有独立审查人。`] : []),
@@ -198,7 +199,8 @@ export async function dispatchRequirement({
     }
     if (workers.some(id => !assignedWorkers.has(id))) throw new CollabError('未按要求分配 Worker', 'invalid_plan');
   }
-  if (intake || !plan.requirement) plan.requirement = String(requirement).trim();
+  // 文档授权范围只认本人原文，不能由模型生成的计划扩大。
+  plan.requirement = String(requirement).trim();
   plan.threadRootMessageId = threadRootMessageId;
   return dispatchPlan({
     workflow, teamId, scope, actor, plan, intake,

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import test from 'node:test';
+import { startGuardServer } from '../src/guard-server.js';
 import { createBridge } from '../src/bridge.js';
 import { ApprovalManager } from '../src/approvals.js';
 import { SessionStore } from '../src/sessions.js';
@@ -25,7 +26,7 @@ async function until(check) {
   assert.fail(`timeout: ${check}`);
 }
 
-async function setup(t, { unavailable = false, classify = () => '{"intent":"suggest"}' } = {}) {
+async function setup(t, { unavailable = false, classify = () => '{"intent":"suggest"}', readDoc } = {}) {
   const checks = [];
   const dir = mkdtempSync(join(tmpdir(), 'lb-intake-'));
   const calls = [], sent = [], runs = [], services = [], edits = [];
@@ -88,7 +89,7 @@ async function setup(t, { unavailable = false, classify = () => '{"intent":"sugg
   };
   const config = { appId: 'cli_lead', ownerOpenId: owner, workspace: dir, attachments: {},
     notify: { groupOnFinish: 'off' }, relay: { enabled: true }, timeouts: { idleMinutes: 0, maxTurnMinutes: 0 } };
-  const common = { channel, agent, approvals, guardUrl: 'http://127.0.0.1:1', log, stateDir: dir };
+  const common = { channel, agent, approvals, readDoc, guardUrl: 'http://127.0.0.1:1', log, stateDir: dir };
   async function start(botId) {
     const service = await createCollaborationService({ ...common, profile: botId, config: {
       ...config, appId: `cli_${botId}`, collaboration: { enabled: true, botId, displayName: botNames[botId],
@@ -126,10 +127,421 @@ async function setup(t, { unavailable = false, classify = () => '{"intent":"sugg
       action: { tag: 'button', value: buttons[button].behaviors[0].value } });
   }
   const projects = () => manager.db.all('SELECT * FROM projects');
-  return { manager, worker, reviewer, channel, checks, checkRuns, calls, runs, sent, edits, message, click, projects, originals, start };
+  return { manager, worker, reviewer, channel, checks, checkRuns, calls, runs, sent, edits, message, click, projects, originals, start, approvals, config, agent };
 }
 
 const research = '有个复杂需求 需要点研究海外游戏增长方案';
+
+function press(e, card, label, extra = {}) {
+  const button = card.body.elements.find(el => el.tag === 'button' && el.text.content === label);
+  assert.ok(button, `缺少按钮：${label}`);
+  return e.channel.handlers.cardAction({ chatId, operator: { openId: owner }, messageId: e.sent[0].messageId,
+    action: { value: button.behaviors[0].value }, ...extra });
+}
+
+async function launched(e) {
+  await e.message(fuzzy);
+  const reply = await e.click(0, 0);
+  assert.equal(reply.card?.type, 'raw');
+  assert.match(JSON.stringify(reply.card.data), /正在核对/);
+  assert.doesNotMatch(JSON.stringify(reply.card.data), /仅由星星助手处理|暂不执行/);
+  await until(() => e.edits.some(edit => JSON.stringify(edit.card).includes('project_')));
+  return e.edits.at(-1).card;
+}
+
+const docUrl = 'https://example.feishu.cn/docx/TestOnly123';
+async function delegationFixture(t, needed = true) {
+  const reads = [], checks = [];
+  const e = await setup(t, { readDoc: async ({ url }) => { reads.push(url); return { ok: true, content: '模拟文档正文' }; } });
+  const guard = await startGuardServer({ approvals: e.approvals, config: e.config, channel: e.channel, log });
+  t.after(() => guard.close());
+  await e.message(`${fuzzy} 仅参考这份文档 ${docUrl}`);
+  await e.click(0, 0);
+  await until(() => e.edits.some(edit => JSON.stringify(edit.card).includes('project_')));
+  const invoke = async (args, tool, input = {}, route = '/plugin/tool') => {
+    const res = await fetch(guard.url + route, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: args.guard.token, tool, args: input }) });
+    return res.json();
+  };
+  const original = e.agent.runTask;
+  const calls = [];
+  e.agent.runTask = args => {
+    if (args.task.startsWith('协作资料必要性判断')) {
+      checks.push(args);
+      args.onEvent({ type: 'final', text: JSON.stringify({ needed }) });
+      return { stop() {}, done: Promise.resolve({ code: 0 }) };
+    }
+    if (args.task.includes('协作团队的 Manager') || args.task.startsWith('协作意图判定')) return original(args);
+    const gate = Promise.withResolvers();
+    calls.push({ args, invoke: (...a) => invoke(args, ...a), finish: gate.resolve });
+    return { stop: gate.resolve, done: gate.promise.then(() => original(args).done) };
+  };
+  async function run(bot) {
+    const index = calls.length;
+    const done = bot.runner.tick();
+    await until(() => calls.length > index);
+    return { ...calls[index], done };
+  }
+  const click = (label, extra = {}) => {
+    const msg = e.sent.at(-1);
+    const value = msg.payload.card.body.elements.find(el => el.text?.content === label)?.behaviors?.[0].value;
+    assert.ok(value, label);
+    return e.channel.handlers.cardAction({ messageId: msg.messageId, chatId: 'private', operator: { openId: owner }, action: { value }, ...extra });
+  };
+  async function request(w) {
+    const req = w.invoke('collab_document', { url: docUrl });
+    await until(async () => (await e.manager.db.get(`SELECT count(*) n FROM db_metadata WHERE key LIKE 'access:req:%'`)).n > 0);
+    await e.manager.delegation.tick();
+    return { req };
+  }
+  return { ...e, run, decide: click, request, reads, assessments: checks };
+}
+
+test('委托：真实守卫只允许本轮草稿，拒绝私人消息、越界文件、审查写入和过期运行', async t => {
+  const e = await delegationFixture(t);
+  const w = await e.run(e.worker);
+  assert.equal(w.args.runEnv.LARK_BRIDGE_TASK_ONLY, '1');
+  assert.equal((await w.invoke('', {}, '/feishu/messages')).ok, false);
+  assert.equal((await w.invoke('collab_write', { path: 'draft.txt', text: '草稿' })).ok, true);
+  assert.equal((await w.invoke('collab_read', { path: 'draft.txt' })).result, '草稿');
+  assert.match((await w.invoke('collab_list')).result, /draft.txt/);
+  for (const path of ['../outside', '.env', '/tmp/other', 'secrets/key', '.git']) {
+    assert.equal((await w.invoke('collab_write', { path, text: 'x' })).ok, false);
+  }
+  assert.equal((await w.invoke('collab_document', { url: docUrl + 'other' })).ok, false);
+  w.finish(); await w.done;
+  assert.equal((await w.invoke('collab_list')).ok, false);
+  const r = await e.run(e.reviewer);
+  assert.equal((await r.invoke('collab_write', { path: 'draft.txt', text: 'x' })).ok, false);
+  assert.match(r.args.task, /退回的草稿/);
+  r.finish(); await r.done;
+  assert.equal(e.sent.length, 1);
+  assert.equal(e.approvals.pending.size, 0);
+});
+
+test('委托：只有 Manager 发额外文档卡，拒绝绑定原卡和本人，复验不重复申请', async t => {
+  const e = await delegationFixture(t);
+  const w = await e.run(e.worker);
+  const req = w.invoke('collab_document', { url: docUrl });
+  await until(async () => (await e.worker.db.get(`SELECT count(*) n FROM db_metadata WHERE key LIKE 'access:req:%'`)).n > 0);
+  await e.worker.delegation.tick();
+  assert.equal(e.sent.length, 1);
+  const other = await e.start('lead');
+  await Promise.all([e.manager.delegation.tick(), other.delegation.tick()]);
+  assert.equal(e.sent.length, 2);
+  assert.equal(e.sent[1].to, owner);
+  assert.equal((await e.decide('允许本项目', { operator: { openId: 'other' } })).toast.type, 'error');
+  assert.equal((await e.decide('允许本项目', { messageId: 'copy' })).toast.type, 'error');
+  assert.equal((await e.decide('拒绝')).toast.type, 'success');
+  assert.equal((await e.decide('允许本项目')).toast.type, 'error');
+  assert.equal((await req).ok, false);
+  w.finish(); await w.done;
+  const r = await e.run(e.reviewer);
+  assert.equal((await r.invoke('collab_document', { url: docUrl })).ok, false);
+  r.finish(); await r.done;
+  assert.equal(e.sent.length, 2);
+});
+
+test('委托：Manager 判定非必要，不向本人发卡也不读取', async t => {
+  const e = await delegationFixture(t, false);
+  const w = await e.run(e.worker);
+  const { req } = await e.request(w);
+  assert.equal((await req).ok, false);
+  assert.equal(e.assessments.length, 1);
+  assert.equal(e.assessments[0].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+  assert.equal(e.assessments[0].runEnv.LARK_BRIDGE_COLLAB_WEB, '');
+  assert.equal(e.sent.length, 1);
+  assert.deepEqual(e.reads, []);
+  w.finish(); await w.done;
+});
+
+for (const label of ['允许本次', '允许本项目', '允许本团队', '允许本群 Manager']) {
+  test(`委托：${label} 的范围和撤销`, async t => {
+    const e = await delegationFixture(t);
+    const w = await e.run(e.worker);
+    const { req } = await e.request(w);
+    assert.deepEqual(e.reads, []);
+    const reply = await e.decide(label);
+    assert.equal(reply.toast.type, 'success');
+    assert.deepEqual(await req, { ok: true, result: '模拟文档正文' });
+    assert.deepEqual(e.reads, [docUrl]);
+    w.finish(); await w.done;
+    const r = await e.run(e.reviewer);
+    const reuse = await r.invoke('collab_document', { url: docUrl });
+    assert.equal(reuse.ok, label !== '允许本次');
+    if (label !== '允许本次') {
+      e.sent.at(-1).payload.card = reply.card.data;
+      assert.equal((await e.decide('撤销授权')).toast.type, 'success');
+      assert.equal((await r.invoke('collab_document', { url: docUrl })).ok, false);
+      assert.equal(e.reads.length, 2);
+    }
+    assert.equal(e.sent.length, 2);
+    r.finish(); await r.done;
+  });
+}
+
+test('委托：超时拒绝，审批卡不能在超时后复活', async t => {
+  const e = await delegationFixture(t);
+  const w = await e.run(e.worker);
+  const { req } = await e.request(w);
+  await e.manager.db.run(`UPDATE db_metadata SET value=json_set(value,'$.expires',1) WHERE key LIKE 'access:req:%'`);
+  await e.manager.delegation.tick();
+  assert.equal((await e.decide('允许本项目')).toast.type, 'error');
+  assert.equal((await req).ok, false);
+  assert.deepEqual(e.reads, []);
+  w.finish(); await w.done;
+});
+
+test('规划未返回即换卡；原卡二次取消挡住迟到的建项', async t => {
+  const e = await setup(t);
+  const gate = Promise.withResolvers();
+  const dispatch = e.manager.dispatch;
+  e.manager.dispatch = async args => { await gate.promise; return dispatch(args); };
+  await e.message(fuzzy);
+  const reply = await e.click(0, 0);
+  assert.equal(reply.card?.type, 'raw');
+  assert.match(JSON.stringify(reply.card.data), /正在核对/);
+  await press(e, reply.card.data, '取消任务');
+  await until(() => e.edits.some(edit => JSON.stringify(edit.card).includes('确认取消')));
+  await press(e, e.edits.at(-1).card, '确认取消');
+  gate.resolve();
+  await until(() => JSON.stringify(e.edits.at(-1)).includes('已取消'));
+  await wait(50);
+  assert.equal((await e.projects()).length, 0);
+  assert.doesNotMatch(JSON.stringify(e.edits.at(-1)), /未能完成/);
+});
+
+test('进度按钮绑定原卡、本人和项目版本，暂停、恢复、二次取消不会串单', async t => {
+  const e = await setup(t);
+  const card = await launched(e);
+  for (const extra of [{ messageId: 'copy' }, { chatId: 'oc_other' }, { operator: { openId: 'stranger' } }]) {
+    assert.equal((await press(e, card, '暂停任务', extra)).toast.type, 'error');
+  }
+  assert.equal((await e.projects())[0].status, 'RUNNING');
+  await press(e, card, '暂停任务');
+  await until(() => JSON.stringify(e.edits.at(-1)).includes('继续任务'));
+  assert.equal((await e.projects())[0].status, 'PAUSED');
+  await press(e, e.edits.at(-1).card, '继续任务');
+  await until(() => JSON.stringify(e.edits.at(-1)).includes('暂停任务'));
+  assert.equal((await press(e, card, '暂停任务')).toast.type, 'error');
+  await press(e, e.edits.at(-1).card, '取消任务');
+  await until(() => JSON.stringify(e.edits.at(-1)).includes('确认取消'));
+  assert.equal((await e.projects())[0].status, 'RUNNING');
+  const confirm = e.edits.at(-1).card;
+  await press(e, confirm, '确认取消');
+  await until(() => JSON.stringify(e.edits.at(-1)).includes('已取消'));
+  assert.equal((await press(e, confirm, '确认取消')).toast.type, 'error');
+  assert.equal((await e.projects())[0].status, 'CANCELLED');
+});
+
+test('原卡跟踪审查、退回、复验、投递与执行记录，重启不重派，其他 Bot 不写卡', async t => {
+  const e = await setup(t);
+  await launched(e);
+  const initial = e.edits.length;
+  await e.worker.runner.tick();
+  await e.worker.progress.tick();
+  assert.equal(e.edits.length, initial);
+  await e.manager.progress.tick();
+  assert.match(JSON.stringify(e.edits.at(-1)), /审查中 · 山峰助手/);
+  await e.reviewer.runner.tick();
+  await e.manager.progress.tick();
+  assert.match(JSON.stringify(e.edits.at(-1)), /整改/);
+  assert.match(JSON.stringify(e.edits.at(-1)), /缺少规则/);
+  await e.worker.runner.tick(); await e.reviewer.runner.tick();
+  await e.manager.progress.tick();
+  assert.match(JSON.stringify(e.edits.at(-1)), /正在投递/);
+  assert.doesNotMatch(JSON.stringify(e.edits.at(-1)), /已交付/);
+  await e.manager.delivery.tick();
+  const restarted = await e.start('lead');
+  await restarted.progress.tick();
+  const done = e.edits.at(-1).card;
+  assert.match(JSON.stringify(done), /已交付/);
+  assert.match(JSON.stringify(done), /审查 2 次.*整改 1 次/);
+  const count = e.edits.length;
+  await e.manager.progress.tick();
+  assert.equal(e.edits.length, count);
+  await press(e, done, '查看执行记录');
+  await until(() => JSON.stringify(e.edits.at(-1)).includes('执行记录 ·'));
+  assert.ok(e.edits.every(edit => edit.id === e.sent[0].messageId));
+  assert.equal(e.calls.length, 5);
+});
+
+test('规划心跳仅由确认实例续期，正常长规划仍能建项', async t => {
+  const e = await setup(t);
+  const gate = Promise.withResolvers();
+  const dispatch = e.manager.dispatch;
+  e.manager.dispatch = async args => { await gate.promise; return dispatch(args); };
+  await e.message(fuzzy);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const reply = await e.click(0, 0);
+  const id = reply.card.data.body.elements[1].behaviors[0].value.id;
+  const lease = async () => (await e.manager.db.get(`SELECT json_extract(payload_json,'$.live.planningUntil') AS expiry
+    FROM team_proposals WHERE proposal_id=?`, [id])).expiry;
+  assert.ok(await lease() > Date.now());
+  const shortened = Date.now() + 20_000;
+  await e.manager.db.run(`UPDATE team_proposals SET payload_json=json_set(payload_json,'$.live.planningUntil',?) WHERE proposal_id=?`, [shortened, id]);
+  const other = await e.start('lead');
+  await other.progress.tick();
+  assert.equal(await lease(), shortened);
+  t.mock.timers.tick(30_000);
+  await until(async () => await lease() > shortened);
+  gate.resolve();
+  await until(() => JSON.stringify(e.edits.at(-1)).includes('project_'));
+  assert.equal(await lease(), null);
+  assert.equal((await e.projects()).length, 1);
+});
+
+test('投递第二页结果未知时保留已确认页数，核对后才显示已交付', async t => {
+  const e = await setup(t);
+  await launched(e);
+  for (let i = 0; i < 2; i++) { await e.worker.runner.tick(); await e.reviewer.runner.tick(); }
+  const send = e.channel.send;
+  let pages = 0;
+  e.channel.send = async (...args) => ++pages === 2 ? {} : send(...args);
+  await e.manager.delivery.tick();
+  await e.manager.progress.tick();
+  const card = e.edits.at(-1).card;
+  assert.match(card.header.title.content, /投递待核对/);
+  assert.match(card.body.elements[0].text.content, /已确认送达 1\//);
+  assert.doesNotMatch(JSON.stringify(card), /已交付/);
+  const row = await e.manager.db.get(`SELECT outbox_id FROM outbox WHERE status='unknown'`);
+  await e.manager.reconcileForChat({ chatId, actorUserId: owner, outboxId: row.outbox_id, result: 'confirmed', remoteMessageId: 'page-2' });
+  await e.manager.delivery.tick();
+  await e.manager.progress.tick();
+  assert.match(e.edits.at(-1).card.header.title.content, /已交付/);
+  assert.equal(pages, (await e.manager.db.get('SELECT COUNT(*) AS n FROM outbox')).n);
+});
+
+test('规划进程中断后回收过期占位，迟到结果不建项，也不自动重派', async t => {
+  const e = await setup(t);
+  const gate = Promise.withResolvers();
+  const dispatch = e.manager.dispatch;
+  e.manager.dispatch = async args => { await gate.promise; return dispatch(args); };
+  await e.message(fuzzy);
+  const result = await e.click(0, 0);
+  const id = result.card.data.body.elements[1].behaviors[0].value.id;
+  await e.manager.db.run(`UPDATE team_proposals SET payload_json=json_set(payload_json,'$.live.planningUntil',1) WHERE proposal_id=?`, [id]);
+  const next = await e.start('lead');
+  await next.progress.tick();
+  gate.resolve();
+  await wait(80);
+  assert.match(JSON.stringify(e.edits.at(-1)), /规划中断/);
+  assert.equal((await e.projects()).length, 0);
+});
+
+test('两个 Manager 同时刷新只写一次；详情展开和收起不会被 SDK 前 128 字符去重误伤', async t => {
+  const e = await setup(t);
+  const first = await launched(e);
+  const other = await e.start('lead');
+  await e.worker.runner.tick();
+  const before = e.edits.length;
+  await Promise.all([e.manager.progress.tick(), other.progress.tick()]);
+  assert.equal(e.edits.length, before + 1);
+  const card = e.edits.at(-1).card;
+  await press(e, card, '查看详情');
+  await until(() => JSON.stringify(e.edits.at(-1)).includes('收起详情'));
+  const key = c => JSON.stringify(c.body.elements[1].behaviors[0].value).slice(0, 128);
+  assert.notEqual(key(card), key(e.edits.at(-1).card));
+  assert.notEqual(key(first), key(card));
+  await press(e, e.edits.at(-1).card, '收起详情');
+  await until(() => JSON.stringify(e.edits.at(-1)).includes('查看详情'));
+});
+
+test('确认回调晚到覆盖暂停卡时，重启后按最新状态纠正一次，不重派', async t => {
+  const e = await setup(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  await e.message(fuzzy);
+  const reply = await e.click(0, 0);
+  await until(() => e.edits.some(edit => JSON.stringify(edit.card).includes('project_')));
+  await press(e, e.edits.at(-1).card, '暂停任务');
+  await until(() => JSON.stringify(e.edits.at(-1)).includes('继续任务'));
+  await e.manager.progress.refresh(reply.card.data.body.elements[1].behaviors[0].value.id);
+  const other = await e.start('lead');
+  // 模拟客户端最后应用的却是最早的回调卡，之后没有任何工作项变化。
+  e.edits.push({ id: e.sent[0].messageId, card: reply.card.data });
+  const before = e.edits.length;
+  t.mock.timers.tick(5000);
+  await other.progress.tick();
+  await e.manager.progress.tick();
+  assert.match(JSON.stringify(e.edits.at(-1)), /继续任务/);
+  assert.equal(e.edits.length, before + 1);
+  assert.equal(e.calls.length, 1);
+  assert.equal(e.sent.length, 1);
+});
+
+test('同版并发暂停只执行一次；旧实例超时后写回也会恢复到最新卡', async t => {
+  const e = await setup(t);
+  const card = await launched(e);
+  const other = await e.start('lead');
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const update = e.channel.updateCard;
+  e.channel.updateCard = async (...args) => {
+    e.channel.updateCard = update;
+    entered.resolve();
+    await release.promise;
+    return update(...args);
+  };
+  const clicks = await Promise.all([press(e, card, '暂停任务'), press(e, card, '暂停任务')]);
+  assert.equal(clicks.filter(r => r.toast.type === 'success').length, 1);
+  await entered.promise;
+  try {
+    const [project] = await e.projects();
+    await other.manageProject({ chatId, actorUserId: owner, projectId: project.project_id, action: 'resume' });
+    await other.db.run(`UPDATE team_proposals SET payload_json=json_set(payload_json,'$.live.until',1) WHERE token_hash='task'`);
+    await other.progress.tick();
+    assert.match(JSON.stringify(e.edits.at(-1)), /暂停任务/);
+  } finally { release.resolve(); }
+  const id = card.body.elements[1].behaviors[0].value.id;
+  await e.manager.progress.refresh(id);
+  await other.progress.tick();
+  assert.match(JSON.stringify(e.edits.at(-1)), /暂停任务/);
+  assert.equal((await e.manager.db.get(`SELECT COUNT(*) n FROM events WHERE type='project.paused'`)).n, 1);
+});
+
+test('持续限流有限重试，原话题只提醒一次；新状态可恢复，不接管旧卡', async t => {
+  const e = await setup(t);
+  const original = e.channel.updateCard;
+  let attempts = 0;
+  e.channel.updateCard = async () => { attempts++; throw Object.assign(new Error('busy'), { status: 429 }); };
+  await e.message(fuzzy);
+  await e.click(0, 0);
+  await until(() => attempts > 0);
+  await e.manager.progress.tick();
+  for (let i = 0; i < 6; i++) {
+    await e.manager.db.run(`UPDATE team_proposals SET payload_json=json_set(payload_json,'$.live.retryAt',0) WHERE token_hash='task'`);
+    await e.manager.progress.tick();
+  }
+  assert.equal(attempts, 4);
+  assert.equal(e.sent.length, 2);
+  assert.equal(e.sent[1].opts.replyTo, 'om_task');
+  assert.equal(e.sent[1].opts.replyInThread, true);
+  e.channel.updateCard = original;
+  await e.worker.runner.tick(); await e.manager.progress.tick();
+  assert.match(JSON.stringify(e.edits.at(-1)), /审查中/);
+  await e.manager.db.run(`UPDATE team_proposals SET payload_json=json_remove(payload_json,'$.live') WHERE token_hash='task'`);
+  await e.reviewer.runner.tick(); await e.manager.progress.tick();
+  assert.equal(e.edits.length, 1);
+});
+
+test('飞书 500 后退避，恢复时只刷新最新进度，不重发消息或重派任务', async t => {
+  const e = await setup(t);
+  let attempts = 0;
+  const patch = e.channel.updateCard;
+  e.channel.updateCard = async (...args) => {
+    if (++attempts === 1) throw Object.assign(new Error('Internal Error'), { response: { status: 500, data: { code: 2200 } } });
+    await patch(...args);
+  };
+  await e.message(fuzzy); await e.click(0, 0);
+  await until(() => attempts === 1);
+  await e.manager.progress.tick();
+  assert.equal(attempts, 1);
+  await e.worker.runner.tick();
+  await wait(1100); await e.manager.progress.tick();
+  assert.match(JSON.stringify(e.edits.at(-1)), /审查中/);
+  assert.equal(attempts, 2);
+  assert.equal(e.sent.length, 1);
+  assert.equal((await e.projects()).length, 1);
+});
 
 test('真实口语、省略主语、错字和问句经独立无工具判定，只弹原话题三选一卡', async t => {
   const e = await setup(t);

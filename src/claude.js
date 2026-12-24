@@ -231,7 +231,8 @@ export function prepareClaudeAgent({ config, stateDir }) {
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     const taskOnly = runEnv?.LARK_BRIDGE_TASK_ONLY === '1';
     if (taskOnly) {
-      args.push('--permission-mode', 'dontAsk', '--tools', '', '--strict-mcp-config',
+      const web = runEnv.LARK_BRIDGE_COLLAB_WEB === '1' ? 'WebSearch,WebFetch' : '';
+      args.push('--permission-mode', 'dontAsk', '--tools', web, '--strict-mcp-config',
         '--allowedTools', 'mcp__lark_bridge');
     } else if (guest) {
       args.push('--permission-mode', 'dontAsk', '--tools', GUEST_TOOLS, '--strict-mcp-config');

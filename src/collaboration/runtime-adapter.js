@@ -10,7 +10,7 @@ import { buildInvocation } from '../tasks/runner.js';
  * 不接入群聊会话；角色以受限访客方式运行，权限按合同角色只读/受控写入。
  */
 export function createRuntimeExecutor({
-  runtime, config, stateDir, profile, guardUrl, approvals, pricingSnapshot, log,
+  runtime, config, stateDir, profile, guardUrl, approvals, pricingSnapshot, log, delegation,
 } = {}) {
   if (!runtime?.runTask) throw new Error('createRuntimeExecutor 需要 agent runtime');
   const sessions = new SessionStore(join(stateDir, 'collaboration', 'collab-sessions.json'));
@@ -18,8 +18,9 @@ export function createRuntimeExecutor({
 
   async function execute(ctx) {
     const token = randomBytes(16).toString('hex');
-    const taskOnly = ctx.role === 'intent';
-    const saved = taskOnly ? {} : sessions.get(ctx.sessionKey) || {};
+    const ephemeral = ctx.role === 'intent' || ctx.role === 'permission';
+    const delegated = delegation?.bind(ctx, () => active.has(token));
+    const saved = ephemeral ? {} : sessions.get(ctx.sessionKey) || {};
     const cwd = ctx.workdir || runtime.guestCwd || config.workspace;
     const state = createRunState({
       cwd,
@@ -37,7 +38,8 @@ export function createRuntimeExecutor({
       }
     }
     const runCtx = {
-      taskOnly,
+      taskOnly: true,
+      delegated,
       token,
       stopId: ctx.sessionKey,
       role: 'guest',
@@ -75,7 +77,7 @@ export function createRuntimeExecutor({
       approvals?.registerRun?.(token, runCtx);
       const invocation = buildInvocation({
         runtime,
-        ctx: { taskOnly },
+        ctx: { taskOnly: true },
         cwd,
         agentCwd: cwd,
         sessionId: saved.sessionId,
@@ -86,11 +88,11 @@ export function createRuntimeExecutor({
         guardUrl,
         token,
         profile,
-        pluginTools: [],
-        task: ctx.prompt,
+        pluginTools: delegated?.tools || [],
+        task: delegated ? `${ctx.prompt}\n只使用随任务提供的材料、本轮草稿与公开资料。冻结成果全文已在输入中，不要搜索本机或个人消息。必要的额外飞书文档通过 collab_document 向 Manager 申请，拒绝后不要重试。` : ctx.prompt,
         onEvent: (event) => {
           if (!event || typeof event !== 'object') return;
-          if (!taskOnly && event.sessionId && ['session', 'final', 'error'].includes(event.type)) {
+          if (!ephemeral && event.sessionId && ['session', 'final', 'error'].includes(event.type)) {
             sessions.patch(ctx.sessionKey, { sessionId: event.sessionId, cwd, agentType: runtime.type });
           }
           if (event.type === 'session') return;
@@ -105,6 +107,8 @@ export function createRuntimeExecutor({
         }),
         log,
       });
+      invocation.runEnv.LARK_BRIDGE_COLLAB_WEB = delegated ? '1' : '';
+      invocation.runEnv.LARK_BRIDGE_COLLAB_NO_TOOLS = delegated ? '' : '1';
       run = runtime.runTask(invocation);
       active.set(token, { jobId: ctx.job?.jobId, stop: () => run.stop?.() });
       if (Number.isFinite(ctx.timeoutMs) && ctx.timeoutMs > 0) {
