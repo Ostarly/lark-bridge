@@ -22,6 +22,7 @@ function parseCreateArgs(arg) {
 function helpText() {
   return [
     '协作命令：',
+    '- `/collab mode [smart|cautious|proactive]` 查看或设置本群自然语言协作模式',
     '- `/collab status` 查看本群团队、最近项目与待对账分片',
     '- `/collab reconcile <outboxId> confirmed <messageId>` 确认已送达；确认未送达用 `not_found`',
     '- `/collab create manager=<bot> workers=<a,b> reviewers=<c,d>` 生成创建预览',
@@ -47,6 +48,18 @@ export async function handleCollaboration(ctx, arg, deps) {
   const action = space === -1 ? text : text.slice(0, space);
   const rest = space === -1 ? '' : text.slice(space + 1).trim();
   try {
+    if (action === 'mode') {
+      const team = await collaboration.getTeamForChat(ctx.chatId);
+      if (!team) throw new Error('本群尚未创建协作团队');
+      const modes = new Map([['谨慎', 'cautious'], ['智能', 'smart'], ['主动', 'proactive']]);
+      const mode = modes.get(rest) || rest || team.policy.intakeMode;
+      if (rest) await collaboration.teams.setIntakeMode({
+        teamId: team.teamId, scope: collaboration.scopeForChat(ctx.chatId),
+        actor: { userType: 'user', userId: ctx.senderId }, mode,
+      });
+      await reply(ctx, `本群协作模式：${mode}`);
+      return true;
+    }
     if (action === 'status') {
       const team = await collaboration.getTeamForChat(ctx.chatId);
       if (!team) {
@@ -58,7 +71,7 @@ export async function handleCollaboration(ctx, arg, deps) {
         `**本群协作团队**：${team.teamId}`,
         `Owner：${team.ownerUserId}｜Manager：${team.managerBotId}`,
         `Worker：${team.workerBotIds.join('、') || '无'}｜Reviewer：${team.reviewerBotIds.join('、') || '无'}`,
-        `状态：${team.status}｜策略：${team.policy.reviewMode}，执行并发 ${team.policy.maxConcurrentWorkers}，审查并发 ${team.policy.maxConcurrentReviews}`,
+        `状态：${team.status}｜协作模式：${team.policy.intakeMode || 'smart'}｜策略：${team.policy.reviewMode}，执行并发 ${team.policy.maxConcurrentWorkers}，审查并发 ${team.policy.maxConcurrentReviews}`,
       ];
       if (projects.length) {
         lines.push('最近项目：');

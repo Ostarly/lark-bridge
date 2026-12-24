@@ -1,5 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { readFrozenText } from './artifacts.js';
 import { CollabError } from './errors.js';
 import { isolationForRole } from './isolation.js';
 
@@ -64,7 +65,7 @@ function resolveActualCost(result, job) {
   return Number.isFinite(estimate) && estimate >= 0 ? estimate : 0;
 }
 
-function buildWorkerPrompt({ contract, workItem, job }) {
+function buildWorkerPrompt({ contract, workItem, job, prior }) {
   const lines = [
     '你是协作团队中的 Worker。请严格按合同完成工作并给出可冻结的成果。不得代写独立审查结论。',
     `工作项：${workItem.title}`,
@@ -88,11 +89,13 @@ function buildWorkerPrompt({ contract, workItem, job }) {
   const findings = job?.payload?.findings;
   if (Array.isArray(findings) && findings.length) {
     lines.push(`整改意见：${JSON.stringify(findings)}`);
+    lines.push('以下是上轮冻结成果，请修订后提交完整新版本，不要只交付差异。');
+    for (const artifact of prior) lines.push(artifact.text);
   }
   return lines.join('\n');
 }
 
-function buildReviewerPrompt({ contract, workItem, artifacts, job, excerpts = [] }) {
+function buildReviewerPrompt({ contract, workItem, artifacts, job, contents = [] }) {
   const lines = [
     '你是协作团队中的独立 Reviewer。请只读检查冻结成果，独立给出 PASS / REWORK / BLOCKED 结论。',
     '本次独立核对由你执行，在 evidence 写明依据。只对 Worker 能修正的成果问题要求 REWORK；无法核实的必要流程证据应标记 BLOCKED，不可虚构。',
@@ -111,11 +114,11 @@ function buildReviewerPrompt({ contract, workItem, artifacts, job, excerpts = []
   for (const artifact of artifacts) {
     lines.push(`- [${artifact.kind} v${artifact.version}] ${artifact.location} (${artifact.checksum})`);
   }
-  for (const excerpt of excerpts) {
-    if (!excerpt.text) continue;
-    lines.push(`--- ${excerpt.kind} v${excerpt.version} 内容摘录 ---`);
-    lines.push(excerpt.text);
-    lines.push('--- 摘录结束 ---');
+  for (const part of contents) {
+    if (!part.text) continue;
+    lines.push(`--- ${part.kind} v${part.version} 内容全文 ---`);
+    lines.push(part.text);
+    lines.push('--- 全文结束 ---');
   }
   const reworkFindings = job.payload?.findings;
   if (Array.isArray(reworkFindings) && reworkFindings.length) {
@@ -292,6 +295,8 @@ export class CollaborationRunner {
     const sessionKey = this._sessionKey(job, 'worker', job.attemptId);
     let result;
     try {
+      const previous = job.payload?.reworkOfAttemptId;
+      const prior = previous ? readFrozenText(await this.workflow.listArtifacts(previous)) : [];
       result = await this.execute({
         role: 'worker',
         job,
@@ -301,7 +306,7 @@ export class CollaborationRunner {
         workdir,
         permissionMode: gate.permissionMode,
         approvalPolicy: gate.approvalPolicy,
-        prompt: buildWorkerPrompt({ contract, workItem: view, job }),
+        prompt: buildWorkerPrompt({ contract, workItem: view, job, prior }),
         timeoutMs: Number(contract.maxExecutionMinutes || 30) * 60_000,
       });
     } catch (err) {
@@ -354,18 +359,11 @@ export class CollaborationRunner {
       return this._fail(job, 'work_item_not_reviewing');
     }
     let artifacts;
-    const excerpts = [];
+    let contents;
     try {
       artifacts = await this.workflow.listArtifacts(job.attemptId);
       if (artifacts.length === 0) throw new CollabError('没有可审查的冻结成果', 'artifact_missing');
-      for (const artifact of artifacts) {
-        this.artifactStore.verify(artifact.location, artifact.checksum);
-        excerpts.push({
-          kind: artifact.kind,
-          version: artifact.version,
-          text: this.artifactStore.readText(artifact.location, 6000),
-        });
-      }
+      contents = readFrozenText(artifacts);
     } catch (err) {
       return this._fail(job, `artifact_verify_failed:${err.message}`);
     }
@@ -391,7 +389,7 @@ export class CollaborationRunner {
         workdir,
         permissionMode: gate.permissionMode,
         approvalPolicy: gate.approvalPolicy,
-        prompt: buildReviewerPrompt({ contract, workItem: view, artifacts, job, excerpts }),
+        prompt: buildReviewerPrompt({ contract, workItem: view, artifacts, job, contents }),
         timeoutMs: Number(contract.maxExecutionMinutes || 30) * 60_000,
       });
     } catch (err) {

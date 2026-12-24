@@ -77,7 +77,7 @@ function normalizePlan(plan) {
  * 校验并落地 Manager 计划。先完整校验依赖与字段结构，再按拓扑顺序创建项目与工作项；
  * 中途失败时尽力取消已创建项目，避免留下半派发状态。
  */
-export async function dispatchPlan({ workflow, teamId, scope, actor, plan, managerRun } = {}) {
+export async function dispatchPlan({ workflow, teamId, scope, actor, plan, managerRun, intake } = {}) {
   const normalized = normalizePlan(plan);
   const team = await workflow.teams.getTeamView(teamId, scope);
   const project = await workflow.createProject({
@@ -89,6 +89,7 @@ export async function dispatchPlan({ workflow, teamId, scope, actor, plan, manag
     budgetLimitUsd: normalized.budgetLimitUsd,
     threadRootMessageId: normalized.threadRootMessageId,
     managerRun,
+    intake,
   });
   const ids = new Map();
   const created = [];
@@ -144,7 +145,7 @@ export async function dispatchPlan({ workflow, teamId, scope, actor, plan, manag
 
 /** 让 Manager Bot 在独立会话中生成计划并落地；Manager 结束不等待后续执行。 */
 export async function dispatchRequirement({
-  workflow, teamId, scope, actor, requirement, executeManager, threadRootMessageId = null,
+  workflow, teamId, scope, actor, requirement, executeManager, threadRootMessageId = null, intake,
 } = {}) {
   if (typeof executeManager !== 'function') {
     throw new CollabError('dispatchRequirement 需要 executeManager', 'invalid_config');
@@ -155,6 +156,7 @@ export async function dispatchRequirement({
     'objective 只写 Worker 要完成的工作；acceptance 只写能根据冻结成果直接判定的交付标准。',
     '审查人的独立核对由 Reviewer 执行；角色、任务数、预算及工具限制是流程约束，放在对应字段或 constraints，不要求 Worker 自证。',
     '用户明确要求逐字输出特定字符串时，必须把原文填入工作项 exactOutput 字符串字段，否则省略。不得要求成果包含之后才产生的审查结论。',
+    ...(intake ? [`成员显示名与角色映射：${JSON.stringify(intake.members)}。按用户指定分工，字段必须填写 id，必须有独立审查人。`] : []),
     `需求：${String(requirement).trim()}`,
     `可用 Worker：${team.workerBotIds.join('、') || '无'}`,
     `可用 Reviewer：${team.reviewerBotIds.join('、') || '无'}`,
@@ -172,10 +174,34 @@ export async function dispatchRequirement({
   });
   const plan = extractJson(result?.plan ?? result?.text ?? result);
   if (!plan) throw new CollabError('Manager 未返回合法计划 JSON', 'invalid_plan');
-  if (!plan.requirement) plan.requirement = String(requirement).trim();
+  if (intake) {
+    const { workers = [], reviewers: requested = [] } = intake.assigned || {};
+    const assignedWorkers = new Set();
+    for (const item of plan.workItems || []) {
+      const worker = item.workerBotId || item.worker_bot_id || team.workerBotIds[0];
+      const eligible = team.reviewerBotIds.filter(id => id !== worker);
+      const reviewers = item.reviewerBotIds ?? item.reviewer_bot_ids ?? eligible;
+      assignedWorkers.add(worker);
+      if ((workers.length && !workers.includes(worker)) || !team.workerBotIds.includes(worker) || !Array.isArray(reviewers) || !reviewers.length ||
+          reviewers.some(id => !eligible.includes(id))) {
+        throw new CollabError('分工缺少有效 Worker 或独立 Reviewer', 'invalid_plan');
+      }
+      if (requested.length) {
+        if (requested.some(id => !eligible.includes(id))) throw new CollabError('指定审查人不可用', 'invalid_plan');
+        item.reviewerBotIds = requested;
+        if (requested.length > 1) item.reviewMode = 'all';
+      }
+      if (team.policy.reviewMode === 'all') {
+        item.reviewMode = 'all';
+        item.reviewerBotIds = eligible;
+      }
+    }
+    if (workers.some(id => !assignedWorkers.has(id))) throw new CollabError('未按要求分配 Worker', 'invalid_plan');
+  }
+  if (intake || !plan.requirement) plan.requirement = String(requirement).trim();
   plan.threadRootMessageId = threadRootMessageId;
   return dispatchPlan({
-    workflow, teamId, scope, actor, plan,
+    workflow, teamId, scope, actor, plan, intake,
     managerRun: { botId: team.managerBotId, sessionKey, startedAt, costUsd: result?.costUsd ?? null },
   });
 }
