@@ -23,7 +23,7 @@ function allowList(values) {
 
 /** 部署级协作服务：默认关闭；启用时共享 SQLite、启动本机 Runner 与 Outbox 投递。 */
 export async function createCollaborationService({
-  config, agent, channel, approvals, guardUrl, profileInfo, stateDir, profile, log,
+  config, agent, channel, approvals, guardUrl, pricingSnapshot, profileInfo, stateDir, profile, log,
 } = {}) {
   const cfg = config?.collaboration;
   if (!cfg?.enabled) return null;
@@ -37,9 +37,22 @@ export async function createCollaborationService({
   const localBotId = cfg.botId || profile || profileInfo?.name || 'default';
   const users = allowList(cfg.allowedUsers || []);
   const chats = allowList(cfg.allowedChats || []);
+  const identities = new Map(Object.entries(cfg.userIdentities || {}));
+  const botIds = Object.entries(cfg.botOpenIds || {});
+  async function joinedBots(chatId) {
+    const roster = await channel.getChatBots(chatId, { force: true });
+    const ids = new Set(roster.map((bot) => bot.id));
+    const joined = botIds.filter(([, id]) => ids.has(id));
+    if (new Set(joined.map(([, id]) => id)).size !== joined.length) {
+      throw new Error('同一群机器人不能映射到多个 Bot');
+    }
+    return new Set(joined.map(([botId]) => botId));
+  }
   const teams = new TeamService({
     db,
     deployment: {
+      joinedBots,
+      userIdentity: (id) => identities.get(id) || id,
       isUserAllowed: ({ tenantId, userId }) =>
         containsAllow([...users], userId) || containsAllow([...users], `${tenantId}:${userId}`),
       isChatAllowed: ({ tenantId, chatId }) =>
@@ -61,15 +74,16 @@ export async function createCollaborationService({
       await teams.setCapability({ botId: localBotId, capability, source: 'runtime', enabled: true });
     }
   } catch (err) {
-    log?.warn?.('注册本地协作 Bot 失败', { botId: localBotId, error: errorMessage(err) });
+    await db.close();
+    throw err;
   }
 
-  const outbox = new OutboxService({ db });
+  const outbox = new OutboxService({ db, senderBotId: localBotId, tenantId: cfg.tenantId || 'default' });
   const workflow = new WorkflowService({ db, teams, outbox });
   const artifactStore = new ArtifactStore({ rootDir: artifactsDir });
   const isolation = resolveIsolation({ config, runtime: agent, guardUrl });
   const execute = createRuntimeExecutor({
-    runtime: agent, config, stateDir, profile, guardUrl, approvals, log,
+    runtime: agent, config, stateDir, profile, guardUrl, approvals, pricingSnapshot, log,
   });
   const runner = new CollaborationRunner({
     workflow,
@@ -131,8 +145,6 @@ export async function createCollaborationService({
 
   async function proposeForChat({ chatId, actorUserId, managerBotId, workerBotIds, reviewerBotIds, policy }) {
     const scope = scopeForChat(chatId);
-    const bots = await db.all("SELECT bot_id FROM bots WHERE status = 'active' ORDER BY bot_id");
-    const joinedBotIds = bots.map((row) => row.bot_id);
     return teams.proposeTeam({
       scope,
       actor: actorFor(actorUserId),
@@ -140,21 +152,33 @@ export async function createCollaborationService({
       workerBotIds,
       reviewerBotIds,
       policy,
-      joinedBotIds,
     });
   }
 
-  async function confirmForChat({ proposalId, token, actorUserId }) {
+  async function confirmForChat({ chatId, proposalId, token, actorUserId }) {
     return teams.confirmProposal({
-      proposalId,
+      chatId, proposalId,
       token,
       actor: actorFor(actorUserId),
     });
   }
 
-  async function dispatch({ chatId, actorUserId, requirement, threadRootMessageId = null }) {
+  async function requireManager(chatId, actorUserId) {
     const team = await getTeamForChat(chatId);
     if (!team) throw Object.assign(new Error('本群尚未创建协作团队'), { code: 'team_not_found' });
+    if (team.managerBotId !== localBotId) {
+      throw Object.assign(new Error(`请向本群 Manager ${team.managerBotId} 派单`), { code: 'manager_only' });
+    }
+    await teams.requireOwner({ teamId: team.teamId, scope: scopeForChat(chatId), actor: actorFor(actorUserId) });
+    const joined = await joinedBots(chatId);
+    for (const bot of [localBotId, ...team.workerBotIds, ...team.reviewerBotIds]) {
+      if (!joined.has(bot)) throw new Error(`Bot 不在当前群内：${bot}`);
+    }
+    return team;
+  }
+
+  async function dispatch({ chatId, actorUserId, requirement, threadRootMessageId = null }) {
+    const team = await requireManager(chatId, actorUserId);
     const result = await dispatchRequirement({
       workflow,
       teamId: team.teamId,
@@ -169,19 +193,46 @@ export async function createCollaborationService({
   }
 
   async function dispatchConcretePlan({ chatId, actorUserId, plan, threadRootMessageId = null }) {
-    const team = await getTeamForChat(chatId);
-    if (!team) throw Object.assign(new Error('本群尚未创建协作团队'), { code: 'team_not_found' });
+    const team = await requireManager(chatId, actorUserId);
     const result = await dispatchPlan({
       workflow,
       teamId: team.teamId,
       scope: scopeForChat(chatId),
       actor: actorFor(actorUserId),
-      plan: threadRootMessageId && !plan.threadRootMessageId
-        ? { ...plan, threadRootMessageId }
-        : plan,
+      plan: { ...plan, threadRootMessageId },
     });
     void runner.wake().catch(() => {});
     return result;
+  }
+
+  async function listUnresolved(teamId, chatId) {
+    await teams.getTeamView(teamId, scopeForChat(chatId));
+    return db.all(`SELECT outbox_id, status, chunk_index, project_id FROM outbox
+      WHERE team_id = ? AND status IN ('unknown', 'failed') ORDER BY created_at LIMIT 20`, [teamId]);
+  }
+
+  async function reconcileForChat({ chatId, actorUserId, outboxId, result, remoteMessageId }) {
+    const row = await outbox.get(outboxId);
+    if (!row || row.targetChatId !== chatId) throw new Error('本群没有该投递记录');
+    await teams.requireOwner({ teamId: row.teamId, scope: scopeForChat(chatId), actor: actorFor(actorUserId) });
+    if (!['confirmed', 'not_found'].includes(result)) throw new Error('请先核对平台实际送达情况');
+    const updated = await outbox.reconcile({ outboxId, result, remoteMessageId });
+    if (updated.status === 'confirmed') await delivery.recoverConfirmed();
+    return updated;
+  }
+
+  let recovering = null;
+  function recover() {
+    if (recovering) return recovering;
+    recovering = (async () => {
+      await teams.heartbeat(localBotId);
+      await workflow.recoverExpiredLeases();
+      await workflow.reconcileReviews();
+      await outbox.recoverStale({ staleBefore: Date.now() - 120_000 });
+      await delivery.recoverConfirmed();
+    })().catch((err) => log?.warn?.('协作恢复失败', { error: errorMessage(err) }))
+      .finally(() => { recovering = null; });
+    return recovering;
   }
 
   async function manageProject({ chatId, actorUserId, projectId, action, reason }) {
@@ -217,17 +268,19 @@ export async function createCollaborationService({
     scopeForChat,
     getTeamForChat,
     listProjects,
+    listUnresolved,
+    reconcileForChat,
     proposeForChat,
     confirmForChat,
     dispatch,
     dispatchConcretePlan,
     manageProject,
     start() {
+      if (heartbeatTimer) return;
+      void recover();
       runner.start();
       delivery.start();
-      heartbeatTimer = setInterval(() => {
-        void teams.heartbeat(localBotId).catch(() => {});
-      }, 30_000);
+      heartbeatTimer = setInterval(recover, 30_000);
       heartbeatTimer.unref?.();
     },
     async stop() {
@@ -236,6 +289,7 @@ export async function createCollaborationService({
       runner.stop();
       delivery.stop();
       execute.stopAll?.();
+      await recovering;
       await db.close().catch(() => {});
     },
   };

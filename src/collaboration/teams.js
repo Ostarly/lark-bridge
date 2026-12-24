@@ -108,6 +108,8 @@ export class TeamService {
     if (!db) throw new TeamError('TeamService 需要数据库连接', 'invalid_config');
     this.db = db;
     this.now = now;
+    this.joinedBots = deployment.joinedBots;
+    this.userIdentity = deployment.userIdentity ?? ((id) => id);
     this.proposalTtlMs = proposalTtlMs;
     this.heartbeatTtlMs = heartbeatTtlMs;
     this.userAllowed = buildChecker({
@@ -162,7 +164,7 @@ export class TeamService {
     if (!this._isUserAllowed(tenantId, userId)) {
       throw new TeamError('该用户未获准使用协作', 'user_not_allowed');
     }
-    return userId;
+    return this.userIdentity(userId);
   }
 
   async _assertUsableBot(botId, { joinedBotIds } = {}) {
@@ -410,7 +412,7 @@ export class TeamService {
   async proposeTeam({ scope, actor, managerBotId, workerBotIds = [], reviewerBotIds = [], policy, joinedBotIds = [] } = {}) {
     const { tenantId, chatId } = this._assertScope(scope);
     const ownerUserId = this._assertUserActor(actor, tenantId);
-    const joined = new Set(uniqueIds(joinedBotIds, 'joinedBotIds'));
+    const joined = this.joinedBots ? await this.joinedBots(chatId) : new Set(uniqueIds(joinedBotIds, 'joinedBotIds'));
     if (joined.size === 0) throw new TeamError('创建团队需要当前群内已验证的 Bot 列表', 'joined_bots_required');
     const roles = this._validateRolesConfig({
       managerBotId, workerBotIds, reviewerBotIds, joinedBotIds: joined,
@@ -461,7 +463,7 @@ export class TeamService {
     const pid = nonEmpty(proposalId, 'proposalId');
     const proposal = await this.db.get('SELECT * FROM team_proposals WHERE proposal_id = ?', [pid]);
     if (!proposal) throw new TeamError('创建提案不存在', 'proposal_not_found');
-    if (proposal.owner_user_id !== actor?.userId || actor?.userType !== 'user') {
+    if (actor?.userType !== 'user' || this._assertUserActor(actor, proposal.tenant_id) !== proposal.owner_user_id) {
       throw new TeamError('只有原创建者可取消提案', 'proposal_owner_only');
     }
     await this.db.run(
@@ -472,11 +474,12 @@ export class TeamService {
     return { proposalId: pid, status: 'cancelled' };
   }
 
-  async confirmProposal({ proposalId, token, actor, joinedBotIds } = {}) {
+  async confirmProposal({ proposalId, token, actor, joinedBotIds, chatId } = {}) {
     const pid = nonEmpty(proposalId, 'proposalId');
     const proposal = await this.db.get('SELECT * FROM team_proposals WHERE proposal_id = ?', [pid]);
     if (!proposal) throw new TeamError('创建提案不存在', 'proposal_not_found');
-    if (actor?.userType !== 'user' || actor?.userId !== proposal.owner_user_id) {
+    if (chatId !== undefined && proposal.chat_id !== chatId) throw new TeamError('提案不属于当前群', 'proposal_not_found');
+    if (actor?.userType !== 'user' || this.userIdentity(actor.userId) !== proposal.owner_user_id) {
       throw new TeamError('只有原创建者本人可确认创建团队', 'proposal_owner_only');
     }
     this._assertUserActor(actor, proposal.tenant_id);
@@ -494,9 +497,8 @@ export class TeamService {
     this._assertScope(scope);
 
     const payload = JSON.parse(proposal.payload_json);
-    const joined = joinedBotIds === undefined
-      ? null
-      : new Set(uniqueIds(joinedBotIds, 'joinedBotIds'));
+    const joined = this.joinedBots ? await this.joinedBots(scope.chatId)
+      : joinedBotIds === undefined ? null : new Set(uniqueIds(joinedBotIds, 'joinedBotIds'));
     const roles = this._validateRolesConfig({
       managerBotId: payload.managerBotId,
       workerBotIds: payload.workerBotIds,
@@ -619,7 +621,7 @@ export class TeamService {
   } = {}) {
     const team = await this._ownedTeam(teamId, scope, actor);
     const roles = this._validateRolesConfig({ managerBotId, workerBotIds, reviewerBotIds });
-    await this._validateBots(roles);
+    await this._validateBots({ ...roles, joinedBotIds: await this.joinedBots?.(scope.chatId) });
     const normalizedPolicy = normalizePolicy(policy, JSON.parse(team.policy_json));
     const managerChanged = roles.manager !== team.manager_bot_id;
     const at = this.now();
@@ -650,6 +652,7 @@ export class TeamService {
         params: [teamId, row.botId, row.role, at],
       })),
     ];
+    operations.push(...this._revokeReviewOps(teamId, at));
     try {
       await this.db.transaction(operations);
     } catch (err) {
@@ -685,7 +688,8 @@ export class TeamService {
     const removeW = uniqueIds(removeWorkers, 'removeWorkers');
     const addR = uniqueIds(addReviewers, 'addReviewers');
     const removeR = uniqueIds(removeReviewers, 'removeReviewers');
-    for (const botId of new Set([...addW, ...addR])) await this._assertUsableBot(botId);
+    const joinedBotIds = await this.joinedBots?.(scope.chatId);
+    for (const botId of new Set([...addW, ...addR])) await this._assertUsableBot(botId, { joinedBotIds });
     const at = this.now();
     const operations = [{
       method: 'assertChange',
@@ -722,6 +726,7 @@ export class TeamService {
         params: [teamId, botId, at],
       });
     }
+    operations.push(...this._revokeReviewOps(teamId, at));
     try {
       await this.db.transaction(operations);
     } catch (err) {
@@ -731,6 +736,25 @@ export class TeamService {
       throw err;
     }
     return this._teamView(teamId);
+  }
+
+  _revokeReviewOps(teamId, at) {
+    const failed = `SELECT attempt_id FROM review_assignments WHERE team_id = ? AND status = 'failed'`;
+    return [
+      `UPDATE review_assignments SET status = 'failed', updated_at = ? WHERE team_id = ? AND status = 'pending'
+       AND NOT EXISTS (SELECT 1 FROM team_bot_roles r WHERE r.team_id = review_assignments.team_id
+                       AND r.bot_id = review_assignments.reviewer_bot_id AND r.role = 'reviewer')`,
+      `UPDATE jobs SET status = 'cancelled', updated_at = ? WHERE job_type = 'reviewer'
+       AND status = 'pending' AND attempt_id IN (${failed})`,
+      `UPDATE attempts SET status = 'blocked', updated_at = ? WHERE status = 'reviewing' AND attempt_id IN (${failed})`,
+      `UPDATE work_items SET status = 'BLOCKED', blocked_reason = 'reviewer_unavailable',
+       status_version = status_version + 1, updated_at = ? WHERE status = 'REVIEWING' AND EXISTS (
+         SELECT 1 FROM attempts a WHERE a.work_item_id = work_items.work_item_id
+         AND a.attempt_number = work_items.current_attempt AND a.attempt_id IN (${failed}))`,
+      `UPDATE projects SET status = 'BLOCKED', blocked_reason = 'reviewer_unavailable',
+       status_version = status_version + 1, updated_at = ? WHERE status IN ('RUNNING','REVIEWING') AND project_id IN (
+         SELECT project_id FROM work_items WHERE team_id = ? AND status = 'BLOCKED' AND blocked_reason = 'reviewer_unavailable')`,
+    ].map((sql) => ({ method: 'run', sql, params: [at, teamId] }));
   }
 
   async revokeBot({ teamId, scope, actor, botId } = {}) {
@@ -753,19 +777,7 @@ export class TeamService {
         sql: 'DELETE FROM team_bot_roles WHERE team_id = ? AND bot_id = ?',
         params: [teamId, target],
       },
-      {
-        method: 'run',
-        sql: `UPDATE review_assignments SET status = 'failed', updated_at = ?
-              WHERE team_id = ? AND reviewer_bot_id = ? AND status = 'pending'`,
-        params: [at, teamId, target],
-      },
-      {
-        method: 'run',
-        sql: `UPDATE jobs SET status = 'cancelled', updated_at = ?
-              WHERE team_id = ? AND target_bot_id = ? AND job_type = 'reviewer'
-                AND status = 'pending'`,
-        params: [at, teamId, target],
-      },
+      ...this._revokeReviewOps(teamId, at),
     ]);
     return this._teamView(teamId);
   }

@@ -26,7 +26,7 @@ function fakeRuntime({ type, label, plan, calls }) {
         ? 'manager'
         : prompt.includes('协作团队中的 Worker') ? 'worker' : 'reviewer';
       const sessionId = `sess_${type}_${sessionSeq += 1}`;
-      calls.push({ role, sessionKey: invocation.sessionId || null, task: prompt });
+      calls.push({ role, cwd: invocation.cwd, sessionKey: invocation.sessionId || null, task: prompt });
       const text = role === 'manager'
         ? JSON.stringify(plan)
         : role === 'worker'
@@ -49,6 +49,7 @@ async function buildService({ stateDir, runtime, botId, appId, profile, allowedC
   const calls = [];
   const sent = [];
   const channel = {
+    async getChatBots() { return BOTS.map((id) => ({ id: `ou_${id}` })); },
     async send(chatId, payload, opts) {
       sent.push({ chatId, payload, opts });
       return { messageId: `om_${sent.length}` };
@@ -69,6 +70,7 @@ async function buildService({ stateDir, runtime, botId, appId, profile, allowedC
       allowedUsers: [OWNER],
       allowedChats,
       allowedBotIds: BOTS,
+      botOpenIds: Object.fromEntries(BOTS.map((id) => [id, `ou_${id}`])),
       allowWrites: true,
       pollIntervalMs: 10_000,
     },
@@ -154,10 +156,16 @@ test('E/G：两个 Profile 共享 SQLite，Manager 派单后 Worker/Reviewer 跨
     displayName: 'BOT_A',
     maxConcurrency: 2,
   });
+  const getBots = worker.channel.getChatBots;
+  worker.channel.getChatBots = async () => [{ id: 'ou_bot_b' }];
+  await assert.rejects(worker.service.proposeForChat({
+    chatId: CHAT, actorUserId: OWNER, managerBotId: 'bot_b', workerBotIds: ['bot_b'], reviewerBotIds: ['bot_d'],
+  }), { code: 'bot_not_in_chat' });
+  worker.channel.getChatBots = getBots;
   const proposal = await worker.service.proposeForChat({
     chatId: CHAT,
     actorUserId: OWNER,
-    managerBotId: 'bot_a',
+    managerBotId: 'bot_b',
     workerBotIds: ['bot_b'],
     reviewerBotIds: ['bot_d'],
   });
@@ -166,9 +174,11 @@ test('E/G：两个 Profile 共享 SQLite，Manager 派单后 Worker/Reviewer 跨
     token: proposal.token,
     actorUserId: OWNER,
   });
-  assert.equal(team.managerBotId, 'bot_a');
+  assert.equal(team.managerBotId, 'bot_b');
   assert.deepEqual(team.workerBotIds, ['bot_b']);
   assert.deepEqual(team.reviewerBotIds, ['bot_d']);
+  await assert.rejects(reviewer.service.dispatch({ chatId: CHAT, actorUserId: OWNER, requirement: '不应调用模型' }),
+    { code: 'manager_only' });
   const dispatched = await worker.service.dispatch({
     chatId: CHAT,
     actorUserId: OWNER,
@@ -191,6 +201,11 @@ test('E/G：两个 Profile 共享 SQLite，Manager 派单后 Worker/Reviewer 跨
   assert.equal(reviewerCalls.some((c) => c.role === 'reviewer'), true);
   assert.equal(workerCalls.length + reviewerCalls.length, 3);
 
+  assert.equal((await reviewer.service.delivery.tick()).processed, 0, '只有 Manager 可以发结果');
+  for (const call of [...workerCalls, ...reviewerCalls].filter((c) => c.role !== 'manager')) {
+    assert.ok(call.cwd.startsWith(join(dir, 'collab', 'workspaces') + '/'));
+  }
+  assert.equal((await worker.service.db.get("SELECT count(*) AS n FROM runs WHERE role='manager'")).n, 1);
   const delivered = await worker.service.delivery.tick();
   assert.equal(delivered.processed, 1);
   assert.equal(delivered.results[0].status, 'confirmed');
@@ -209,7 +224,7 @@ test('E/G：两个 Profile 共享 SQLite，Manager 派单后 Worker/Reviewer 跨
   const ctx = { chatId: CHAT, senderId: OWNER, msg: { messageId: 'om_cmd' } };
   const deps = { collaboration: worker.service, reply: async (_ctx, text) => replies.push(text), log: null };
   await handleCollaboration(ctx, 'status', deps);
-  assert.match(replies[0], /Manager：bot_a/);
+  assert.match(replies[0], /Manager：bot_b/);
   assert.match(replies[0], /最近项目/);
   const secondPlan = {
     title: '暂停测试',

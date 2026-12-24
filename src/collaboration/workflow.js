@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { chunkText } from '../delivery/markdown.js';
 import { CollabError } from './errors.js';
 
-const PROJECT_TERMINAL = new Set(['DELIVERED', 'CANCELLED', 'FAILED']);
+const PROJECT_TERMINAL = new Set(['ACCEPTED', 'DELIVERED', 'CANCELLED', 'FAILED']);
 const ACTIVE_JOB_STATUSES = "('claimed', 'acked', 'running')";
 
 function newId(prefix) {
@@ -156,6 +156,10 @@ function claimSql() {
       AND available_at <= ?
       AND (SELECT status FROM teams WHERE team_id = jobs.team_id) = 'active'
       AND (SELECT status FROM bots WHERE bot_id = jobs.target_bot_id) = 'active'
+      AND EXISTS (SELECT 1 FROM team_bot_roles r WHERE r.team_id = jobs.team_id
+                  AND r.bot_id = jobs.target_bot_id AND r.role = jobs.job_type)
+      AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN work_items w ON w.work_item_id = d.depends_on_work_item_id
+                      WHERE d.work_item_id = jobs.work_item_id AND w.status <> 'ACCEPTED')
       AND (SELECT COUNT(*) FROM jobs j2
            WHERE j2.target_bot_id = jobs.target_bot_id
              AND j2.status IN ${ACTIVE_JOB_STATUSES}) <
@@ -243,7 +247,7 @@ export class WorkflowService {
   }
 
   async createProject({
-    teamId, scope, actor, title, requirement, budgetLimitUsd = 0, threadRootMessageId = null,
+    teamId, scope, actor, title, requirement, budgetLimitUsd = 0, threadRootMessageId = null, managerRun,
   } = {}) {
     const team = await this.teams.requireOwner({ teamId, scope, actor });
     const cleanTitle = required(title, 'title');
@@ -261,7 +265,7 @@ export class WorkflowService {
           created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 0, 0, 'PLANNING', 1, ?, ?)`,
         params: [
-          projectId, team.teamId, actor.userId, team.chatId, threadRootMessageId,
+          projectId, team.teamId, team.ownerUserId, team.chatId, threadRootMessageId,
           cleanTitle, cleanRequirement, budget, at, at,
         ],
       },
@@ -271,6 +275,33 @@ export class WorkflowService {
         payload: { title: cleanTitle }, now: at,
       }),
     ];
+    if (managerRun) {
+      const { botId, sessionKey, startedAt, costUsd } = managerRun;
+      const cost = costUsd == null ? null : money(costUsd, 'managerCostUsd');
+      const jobId = newId('job');
+      ops.push({
+        method: 'assertChange',
+        sql: `INSERT INTO jobs (job_id, team_id, project_id, target_bot_id, job_type, status,
+              idempotency_key, created_at, updated_at)
+              SELECT ?, team_id, ?, manager_bot_id, 'manager', 'completed', ?, ?, ? FROM teams
+              WHERE team_id = ? AND manager_bot_id = ? AND status = 'active'`,
+        params: [jobId, projectId, sessionKey, startedAt, at, teamId, botId],
+        message: 'manager_changed',
+      }, {
+        method: 'run',
+        sql: `INSERT INTO runs (run_id, job_id, team_id, project_id, role, bot_id, session_key,
+              status, cost_spent_usd, cost_state, started_at, ended_at, duration_ms, updated_at)
+              VALUES (?, ?, ?, ?, 'manager', ?, ?, 'completed', ?, ?, ?, ?, ?, ?)`,
+        params: [newId('run'), jobId, teamId, projectId, botId, sessionKey, cost,
+          cost === null ? 'unknown' : 'settled', startedAt, at, Math.max(0, at - startedAt), at],
+      }, {
+        method: 'run',
+        sql: `UPDATE projects SET budget_spent_usd = ?,
+              status = CASE WHEN ? > budget_limit_usd THEN 'BLOCKED' ELSE status END,
+              blocked_reason = CASE WHEN ? > budget_limit_usd THEN 'budget_exhausted' END WHERE project_id = ?`,
+        params: [cost ?? 0, cost, cost, projectId],
+      });
+    }
     await this.db.transaction(ops);
     return this.getProjectView(projectId, scope);
   }
@@ -279,7 +310,7 @@ export class WorkflowService {
     teamId, scope, actor, projectId,
     title, objective, workerBotId, reviewerBotIds = [], reviewMode = 'single',
     requiredCapabilities = [], repository = null, baseRevision = null,
-    allowedPaths = [], constraints = [], acceptance = [],
+    allowedPaths = [], constraints = [], acceptance = [], exactOutput = null,
     maxExecutionMinutes = 30, maxReworks = 2,
     estimatedCostUsd = 0, reviewEstimatedCostUsd = 0,
     dependsOn = [],
@@ -294,6 +325,7 @@ export class WorkflowService {
     }
     const cleanTitle = required(title, 'title');
     const cleanObjective = required(objective, 'objective');
+    if (exactOutput !== null) required(exactOutput, 'exactOutput');
     const worker = required(workerBotId, 'workerBotId');
     if (!team.workerBotIds.includes(worker)) {
       throw new CollabError('执行 Bot 不是该团队 Worker', 'worker_role_required');
@@ -350,6 +382,7 @@ export class WorkflowService {
       allowedPaths: jsonList(allowedPaths, 'allowedPaths'),
       constraints: jsonList(constraints, 'constraints'),
       acceptance: jsonList(acceptance, 'acceptance'),
+      exactOutput,
       maxExecutionMinutes,
       maxReworks,
       estimatedCostUsd: estimated,
@@ -459,8 +492,8 @@ export class WorkflowService {
       [itemId, depId],
     );
     if (existing) return this.getWorkItemView(itemId);
-    if (['ACCEPTED', 'CANCELLED', 'FAILED'].includes(item.status)) {
-      throw new CollabError('工作项已终态，不能新增依赖', 'invalid_state');
+    if (!['CREATED', 'READY'].includes(item.status)) {
+      throw new CollabError('工作项已经开始，不能新增依赖', 'invalid_state');
     }
     const edges = await this.db.all(
       'SELECT work_item_id, depends_on_work_item_id FROM task_dependencies WHERE project_id = ?',
@@ -484,6 +517,14 @@ export class WorkflowService {
     }
     const at = this.now();
     await this.db.transaction([{
+      method: 'assertChange',
+      sql: `UPDATE work_items SET status = CASE WHEN
+              (SELECT status FROM work_items WHERE work_item_id = ?) <> 'ACCEPTED'
+              THEN 'CREATED' ELSE status END, status_version = status_version + 1, updated_at = ?
+            WHERE work_item_id = ? AND status IN ('CREATED','READY') AND status_version = ?`,
+      params: [depId, at, itemId, item.status_version],
+      message: 'work_item_state_changed',
+    }, {
       method: 'run',
       sql: `INSERT INTO task_dependencies (
         project_id, work_item_id, depends_on_work_item_id, created_at
@@ -502,7 +543,8 @@ export class WorkflowService {
     const candidates = await this.db.all(
       `SELECT * FROM jobs
        WHERE target_bot_id = ? AND status = 'pending' AND available_at <= ?
-       ORDER BY available_at, created_at, job_id LIMIT 20`,
+         AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.work_item_id = jobs.work_item_id AND w.status = 'CREATED')
+       ORDER BY available_at, created_at, rowid LIMIT 20`,
       [target, now],
     );
     for (const job of candidates) {
@@ -516,7 +558,8 @@ export class WorkflowService {
           sql: `UPDATE projects
                 SET budget_reserved_usd = budget_reserved_usd + ?, updated_at = ?
                 WHERE project_id = ?
-                  AND status IN ('PLANNING', 'RUNNING', 'REVIEWING')
+                  AND (status IN ('PLANNING', 'RUNNING', 'REVIEWING')
+                       OR (status = 'BLOCKED' AND blocked_reason = 'reviewer_unavailable'))
                   AND budget_spent_usd + budget_reserved_usd + ? <= budget_limit_usd + 0.000001`,
           params: [reserve, now, job.project_id, reserve],
           message: 'budget_exhausted',
@@ -639,16 +682,23 @@ export class WorkflowService {
         sql: `UPDATE jobs
               SET status = ?, lease_owner = NULL, lease_expires_at = NULL,
                   retry_count = retry_count + 1, updated_at = ?
-              WHERE job_id = ? AND lease_generation = ? AND status IN ${ACTIVE_JOB_STATUSES}`,
-        params: [hasRetry ? 'pending' : 'failed', now, job.job_id, job.lease_generation],
+              WHERE job_id = ? AND lease_generation = ? AND status IN ${ACTIVE_JOB_STATUSES}
+                AND lease_expires_at <= ?`,
+        params: [hasRetry ? 'pending' : 'failed', now, job.job_id, job.lease_generation, now],
         message: 'job_lease_changed',
       }, {
         method: 'run',
+        sql: `UPDATE projects SET budget_reserved_usd = MAX(0, budget_reserved_usd - (
+                SELECT COALESCE(SUM(cost_reserved_usd), 0) FROM runs
+                WHERE job_id = ? AND lease_generation = ? AND status = 'running')) WHERE project_id = ?`,
+        params: [job.job_id, job.lease_generation, job.project_id],
+      }, {
+        method: 'run',
         sql: `UPDATE runs
-              SET status = 'interrupted', ended_at = ?, duration_ms = ?,
+              SET status = 'interrupted', ended_at = ?, duration_ms = MAX(0, ? - started_at),
                   cost_state = 'unknown', updated_at = ?
               WHERE job_id = ? AND lease_generation = ? AND status = 'running'`,
-        params: [now, Math.max(0, now - job.updated_at), now, job.job_id, job.lease_generation],
+        params: [now, now, now, job.job_id, job.lease_generation],
       }, eventOp({
         teamId: job.team_id, projectId: job.project_id, workItemId: job.work_item_id,
         attemptId: job.attempt_id, type: hasRetry ? 'job.lease_expired' : 'job.failed',
@@ -714,10 +764,10 @@ export class WorkflowService {
         method: 'assertChange',
         sql: `UPDATE runs
               SET status = ?, ended_at = ?, duration_ms = ?, cost_spent_usd = ?,
-                  cost_state = 'settled', updated_at = ?
+                  cost_state = CASE WHEN ? IS NULL THEN 'unknown' ELSE 'settled' END, updated_at = ?
               WHERE run_id = ? AND status = 'running' AND lease_generation = ?`,
         params: [
-          finalStatus, now, Math.max(0, now - run.started_at), actualCostUsd,
+          finalStatus, now, Math.max(0, now - run.started_at), actualCostUsd, actualCostUsd,
           now, run.run_id, run.lease_generation,
         ],
         message: 'run_not_running',
@@ -730,7 +780,7 @@ export class WorkflowService {
                   updated_at = ?
               WHERE project_id = ? AND budget_reserved_usd + 0.000001 >= ?`,
         params: [
-          run.cost_reserved_usd, actualCostUsd, now, run.project_id, run.cost_reserved_usd,
+          run.cost_reserved_usd, actualCostUsd ?? 0, now, run.project_id, run.cost_reserved_usd,
         ],
         message: 'budget_settle_failed',
       },
@@ -901,6 +951,16 @@ export class WorkflowService {
     };
   }
 
+  async _matchesExactOutput(workItem, attemptId) {
+    const { exactOutput } = parseJson(workItem.contract_json, {});
+    if (exactOutput == null) return true;
+    const artifacts = await this.listArtifacts(attemptId);
+    if (artifacts.length !== 1 || artifacts[0].kind !== 'output') return false;
+    const expected = Buffer.from(exactOutput);
+    return artifacts[0].checksum === `sha256:${createHash('sha256').update(expected).digest('hex')}` &&
+      readFileSync(artifacts[0].location).equals(expected);
+  }
+
   async submitReview({
     jobId, botId, leaseGeneration, verdict, findings = [], evidence = {}, actualCostUsd = 0,
   } = {}) {
@@ -923,6 +983,12 @@ export class WorkflowService {
     );
     if (!assignment) throw new CollabError('审查分配不存在', 'assignment_not_found');
     if (assignment.reviewer_bot_id !== bot) throw new CollabError('审查者与分配不匹配', 'assignment_mismatch');
+    const roleRow = await this.db.get(
+      `SELECT 1 AS ok FROM team_bot_roles
+       WHERE team_id = ? AND bot_id = ? AND role = 'reviewer'`,
+      [assignment.team_id, bot],
+    );
+    if (!roleRow) throw new CollabError('审查者已失去该团队 Reviewer 角色', 'reviewer_role_revoked');
     if (assignment.status !== 'pending') {
       throw new CollabError('审查分配已处理或失效', 'assignment_not_pending');
     }
@@ -939,12 +1005,6 @@ export class WorkflowService {
     if (history.some((row) => row.worker_bot_id === bot)) {
       throw new CollabError('实际执行者不能验收自己的成果', 'self_review');
     }
-    const roleRow = await this.db.get(
-      `SELECT 1 AS ok FROM team_bot_roles
-       WHERE team_id = ? AND bot_id = ? AND role = 'reviewer'`,
-      [assignment.team_id, bot],
-    );
-    if (!roleRow) throw new CollabError('审查者已失去该团队 Reviewer 角色', 'reviewer_role_revoked');
     const team = await this.db.get('SELECT status FROM teams WHERE team_id = ?', [assignment.team_id]);
     if (!team || team.status !== 'active') throw new CollabError('团队未处于启用状态', 'team_not_active');
     const run = await this.db.get(
@@ -953,6 +1013,11 @@ export class WorkflowService {
       [id, generation],
     );
     if (!run) throw new CollabError('运行记录不存在或已结束', 'run_not_running');
+    if (verdict === 'PASS' && !await this._matchesExactOutput(workItem, attempt.attempt_id)) {
+      verdict = 'REWORK';
+      findings = [{ issue: '完整原文与 exactOutput 不一致，请只交付指定内容，不要加包装或代写验收结论。' }];
+      evidence = { ...evidence, modelVerdict: 'PASS', exactMatch: false };
+    }
     const reviewId = newId('review');
     const ops = [
       {
@@ -1010,6 +1075,9 @@ export class WorkflowService {
   async _acceptanceOps({ workItem, project, attempt, eventType, actor, reason, evidence }) {
     const at = this.now();
     const acceptedId = attempt.attempt_id;
+    if (!await this._matchesExactOutput(workItem, acceptedId)) {
+      throw new CollabError('冻结成果未匹配指定原文', 'exact_output_mismatch');
+    }
     const operations = [
       {
         method: 'assertChange',
@@ -1097,7 +1165,7 @@ export class WorkflowService {
     const allAccepted = others.every((row) => row.status === 'ACCEPTED');
     if (allAccepted) {
       const items = await this.db.all(
-        'SELECT title, status, worker_bot_id FROM work_items WHERE project_id = ? ORDER BY created_at, work_item_id',
+        'SELECT title, worker_bot_id FROM work_items WHERE project_id = ? ORDER BY created_at, work_item_id',
         [project.project_id],
       );
       const summary = [
@@ -1106,7 +1174,7 @@ export class WorkflowService {
         project.requirement_text,
         '',
         '## 工作项',
-        ...items.map((row) => `- ${row.title}（${row.status}，${row.worker_bot_id}）`),
+        ...items.map((row) => `- ${row.title}（ACCEPTED，${row.worker_bot_id}）`),
       ].join('\n');
       const chunks = chunkText(summary, 3000, 110000);
       const dedupeKey = `project:${project.project_id}:accepted`;
@@ -1161,7 +1229,7 @@ export class WorkflowService {
     if (!attempt) return null;
     const workItem = await this.db.get('SELECT * FROM work_items WHERE work_item_id = ?', [attempt.work_item_id]);
     const project = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [attempt.project_id]);
-    if (!workItem || !project) return null;
+    if (!workItem || !project || project.status === 'PAUSED') return null;
     if (workItem.status !== 'REVIEWING' || workItem.current_attempt !== attempt.attempt_number) {
       return null;
     }
@@ -1501,6 +1569,15 @@ export class WorkflowService {
     return this.getProjectView(project.project_id, scope);
   }
 
+  async reconcileReviews() {
+    const rows = await this.db.all(`SELECT a.attempt_id FROM attempts a
+      JOIN projects p ON p.project_id = a.project_id
+      JOIN review_assignments r ON r.attempt_id = a.attempt_id
+      WHERE a.status = 'reviewing' AND p.status IN ('REVIEWING','RUNNING')
+      GROUP BY a.attempt_id HAVING SUM(r.status = 'pending') = 0 OR SUM(r.status = 'failed') > 0`);
+    for (const row of rows) await this._reconcileAttempt(row.attempt_id);
+  }
+
   async markProjectDelivered(projectId) {
     const project = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
     if (!project) throw new CollabError('项目不存在', 'project_not_found');
@@ -1509,21 +1586,28 @@ export class WorkflowService {
       throw new CollabError('只有已验收项目可以标记已交付', 'invalid_state');
     }
     const at = this.now();
-    await this.db.transaction([
-      {
-        method: 'assertChange',
-        sql: `UPDATE projects SET status = 'DELIVERED', updated_at = ?, status_version = status_version + 1
-              WHERE project_id = ? AND status = 'ACCEPTED' AND status_version = ?`,
-        params: [at, project.project_id, project.status_version],
-        message: 'project_state_changed',
-      },
-      eventOp({
-        teamId: project.team_id, projectId: project.project_id, type: 'project.delivered',
-        actorType: 'system', actorId: 'outbox-delivery',
-        idempotencyKey: `project.delivered:${project.project_id}`,
-        now: at,
-      }),
-    ]);
+    try {
+      await this.db.transaction([
+        {
+          method: 'assertChange',
+          sql: `UPDATE projects SET status = 'DELIVERED', updated_at = ?, status_version = status_version + 1
+                WHERE project_id = ? AND status = 'ACCEPTED' AND status_version = ?`,
+          params: [at, project.project_id, project.status_version],
+          message: 'project_state_changed',
+        },
+        eventOp({
+          teamId: project.team_id, projectId: project.project_id, type: 'project.delivered',
+          actorType: 'system', actorId: 'outbox-delivery',
+          idempotencyKey: `project.delivered:${project.project_id}`,
+          now: at,
+        }),
+      ]);
+    } catch (err) {
+      if (err.message !== 'project_state_changed') throw err;
+      const current = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
+      if (current?.status !== 'DELIVERED') throw err;
+      return projectView(current);
+    }
     const updated = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
     return projectView(updated);
   }
@@ -1532,7 +1616,7 @@ export class WorkflowService {
     const id = required(jobId, 'jobId');
     const bot = required(botId, 'botId');
     const generation = Number(leaseGeneration);
-    const actual = money(actualCostUsd, 'actualCostUsd');
+    const actual = actualCostUsd === null ? null : money(actualCostUsd, 'actualCostUsd');
     const at = this.now();
     const job = await this.db.get('SELECT * FROM jobs WHERE job_id = ?', [id]);
     if (!job) throw new CollabError('Job 不存在', 'job_not_found');
@@ -1622,7 +1706,7 @@ export class WorkflowService {
       await this.db.transaction([
         {
           method: 'assertChange',
-          sql: `UPDATE projects SET status = 'CANCELLED', blocked_reason = ?,
+          sql: `UPDATE projects SET status = 'CANCELLED', budget_reserved_usd = 0, blocked_reason = ?,
                 status_version = status_version + 1, updated_at = ?
                 WHERE project_id = ? AND status_version = ?`,
           params: [String(reason), at, project.project_id, project.status_version],
@@ -1648,7 +1732,7 @@ export class WorkflowService {
         },
         {
           method: 'run',
-          sql: `UPDATE runs SET status = 'interrupted', ended_at = ?, updated_at = ?
+          sql: `UPDATE runs SET status = 'interrupted', cost_state = 'unknown', ended_at = ?, updated_at = ?
                 WHERE project_id = ? AND status = 'running'`,
           params: [at, at, project.project_id],
         },

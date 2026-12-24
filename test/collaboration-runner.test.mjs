@@ -152,7 +152,7 @@ test('E：Manager 派单后退出，双 Runtime Worker/Reviewer 在独立会话�
       managerCalls.push(ctx);
       assert.equal(ctx.role, 'manager');
       assert.match(ctx.sessionKey, /:manager:plan:/);
-      return { text: `\`\`\`json\n${JSON.stringify(plan)}\n\`\`\`` };
+      return { costUsd: 0.25, text: `\`\`\`json\n${JSON.stringify(plan)}\n\`\`\`` };
     },
   });
   assert.equal(managerCalls.length, 1);
@@ -176,7 +176,7 @@ test('E：Manager 派单后退出，双 Runtime Worker/Reviewer 在独立会话�
 
   const project = await workflow.getProjectView(dispatched.project.projectId, SCOPE);
   assert.equal(project.status, 'ACCEPTED');
-  assert.equal(project.budgetSpentUsd, 0.6);
+  assert.ok(Math.abs(project.budgetSpentUsd - 0.85) < 1e-6);
   const artifacts = await workflow.listArtifacts(dispatched.workItems[0].workItemId
     ? (await db.get('SELECT attempt_id FROM attempts WHERE work_item_id = ?', [dispatched.workItems[0].workItemId])).attempt_id
     : '');
@@ -486,4 +486,52 @@ test('G：交付分片顺序、未知结果对账与必要分片全部确认后�
   });
   assert.equal(byNewManager.status, 'READY');
   assert.equal((await workflow.getWorkItemView(item.workItemId)).status, 'ACCEPTED');
+});
+
+test('长任务自动续租；即使模型给 PASS，JSON 包装不等于精确输出，整改后按原文验收', async (t) => {
+  const { workflow, teams, db, artifactStore, advance } = await setup(t);
+  const team = await createTeam(teams);
+  const args = { teamId: team.teamId, scope: SCOPE, actor: ACTOR_OWNER };
+  const project = await workflow.createProject({ ...args, title: '核对', requirement: '仅输出答案', budgetLimitUsd: 1 });
+  const item = await workflow.createWorkItem({ ...args, projectId: project.projectId, title: '计算',
+    objective: '17+25', exactOutput: '42', workerBotId: 'bot_b', reviewerBotIds: ['bot_d'] });
+  const opts = { workflow, db, artifactStore, isolation: READY_ISOLATION };
+  let runs = 0;
+  const worker = new CollaborationRunner({ ...opts, botId: 'bot_b', leaseMs: 90, execute: async () => {
+    advance(50);
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    advance(50);
+    return { text: ++runs === 1 ? '{"worker":{"output":"42"},"reviewer":"PASS"}' : '42' };
+  } });
+  const reviewer = new CollaborationRunner({ ...opts, botId: 'bot_d', execute: async () => ({ verdict: 'PASS' }) });
+  await worker.tick();
+  assert.equal((await workflow.getWorkItemView(item.workItemId)).status, 'REVIEWING');
+  await reviewer.tick();
+  assert.equal((await workflow.getWorkItemView(item.workItemId)).status, 'READY');
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM outbox')).n, 0);
+  await worker.tick();
+  await reviewer.tick();
+  assert.equal((await workflow.getProjectView(project.projectId, SCOPE)).status, 'ACCEPTED');
+  assert.deepEqual((await db.all('SELECT verdict FROM reviews ORDER BY rowid')).map((r) => r.verdict), ['REWORK', 'PASS']);
+});
+
+test('末片已获回执后中断，三个投递器并发恢复只收尾一次，不再发消息', async (t) => {
+  const { workflow, teams, db, outbox } = await setup(t);
+  const team = await createTeam(teams);
+  const args = { teamId: team.teamId, scope: SCOPE, actor: ACTOR_OWNER };
+  const project = await workflow.createProject({ ...args, title: '收尾', requirement: '验收' });
+  const item = await workflow.createWorkItem({ ...args, projectId: project.projectId, title: '工作项',
+    objective: '测试', workerBotId: 'bot_b', reviewerBotIds: [] });
+  const job = await workflow.claimJob({ botId: 'bot_b' });
+  await workflow.submitJob({ ...job, botId: 'bot_b', artifacts: [{ kind: 'output', location: 'result', checksum: 'sha256:abc' }] });
+  await workflow.acceptWorkItemManually({ ...args, workItemId: item.workItemId, reason: 'ok' });
+  const record = await outbox.claimNext();
+  await outbox.markConfirmed({ outboxId: record.outboxId, remoteMessageId: 'om_one' });
+  const workers = Array.from({ length: 3 }, () => new OutboxDeliveryWorker({
+    workflow, db, outbox, send: async () => assert.fail('不应重发'),
+  }));
+  await Promise.all(workers.map((w) => w.recoverConfirmed()));
+  assert.equal((await workflow.getProjectView(project.projectId, SCOPE)).status, 'DELIVERED');
+  assert.equal((await workflow.listEvents(project.projectId)).filter((e) => e.type === 'project.delivered').length, 1);
+  assert.equal(await outbox.claimNext(), null);
 });

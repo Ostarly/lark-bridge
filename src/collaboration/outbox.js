@@ -43,10 +43,12 @@ function toView(row) {
 
 /** 持久化 Outbox：分片顺序、去重、未知结果对账与重启续发由短事务保证。 */
 export class OutboxService {
-  constructor({ db, now = () => Date.now() } = {}) {
+  constructor({ db, now = () => Date.now(), senderBotId = null, tenantId = null } = {}) {
     if (!db) throw new CollabError('OutboxService 需要数据库连接', 'invalid_config');
     this.db = db;
     this.now = now;
+    this.senderBotId = senderBotId;
+    this.tenantId = tenantId;
   }
 
   async get(outboxId) {
@@ -119,6 +121,8 @@ export class OutboxService {
     const candidates = await this.db.all(
       `SELECT o.* FROM outbox o
        WHERE o.status = 'pending'
+         AND (? IS NULL OR EXISTS (SELECT 1 FROM teams t WHERE t.team_id = o.team_id
+              AND t.manager_bot_id = ? AND t.tenant_id = ? AND t.chat_id = o.target_chat_id AND t.status = 'active'))
          AND NOT EXISTS (
            SELECT 1 FROM outbox p
            WHERE p.dedupe_key = o.dedupe_key
@@ -127,6 +131,7 @@ export class OutboxService {
          )
        ORDER BY o.created_at, o.chunk_index
        LIMIT 20`,
+      [this.senderBotId, this.senderBotId, this.tenantId],
     );
     for (const candidate of candidates) {
       try {
@@ -134,8 +139,10 @@ export class OutboxService {
           method: 'assertChange',
           sql: `UPDATE outbox
                 SET status = 'sending', attempt_count = attempt_count + 1, updated_at = ?
-                WHERE outbox_id = ? AND status = 'pending'`,
-          params: [at, candidate.outbox_id],
+                WHERE outbox_id = ? AND status = 'pending'
+                  AND (? IS NULL OR EXISTS (SELECT 1 FROM teams t WHERE t.team_id = outbox.team_id
+                       AND t.manager_bot_id = ? AND t.tenant_id = ? AND t.status = 'active'))`,
+          params: [at, candidate.outbox_id, this.senderBotId, this.senderBotId, this.tenantId],
           message: 'outbox_already_claimed',
         }]);
         return this.get(candidate.outbox_id);
@@ -216,8 +223,8 @@ export class OutboxService {
     await this.db.transaction(rows.map((row) => ({
       method: 'run',
       sql: `UPDATE outbox SET status = 'unknown', updated_at = ?
-            WHERE outbox_id = ? AND status = 'sending'`,
-      params: [now, row.outbox_id],
+            WHERE outbox_id = ? AND status = 'sending' AND updated_at <= ?`,
+      params: [now, row.outbox_id, staleBefore],
     })));
     return { recovered: rows.length };
   }
@@ -231,7 +238,7 @@ export class OutboxService {
     const outcome = required(result, 'result');
     const row = await this.get(id);
     if (!row) throw new CollabError('Outbox 记录不存在', 'outbox_not_found');
-    if (row.status !== 'unknown') {
+    if (row.status !== 'unknown' && !(row.status === 'failed' && outcome === 'not_found')) {
       throw new CollabError(`Outbox 状态为 ${row.status}，无需对账`, 'invalid_state');
     }
     if (outcome === 'ambiguous') return row;
@@ -251,8 +258,8 @@ export class OutboxService {
       await this.db.transaction([{
         method: 'assertChange',
         sql: `UPDATE outbox SET status = 'pending', updated_at = ?
-              WHERE outbox_id = ? AND status = 'unknown'`,
-        params: [now, id],
+              WHERE outbox_id = ? AND status = ?`,
+        params: [now, id, row.status],
         message: 'outbox_not_unknown',
       }]);
       return this.get(id);

@@ -152,6 +152,8 @@ test('依赖必须同项目且无环，前置验收后解锁后置并派发；�
     (err) => err.code === 'dependency_cycle',
   );
 
+  // 跨群用例的任务也分配给 bot_c，避免它与本用例的后置任务竞争。
+  await workflow.pauseProject({ teamId: teamB.teamId, scope: SCOPE_B, actor: ACTOR_OWNER, projectId: otherProject.projectId });
   const workerJob = await workflow.claimJob({ botId: 'bot_b' });
   assert.equal(workerJob.workItemId, itemA.workItemId);
   await workflow.submitJob({
@@ -328,6 +330,7 @@ test('Bot 全局并发限制跨团队生效；租约过期后旧代次提交被�
   );
   const recovered = await workflow.recoverExpiredLeases();
   assert.equal(recovered.recovered, 1);
+  assert.equal((await workflow.getProjectView(first.projectId, first.projectId === pa.projectId ? SCOPE_A : SCOPE_B)).budgetReservedUsd, 0);
   const requeued = await workflow.getJob(first.jobId);
   assert.equal(requeued.status, 'pending');
   assert.equal(requeued.retryCount, 1);
@@ -505,7 +508,7 @@ test('取消项目：pending Job 取消、活跃 Job 请求取消、旧租约不
   const team = await createTeam(teams);
   const project = await createProject(workflow, team);
   const item = await createItem(workflow, team, project, {
-    workerBotId: 'bot_b', reviewerBotIds: ['bot_d'],
+    workerBotId: 'bot_b', reviewerBotIds: ['bot_d'], estimatedCostUsd: 1,
   });
   const job = await workflow.claimJob({ botId: 'bot_b' });
   const cancelled = await workflow.cancelProject({
@@ -513,6 +516,7 @@ test('取消项目：pending Job 取消、活跃 Job 请求取消、旧租约不
     projectId: project.projectId, reason: '需求取消',
   });
   assert.equal(cancelled.status, 'CANCELLED');
+  assert.equal(cancelled.budgetReservedUsd, 0);
   assert.equal((await workflow.getWorkItemView(item.workItemId)).status, 'CANCELLED');
   assert.equal((await workflow.getJob(job.jobId)).status, 'cancel_requested');
   await assert.rejects(
@@ -579,4 +583,37 @@ test('Outbox：去重、分片顺序发送、未知结果不盲目重发，可�
   assert.equal(await outbox.claimNext(), null);
   const all = await outbox.list('summary:1');
   assert.equal(all.every((row) => row.status === 'confirmed'), true);
+});
+
+
+test('补依赖后不能抢跑，前置验收只唤醒一次，已验收项目不能暂停或追加工作', async (t) => {
+  const { workflow, teams, outbox } = await setup(t);
+  const team = await createTeam(teams, { workerBotIds: ['bot_b', 'bot_c'] });
+  const project = await createProject(workflow, team);
+  const args = { teamId: team.teamId, scope: SCOPE_A, actor: ACTOR_OWNER, projectId: project.projectId };
+  const a = await createItem(workflow, team, project, { reviewerBotIds: [] });
+  const b = await createItem(workflow, team, project, { reviewerBotIds: [], workerBotId: 'bot_c' });
+  await workflow.addDependency({ ...args, workItemId: b.workItemId, dependsOnWorkItemId: a.workItemId });
+  assert.equal(await workflow.claimJob({ botId: 'bot_c' }), null);
+  for (const botId of ['bot_b', 'bot_c']) {
+    const job = await workflow.claimJob({ botId });
+    await workflow.submitJob({ ...job, botId, artifacts: [ARTIFACT] });
+    await workflow.acceptWorkItemManually({ ...args, workItemId: job.workItemId, reason: 'ok' });
+  }
+  const rows = await outbox.list(`project:${project.projectId}:accepted`);
+  assert.doesNotMatch(rows[0].content.text, /REVIEWING/);
+  await assert.rejects(workflow.pauseProject(args), { code: 'invalid_state' });
+  await assert.rejects(createItem(workflow, team, project), { code: 'project_closed' });
+});
+
+test('撤销唯一待审 Reviewer 后不能卡在待审或静默通过', async (t) => {
+  const { workflow, teams } = await setup(t);
+  const team = await createTeam(teams);
+  const project = await createProject(workflow, team);
+  const item = await createItem(workflow, team, project);
+  const job = await workflow.claimJob({ botId: 'bot_b' });
+  await workflow.submitJob({ ...job, botId: 'bot_b', artifacts: [ARTIFACT] });
+  await teams.revokeBot({ teamId: team.teamId, scope: SCOPE_A, actor: ACTOR_OWNER, botId: 'bot_d' });
+  assert.equal((await workflow.getWorkItemView(item.workItemId)).status, 'BLOCKED');
+  assert.equal((await workflow.getProjectView(project.projectId, SCOPE_A)).blockedReason, 'reviewer_unavailable');
 });

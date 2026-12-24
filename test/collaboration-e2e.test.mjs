@@ -55,6 +55,7 @@ async function buildService({
       allowedUsers: [OWNER],
       allowedChats,
       allowedBotIds: BOTS,
+      botOpenIds: Object.fromEntries(BOTS.map((id) => [id, `ou_${id}`])),
       allowWrites: true,
       pollIntervalMs: 10_000,
     },
@@ -77,6 +78,7 @@ function recordingChannel({ failSecond = false } = {}) {
   let calls = 0;
   return {
     sent,
+    async getChatBots() { return BOTS.map((id) => ({ id: `ou_${id}` })); },
     async send(chatId, payload, opts) {
       calls += 1;
       if (failSecond && calls === 2) {
@@ -121,7 +123,7 @@ test('H：同一 Bot 在两个群互换 Worker/Reviewer 角色，项目/会话/�
   });
   const proposeTeam = async (chatId, workerBotIds, reviewerBotIds) => {
     const proposal = await shared.proposeForChat({
-      chatId, actorUserId: OWNER, managerBotId: 'bot_a', workerBotIds, reviewerBotIds,
+      chatId, actorUserId: OWNER, managerBotId: 'bot_shared', workerBotIds, reviewerBotIds,
     });
     return shared.confirmForChat({ proposalId: proposal.proposalId, token: proposal.token, actorUserId: OWNER });
   };
@@ -240,7 +242,7 @@ test('H：项目验收后重启，只补投未确认分片，不重新执行 Wor
     displayName: 'BOT_A', maxConcurrency: 2,
   });
   const proposal = await worker1.proposeForChat({
-    chatId: CHAT_A, actorUserId: OWNER, managerBotId: 'bot_a',
+    chatId: CHAT_A, actorUserId: OWNER, managerBotId: 'bot_shared',
     workerBotIds: ['bot_shared'], reviewerBotIds: ['bot_d'],
   });
   await worker1.confirmForChat({ proposalId: proposal.proposalId, token: proposal.token, actorUserId: OWNER });
@@ -313,7 +315,7 @@ test('H：项目验收后重启，只补投未确认分片，不重新执行 Wor
   assert.ok(rows.length > 2);
   assert.equal(rows[0].status, 'confirmed');
   assert.equal(rows[1].status, 'unknown');
-  await worker2.outbox.reconcile({ outboxId: rows[1].outboxId, result: 'not_found' });
+  await worker2.reconcileForChat({ chatId: CHAT_A, actorUserId: OWNER, outboxId: rows[1].outboxId, result: 'not_found' });
   tick = await worker2.delivery.tick();
   assert.equal(tick.results.every((row) => row.status === 'confirmed'), true);
   assert.equal(channel2.sent.length, rows.length - 1, '只补投未确认分片，不重发已确认第 1 片');
