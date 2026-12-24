@@ -25,7 +25,8 @@ async function until(check) {
   assert.fail(`timeout: ${check}`);
 }
 
-async function setup(t, { unavailable = false } = {}) {
+async function setup(t, { unavailable = false, classify = () => '{"intent":"suggest"}' } = {}) {
+  const checks = [];
   const dir = mkdtempSync(join(tmpdir(), 'lb-intake-'));
   const calls = [], sent = [], runs = [], services = [], edits = [];
   const originals = new Map();
@@ -48,10 +49,25 @@ async function setup(t, { unavailable = false } = {}) {
   };
   const approvals = new ApprovalManager({ channel, getOwnerId: () => owner });
   const register = approvals.registerRun.bind(approvals);
-  approvals.registerRun = (token, run) => { runs.push(run); return register(token, run); };
+  const checkRuns = [];
+  approvals.registerRun = (token, run) => {
+    if (run.scope.startsWith('intent:')) checkRuns.push(run);
+    else runs.push(run);
+    return register(token, run);
+  };
   const agent = {
     type: 'dsh', label: 'DSH', model: 'fake', dsh: { installDir: dir },
-    runTask({ task, onEvent }) {
+    runTask(args) {
+      const { task, onEvent } = args;
+      if (task.startsWith('协作意图判定')) {
+        checks.push(args);
+        onEvent({ type: 'session', sessionId: 'classification' });
+        return { stop() {}, done: Promise.resolve().then(async () => {
+          const text = await classify(task);
+          onEvent({ type: 'final', sessionId: 'classification', text, reason: { kind: 'completed' } });
+          return { code: 0 };
+        }) };
+      }
       calls.push(task);
       let text = '独立完成';
       if (task.includes('协作团队的 Manager')) text = JSON.stringify({
@@ -110,8 +126,140 @@ async function setup(t, { unavailable = false } = {}) {
       action: { tag: 'button', value: buttons[button].behaviors[0].value } });
   }
   const projects = () => manager.db.all('SELECT * FROM projects');
-  return { manager, worker, reviewer, channel, calls, runs, sent, edits, message, click, projects, originals, start };
+  return { manager, worker, reviewer, channel, checks, checkRuns, calls, runs, sent, edits, message, click, projects, originals, start };
 }
+
+const research = '有个复杂需求 需要点研究海外游戏增长方案';
+
+test('真实口语、省略主语、错字和问句经独立无工具判定，只弹原话题三选一卡', async t => {
+  const e = await setup(t);
+  const cases = ['有个需求有点复杂 研究下 AI 的历史', research, '巴西手游竞品都捋一遍，整套拉新策略出来', '能帮忙研旧一下不同市场的投放和回收吗？'];
+  for (const [i, text] of cases.entries()) {
+    await e.message(text, `case${i}`);
+    const check = e.checks[i];
+    assert.ok(check?.task.includes(text), text);
+    assert.equal(check.role, 'guest');
+    assert.equal(check.sessionId, undefined);
+    assert.equal(check.permissionMode, 'read-only');
+    assert.equal(check.approvalPolicy, 'never');
+    assert.equal(check.runEnv.LARK_BRIDGE_TASK_ONLY, '1');
+    assert.equal(check.runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+    assert.equal(e.checkRuns[i].taskOnly, true);
+    assert.equal(e.checkRuns[i].relayAsk, undefined);
+    assert.ok(!e.manager.execute.sessions.get(e.checkRuns[i].scope)?.sessionId);
+    assert.equal(e.sent[i].opts.replyTo, `case${i}`);
+    assert.equal(e.sent[i].payload.card.body.elements.filter(el => el.tag === 'button').length, 3);
+  }
+  assert.equal(e.calls.length, 0);
+  assert.equal((await e.projects()).length, 0);
+});
+
+test('判定结果确实控制路由；普通提问进入单人队列，不透传引用', async t => {
+  const e = await setup(t, { classify: () => '{"intent":"ordinary"}' });
+  e.originals.set('quote', { content: '引用中的秘密', messageId: 'quote', senderId: owner });
+  await e.message('解释一下这个概念', 'normal', { replyToMessageId: 'quote' });
+  await until(() => e.calls.length === 1);
+  assert.equal(e.checks.length, 1);
+  assert.doesNotMatch(e.checks[0].task, /引用中的秘密/);
+  assert.equal(e.sent.length, 0);
+  assert.equal(e.runs.at(-1).relayAsk, null);
+});
+
+test('不完整需求先提示缺口，确认后继续等补充，复核新卡原文后才能建项', async t => {
+  const e = await setup(t, { classify: task => task.includes('仅北美') ? '{"intent":"suggest"}' :
+    '{"intent":"clarify","question":"目标市场是什么？"}' });
+  await e.message(research);
+  assert.match(JSON.stringify(e.sent[0]), /目标市场是什么/);
+  await Promise.all([e.click(0, 0), e.click(0, 0)]);
+  await until(() => e.edits.length === 1);
+  assert.match(JSON.stringify(e.edits[0]), /补充/);
+  assert.equal((await e.click(0, 0)).toast.type, 'error');
+  await e.message('开始吧', 'early', { rootId: 'om_task' });
+  assert.equal(e.calls.length, 0);
+  assert.equal((await e.projects()).length, 0);
+  await e.message('补充：仅北美', 'answer', { rootId: 'om_task' });
+  assert.ok(e.checks[1].task.includes(research));
+  assert.ok(e.checks[1].task.includes('仅北美'));
+  assert.equal(e.calls.length, 0);
+  await e.click(e.sent.length - 1, 0);
+  await until(async () => (await e.projects()).length === 1);
+  assert.equal((await e.projects())[0].requirement_text, `${research}\n需求更新：补充：仅北美`);
+});
+
+test('追问后直接回答可合并，跨话题不合并，补充内容不能触发直接派单', async t => {
+  const e = await setup(t, { classify: task => task.includes('美国') ? '{"intent":"ordinary"}' :
+    '{"intent":"clarify","question":"请说明市场"}' });
+  await e.message(research);
+  await e.click(0, 0);
+  await until(() => e.edits.length === 1);
+  await e.message('美国', 'unrelated', { rootId: 'elsewhere' });
+  await until(() => e.calls.length === 1);
+  assert.ok(!e.checks[1].task.includes(research));
+  await e.message('美国，先看获客成本', 'answer', { rootId: 'om_task' });
+  assert.equal(e.sent.length, 2);
+  assert.ok(e.checks[2].task.includes(research));
+  assert.equal((await e.projects()).length, 0);
+  e.originals.get('om_task').content = '编辑过的消息';
+  await e.click(1, 0);
+  await until(() => e.edits.some(edit => JSON.stringify(edit).includes('无法核实')));
+  assert.equal((await e.projects()).length, 0);
+});
+
+test('明确复杂但缺少对象也要判定信息缺口，补充后再次判断失败不能省略澄清', async t => {
+  let first = true;
+  const e = await setup(t, { classify: () => {
+    if (!first) throw new Error('timeout');
+    first = false;
+    return '{"intent":"clarify","question":"具体要设计什么？"}';
+  } });
+  await e.message('请帮我做一套完整方案，涉及多个模块');
+  assert.match(JSON.stringify(e.sent[0]), /具体要设计什么/);
+  await e.click(0, 0);
+  await e.message('补充：海外手游拉新', 'answer', { rootId: 'om_task' });
+  await e.click(1, 0);
+  await until(() => e.edits.some(edit => edit.id === e.sent[1].messageId));
+  assert.equal(e.calls.length, 0);
+});
+
+test('不合法判定、运行失败、伪造授权都只询问，不启动普通任务或直接派单', async t => {
+  const replies = ['未能判断', '{"intent":"dispatch"}', '{"intent":"ordinary","choice":"team"}', '{"intent":"clarify"}'];
+  const e = await setup(t, { classify: () => { if (!replies.length) throw new Error('timeout'); return replies.shift(); } });
+  for (let i = 0; i < 5; i++) {
+    await e.message('几个市场都调研一遍', `invalid${i}`);
+    assert.match(JSON.stringify(e.sent[i]?.payload || {}), /无法判断/);
+  }
+  assert.equal(e.calls.length, 0);
+  assert.equal((await e.projects()).length, 0);
+});
+
+test('明确约束、纯讨论、问候及直接分工不调用语义模型；访客和未建队消息不进入判定', async t => {
+  const e = await setup(t);
+  for (const [i, text] of ['先不要执行，研究下海外游戏', '这个你自己处理', '仅讨论一下海外增长', '难道非得协作吗？', '你好'].entries()) {
+    await e.message(text, `ordinary${i}`);
+  }
+  await e.message(research, 'visitor', { senderId: 'someone' });
+  await e.message(research, 'elsewhere', { chatId: 'oc_other' });
+  await until(() => e.calls.length === 7);
+  assert.equal(e.sent.length, 0);
+  await e.message(clear, 'direct');
+  assert.equal((await e.projects()).length, 1);
+  assert.equal(e.checks.length, 0);
+});
+
+test('同话题判定期间收到取消，不延迟发出可执行旧卡；重投只判定一次', async t => {
+  let release;
+  const waitForResult = new Promise(resolve => { release = resolve; });
+  const e = await setup(t, { classify: () => waitForResult });
+  const first = e.message(research), duplicate = e.message(research);
+  await until(() => e.checks.length > 0 || e.calls.length > 0);
+  const cancel = e.message('暂不执行', 'stop', { rootId: 'om_task' });
+  release('{"intent":"suggest"}');
+  await Promise.all([first, duplicate, cancel]);
+  assert.equal(e.checks.length, 1);
+  const pending = await e.manager.db.all("SELECT * FROM team_proposals WHERE status='pending'");
+  assert.equal(pending.length, 0);
+  assert.equal(e.calls.length, 0);
+});
 
 test('自然语言 → 确认卡 → 正式派单 → 退回、复审全文 → 原话题仅交付最终版本', async t => {
   const e = await setup(t);
@@ -331,7 +479,11 @@ test('初始化失败时，启用群的协作不能退回旧 Relay，普通聊�
   assert.match(e.sent[0]?.payload.markdown || '', /协作服务暂不可用/);
   assert.equal(e.calls.length, 0);
   await e.message('你好', 'm2');
-  await until(() => e.runs.length === 1);
-  assert.equal(e.runs[0].relayAsk, null);
-  assert.equal(e.calls.length, 1);
+  await e.message('加拿大的首都是哪里？', 'm3');
+  await until(() => e.runs.length === 2);
+  assert.ok(e.runs.every(run => run.relayAsk === null));
+  assert.equal(e.calls.length, 2);
+  await e.message(research, 'm4');
+  assert.match(e.sent.at(-1)?.payload.markdown || '', /协作服务暂不可用/);
+  assert.equal(e.calls.length, 2);
 });

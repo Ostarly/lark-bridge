@@ -166,9 +166,10 @@ Claude owner 和访客都由同一个 stdio MCP server 提供工具：
 团队由群内 `/collab create manager=<bot> workers=<a,b> reviewers=<c,d>` 预览，创建者本人 `/collab confirm <proposalId> <token>` 确认；Owner 唯一且不可变，Manager 单选，Worker/Reviewer 多选，可按群独立配置。也可以用 `/collab dispatch <需求>`（Manager 生成计划）或 `/collab plan <JSON>`（受校验计划）；`/collab status`、`pause`、`resume`、`cancel` 管理项目。
 
 - 各应用的 open_id 不通用。每个 profile 按自己视角填写 `botOpenIds`，建队/确认/调角色均按实时群名单核验，不按显示名匹配。`allowedUsers` 使用本应用的 open_id；只有明确配置 `userIdentities` 的本地 ID 才映射为共享身份，映射需与既有 Owner 一致。未配置时保留原身份。
-- 建队后，Owner 在群内向当前 Manager 发送文字即可发起协作，例如「请设计邀请活动，由甲助手负责输出方案，乙助手负责独立审查」。成员用本群实际显示名。中文意图按分句、角色、否定和话题提案做保守判断，不从引用推断授权。已建队群的普通文字会话不再通过 `ask_peer` 隐式派单。未建队或未启用不受影响。
+- 建队后，Owner 在群内向当前 Manager 发送文字即可发起协作，例如「请设计邀请活动，由甲助手负责输出方案，乙助手负责独立审查」。成员用本群实际显示名。明确分工、禁止执行和文字确认由规则判断；规则拿不准时由当前 Manager 以独立无工具会话做语义判定，只能建议确认或回到普通会话，不能授权派单，不从引用推断授权。已建队群的普通文字会话不再通过 `ask_peer` 隐式派单。未建队或未启用不受影响。
 - `/collab mode` 查看本群偏好，`/collab mode 谨慎`（cautious）总是先确认协作，`智能`（smart，默认）明确分工直接派单、模糊请求先确认，`主动`（proactive）也可直接派发已明确要求执行的复杂任务。讨论、评估、否定执行不触发协作。需要逐单授权时用谨慎模式。
-- 确认卡 30 分钟内有效，只接受发起人在原卡片选择「启用团队协作」「仅由 Manager 处理」「暂不执行」。当前话题唯一待确认提案也可以回复「开始吧」。原消息被编辑、撤回或无法读取时不执行；可用「改成…」更新唯一提案。团队配置变化需重新确认。支持文字需求，不自动传递附件或其他会话上下文。
+- 语义判定会额外消耗一次推理（超时 20 秒），不要求命中固定请求词。判定失败时先询问，不自动执行。简单问候、禁止执行、明确单人处理、明确派单和命令不需要这次推理。
+- 确认卡 30 分钟内有效，只接受发起人在原卡片选择「启用团队协作」「仅由 Manager 处理」「暂不执行」。当前话题唯一待确认提案也可以回复「开始吧」。若卡片提示缺少必要信息，选择团队后先在原话题回复「补充：…」，确认新卡后才派单。原消息被编辑、撤回或无法读取时不执行；可用「改成…」更新唯一提案。团队配置变化需重新确认。只使用当前文字与同话题主动补充的提案原文，不自动传递附件、引用或其他会话上下文。
 - 确认后先登记唯一执行权，再规划并在建项事务中绑定提案。若在确认与建项之间进程中断，不自动重放；先核对 `/collab status` 再决定是否重发。正式项目由 Runner 接力，单轮冻结文本合计上限 200,000 字节，超限或校验失败不按截断结果通过。自然语言项目按已验收版本分页投递正文；命令派单保留原有汇总。
 - 从该群当前 Manager 发起 `/collab dispatch` 或 `/collab plan`，仅 Manager 投递结果。`/collab status` 列出异常分片。Owner 核对话题后用 `/collab reconcile <outboxId> confirmed <messageId>` 确认送达，或确认未送达后用 `/collab reconcile <outboxId> not_found` 重新排队。未知结果不会直接重发。
 - 隔离门禁：Claude 需要 `guestCwd`，DSH 需要 `guardUrl` 与 `dsh.installDir`；Worker 写入还要求 `allowWrites` 与 `isolatedWorkspaceRoot`。隔离不达标时 Job 失败，不调用模型。
