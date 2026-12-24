@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { readFrozenText } from './artifacts.js';
+import { planMarkdownPages } from '../delivery/planner.js';
 import { chunkText } from '../delivery/markdown.js';
 import { CollabError } from './errors.js';
 
@@ -247,7 +249,7 @@ export class WorkflowService {
   }
 
   async createProject({
-    teamId, scope, actor, title, requirement, budgetLimitUsd = 0, threadRootMessageId = null, managerRun,
+    teamId, scope, actor, title, requirement, budgetLimitUsd = 0, threadRootMessageId = null, managerRun, intake,
   } = {}) {
     const team = await this.teams.requireOwner({ teamId, scope, actor });
     const cleanTitle = required(title, 'title');
@@ -272,9 +274,23 @@ export class WorkflowService {
       eventOp({
         teamId: team.teamId, projectId, type: 'project.created',
         actorType: 'user', actorId: actor.userId, idempotencyKey: `project.created:${projectId}`,
-        payload: { title: cleanTitle }, now: at,
+        payload: { title: cleanTitle, proposalId: intake?.id }, now: at,
       }),
     ];
+    if (intake) {
+      ops.unshift({
+        method: 'assertChange',
+        sql: `UPDATE team_proposals SET payload_json=json_set(payload_json,'$.projectId',?)
+          WHERE proposal_id=? AND tenant_id=? AND chat_id=? AND owner_user_id=? AND status='confirmed'
+          AND token_hash='task' AND json_extract(payload_json,'$.teamId')=?
+          AND json_extract(payload_json,'$.projectId') IS NULL AND json_extract(payload_json,'$.choice')='team'
+          AND json_extract(payload_json,'$.requirement')=?
+          AND EXISTS (SELECT 1 FROM teams WHERE team_id=? AND status='active' AND config_version=?)`,
+        params: [projectId, intake.id, team.tenantId, team.chatId, team.ownerUserId, teamId,
+          cleanRequirement, teamId, intake.version],
+        message: '提案已派单或团队发生变化',
+      });
+    }
     if (managerRun) {
       const { botId, sessionKey, startedAt, costUsd } = managerRun;
       const cost = costUsd == null ? null : money(costUsd, 'managerCostUsd');
@@ -1072,6 +1088,33 @@ export class WorkflowService {
     };
   }
 
+  async _deliveryPages(project, acceptedId, summary) {
+    const created = await this.db.get(`SELECT payload_json FROM events WHERE project_id=? AND type='project.created'`, [project.project_id]);
+    if (!parseJson(created?.payload_json, {}).proposalId) {
+      return chunkText(summary, 3000, 110000).map(text => ({ format: 'markdown', content: { text } }));
+    }
+    // 最后一个 attempt 此时尚未提交 ACCEPTED；只纳入它和已经验收的版本。
+    const rows = await this.db.all(`SELECT w.title,a.attempt_id FROM work_items w JOIN attempts a ON a.work_item_id=w.work_item_id
+      WHERE w.project_id=? AND (a.status='accepted' OR a.attempt_id=?) ORDER BY w.created_at,w.rowid`, [project.project_id, acceptedId]);
+    const sections = [];
+    for (const row of rows) {
+      const parts = readFrozenText(await this.listArtifacts(row.attempt_id));
+      if (!parts.length) throw new CollabError('缺少冻结成果', 'artifact_missing');
+      if (rows.length > 1) sections.push(`## ${row.title}`);
+      sections.push(...parts.map(part => part.text));
+    }
+    const { pages } = planMarkdownPages({
+      markdown: sections.join('\n\n'), limits: { maxCardBytes: 16000 },
+      renderPage: ({ blocks, pageNumber, pageCount }) => ({
+        schema: '2.0',
+        header: { template: 'green', title: { tag: 'plain_text', content: `${project.title.slice(0, 80)} · 已验收 ${pageNumber}/${pageCount}` } },
+        body: { elements: blocks.map(block => ({ tag: 'markdown', content: block.text })) },
+      }),
+    });
+    if (!pages.length) throw new CollabError('没有可交付正文', 'artifact_missing');
+    return pages.map(({ card }) => ({ format: 'card', content: { card } }));
+  }
+
   async _acceptanceOps({ workItem, project, attempt, eventType, actor, reason, evidence }) {
     const at = this.now();
     const acceptedId = attempt.attempt_id;
@@ -1176,19 +1219,19 @@ export class WorkflowService {
         '## 工作项',
         ...items.map((row) => `- ${row.title}（ACCEPTED，${row.worker_bot_id}）`),
       ].join('\n');
-      const chunks = chunkText(summary, 3000, 110000);
+      const chunks = await this._deliveryPages(project, acceptedId, summary);
       const dedupeKey = `project:${project.project_id}:accepted`;
-      const outboxOps = chunks.map((text, index) => ({
+      const outboxOps = chunks.map(({ format, content }, index) => ({
         method: 'run',
         sql: `INSERT OR IGNORE INTO outbox (
           outbox_id, team_id, project_id, event_type, target_chat_id,
           target_thread_id, format, content_json, chunk_index, chunk_count,
           status, attempt_count, idempotency_key, dedupe_key, created_at, updated_at
-        ) VALUES (?, ?, ?, 'project.accepted', ?, ?, 'markdown', ?, ?, ?,
+        ) VALUES (?, ?, ?, 'project.accepted', ?, ?, ?, ?, ?, ?,
                   'pending', 0, ?, ?, ?, ?)`,
         params: [
           newId('ob'), workItem.team_id, project.project_id, project.chat_id,
-          project.thread_root_message_id, JSON.stringify({ text }), index,
+          project.thread_root_message_id, format, JSON.stringify(content), index,
           chunks.length, `${dedupeKey}:${index}`, dedupeKey, at, at,
         ],
       }));

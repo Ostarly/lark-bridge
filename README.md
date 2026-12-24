@@ -163,9 +163,13 @@ Claude owner 和访客都由同一个 stdio MCP server 提供工具：
 }
 ```
 
-团队由群内 `/collab create manager=<bot> workers=<a,b> reviewers=<c,d>` 预览，创建者本人 `/collab confirm <proposalId> <token>` 确认；Owner 唯一且不可变，Manager 单选，Worker/Reviewer 多选，可按群独立配置。派单使用 `/collab dispatch <需求>`（Manager 生成计划）或 `/collab plan <JSON>`（受校验计划）；`/collab status`、`pause`、`resume`、`cancel` 管理项目。
+团队由群内 `/collab create manager=<bot> workers=<a,b> reviewers=<c,d>` 预览，创建者本人 `/collab confirm <proposalId> <token>` 确认；Owner 唯一且不可变，Manager 单选，Worker/Reviewer 多选，可按群独立配置。也可以用 `/collab dispatch <需求>`（Manager 生成计划）或 `/collab plan <JSON>`（受校验计划）；`/collab status`、`pause`、`resume`、`cancel` 管理项目。
 
 - 各应用的 open_id 不通用。每个 profile 按自己视角填写 `botOpenIds`，建队/确认/调角色均按实时群名单核验，不按显示名匹配。`allowedUsers` 使用本应用的 open_id；只有明确配置 `userIdentities` 的本地 ID 才映射为共享身份，映射需与既有 Owner 一致。未配置时保留原身份。
+- 建队后，Owner 在群内向当前 Manager 发送文字即可发起协作，例如「请设计邀请活动，由甲助手负责输出方案，乙助手负责独立审查」。成员用本群实际显示名。中文意图按分句、角色、否定和话题提案做保守判断，不从引用推断授权。已建队群的普通文字会话不再通过 `ask_peer` 隐式派单。未建队或未启用不受影响。
+- `/collab mode` 查看本群偏好，`/collab mode 谨慎`（cautious）总是先确认协作，`智能`（smart，默认）明确分工直接派单、模糊请求先确认，`主动`（proactive）也可直接派发已明确要求执行的复杂任务。讨论、评估、否定执行不触发协作。需要逐单授权时用谨慎模式。
+- 确认卡 30 分钟内有效，只接受发起人在原卡片选择「启用团队协作」「仅由 Manager 处理」「暂不执行」。当前话题唯一待确认提案也可以回复「开始吧」。原消息被编辑、撤回或无法读取时不执行；可用「改成…」更新唯一提案。团队配置变化需重新确认。支持文字需求，不自动传递附件或其他会话上下文。
+- 确认后先登记唯一执行权，再规划并在建项事务中绑定提案。若在确认与建项之间进程中断，不自动重放；先核对 `/collab status` 再决定是否重发。正式项目由 Runner 接力，单轮冻结文本合计上限 200,000 字节，超限或校验失败不按截断结果通过。自然语言项目按已验收版本分页投递正文；命令派单保留原有汇总。
 - 从该群当前 Manager 发起 `/collab dispatch` 或 `/collab plan`，仅 Manager 投递结果。`/collab status` 列出异常分片。Owner 核对话题后用 `/collab reconcile <outboxId> confirmed <messageId>` 确认送达，或确认未送达后用 `/collab reconcile <outboxId> not_found` 重新排队。未知结果不会直接重发。
 - 隔离门禁：Claude 需要 `guestCwd`，DSH 需要 `guardUrl` 与 `dsh.installDir`；Worker 写入还要求 `allowWrites` 与 `isolatedWorkspaceRoot`。隔离不达标时 Job 失败，不调用模型。
 - 若交付内容要求精确匹配，在工作项设置 `exactOutput`（非空字符串）。系统核对完整冻结原文，包括空白；不匹配不得通过，不能用 JSON 内的某个字段替代。未设置时只走常规审查。
@@ -300,6 +304,20 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
   lark-cli auth login --scope "docs:permission.member:retrieve docs:permission.setting:read search:message"
   ```
   未授权时「共享文档免授权」和「搜索本人消息」会失败（本地文件读取授权不受影响）。
+
+### 限定业务授权（可选，默认关闭）
+
+在对应 profile 的状态目录中单独管理 `business-grants.json`（当前服务用户持有的普通文件，权限 600）。例：
+
+```json
+{"grants":[{"appId":"cli_example","chatId":"oc_group","senderId":"ou_member","projectKey":"meego_space_key","actions":["status","transition","naming"]}]}
+```
+
+仅匹配本应用视角的真人 open_id、已开启访客访问的原群、指定业务和指定 Meego 空间。没有通配符，不授予 Shell、私人消息搜索、通用 Meego API 或主人权限。变更文件后按请求重新核对，关群或撤权可阻止下一次操作；已发出的请求不能撤销。
+
+- `确认项目状态`：只读核对本群最近 24 小时内的 `daily-report` 提审未流转清单。依赖已登录的 `meegle` CLI，限定「社交业务线 / Features」及已核实的 iOS 多包 1.0、1.1 模板。
+- `流转确认`：在原话题生成草稿，列出匹配的工作项、当前状态、所需前置和目标。仅原发起人可在 15 分钟内点原卡确认或取消，不再请求主人审批。重启后旧卡无效。每步只确认预览中处于进行中的节点，回读不符、日报变化或权限失效立即停止；部分执行不自动回滚，结果不确定不重发。未匹配项、建下一版本和过审不在本授权内。
+- `帮我生成项目名称，主题是…`：独立无工具访客会话，仅生成候选，不读历史或写入项目。
 
 ## 附件与完成通知
 

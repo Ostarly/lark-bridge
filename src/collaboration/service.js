@@ -104,9 +104,9 @@ export async function createCollaborationService({
     db,
     log,
     pollIntervalMs: cfg.pollIntervalMs || 2000,
-    send: async ({ chatId, threadId, text }) => {
+    send: async ({ chatId, threadId, text, format, content }) => {
       const sendOpts = threadId ? { replyTo: threadId, replyInThread: true } : {};
-      const sent = await channel.send(chatId, { markdown: text }, sendOpts);
+      const sent = await channel.send(chatId, format === 'card' ? { card: content.card } : { markdown: text }, sendOpts);
       return {
         messageId:
           (typeof sent === 'string' ? sent : null) ||
@@ -177,7 +177,7 @@ export async function createCollaborationService({
     return team;
   }
 
-  async function dispatch({ chatId, actorUserId, requirement, threadRootMessageId = null }) {
+  async function dispatch({ chatId, actorUserId, requirement, threadRootMessageId = null, intake }) {
     const team = await requireManager(chatId, actorUserId);
     const result = await dispatchRequirement({
       workflow,
@@ -187,6 +187,7 @@ export async function createCollaborationService({
       requirement,
       threadRootMessageId,
       executeManager: execute,
+      intake,
     });
     void runner.wake().catch(() => {});
     return result;

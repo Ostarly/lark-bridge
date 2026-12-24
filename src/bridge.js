@@ -2,7 +2,10 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { log, errorMessage } from './log.js';
+import { createBusinessGrants } from './business-grants.js';
 import { appendNotice } from './notices.js';
+import { classifyIntent } from './collaboration/intent.js';
+import { createTaskIntake } from './collaboration/intake.js';
 import { fetchQuotedMessage } from './quoted.js';
 import { buildTaskPrompt } from './prompt.js';
 import { legacyDshRuntime } from './agent-runtime.js';
@@ -203,6 +206,7 @@ export function createBridge({
   linear,
   cron,
   pluginRegistry,
+  businessClient,
   collaboration,
 }) {
   const mediaRootDir = stateDir ? join(stateDir, 'media') : null;
@@ -222,6 +226,13 @@ export function createBridge({
     isClosed: () => closed,
     prepare: (ctx) => prepareAndEnqueue(ctx),
     run: (ctx, st) => runOne(ctx, st),
+  });
+  const business = createBusinessGrants({
+    stateDir, appId: config.appId, access, channel, client: businessClient, log, isClosed: () => closed,
+  });
+  const intake = collaboration && createTaskIntake({
+    service: collaboration, channel, log,
+    enqueueSolo: ctx => queues.schedulePreparation(ctx.scope, ctx),
   });
   const getScope = (scope) => queues.get(scope);
   async function reply(ctx, markdown) {
@@ -664,13 +675,18 @@ export function createBridge({
     }
 
     channel.on({
-      message: (msg) => {
-        void handleMessage(msg);
-      },
+      message: handleMessage,
       cardAction: async (evt) => {
         try {
           const value = evt?.action?.value;
           if (!value) return;
+          if (value.cmd === 'business_transition') return business.action(evt);
+          if (value.cmd === 'collab_task') {
+            if (!intake || closed || !ownerId || evt.operator?.openId !== ownerId) {
+              return { toast: { type: 'error', content: '请由发起人在原卡片上操作' } };
+            }
+            return await intake.action(evt);
+          }
           if (value.cmd === 'lark_dsh_stop') {
             const run = stopRuns.get(String(value.id || ''));
             if (!run) return { toast: { type: 'info', content: '任务已结束' } };
@@ -882,6 +898,11 @@ export function createBridge({
         ctx.directAttachmentRequest = text;
       }
 
+      if (await business.handle(ctx)) return;
+      if (ctx.namingOnly) {
+        queues.schedulePreparation(ctx.scope, ctx);
+        return;
+      }
       const quotedId =
         msg.replyToMessageId ||
         (msg.rootId && msg.rootId !== msg.messageId ? msg.rootId : undefined);
@@ -896,6 +917,24 @@ export function createBridge({
 
       if (text.startsWith('/') && (await handleCommand(ctx, text))) return;
 
+      const cfg = config.collaboration;
+      if (!intake && cfg?.enabled && msg.chatType === 'group' &&
+          [msg.chatId, '*', `${cfg.tenantId || 'default'}:${msg.chatId}`].some(id => cfg.allowedChats?.includes(id))) {
+        ctx.noRelay = true;
+        if (classifyIntent(text) !== 'ordinary') {
+          await reply(ctx, '协作服务暂不可用，未派单。请稍后重试。');
+          return;
+        }
+      }
+      if (intake && msg.chatType === 'group' && text && !text.startsWith('/')) {
+        try {
+          if (await intake.handle(ctx)) return;
+        } catch (err) {
+          log.warn('协作入口未完成', { code: err.code });
+          await reply(ctx, '未能处理协作请求。请核对本群 Manager、Owner 和团队状态，未切换到普通会话。');
+          return;
+        }
+      }
       if (!text && !(msg.resources?.length > 0)) {
         await reply(ctx, '在的～直接说你要做什么，或者发 `/help` 看命令。');
         return;
@@ -997,7 +1036,7 @@ export function createBridge({
       }
     }
 
-    if (ctx.isOwner && ctx.msg.chatType === 'group' && relaySecret && config.relay?.enabled !== false) {
+    if (!ctx.noRelay && ctx.isOwner && ctx.msg.chatType === 'group' && relaySecret && config.relay?.enabled !== false) {
       try {
         ctx.peers = await getRelay().listPeersForChat(ctx.chatId);
       } catch (err) {
@@ -1035,12 +1074,16 @@ export function createBridge({
     let runError = null;
     const saved = store.get(ctx.scope) ?? {};
     const cwd = saved.cwd || config.workspace;
-    const pluginContext = buildPluginRunContext(ctx);
+    if (ctx.namingOnly && !business.namingAllowed(ctx)) {
+      await reply(ctx, '命名授权已失效，未执行。');
+      return;
+    }
+    const pluginContext = ctx.namingOnly ? null : buildPluginRunContext(ctx);
     const taskGroup = pluginContext && pluginRegistry?.taskConfigured?.(ctx.chatId);
     const intent = taskGroup ? taskIntent(pluginContext.text, saved.taskOnly) : null;
-    ctx.taskOnly = Boolean(intent);
+    ctx.taskOnly = Boolean(intent || ctx.namingOnly);
     const resumeSession =
-      Boolean(saved.taskOnly) === ctx.taskOnly && (saved.agentType || 'dsh') === runtime.type
+      !ctx.namingOnly && Boolean(saved.taskOnly) === ctx.taskOnly && (saved.agentType || 'dsh') === runtime.type
         ? saved.sessionId : undefined;
     const agentCwd = ctx.guest && runtime.guestCwd ? runtime.guestCwd : cwd;
     const modelState = resolveModelState(store, {
@@ -1059,7 +1102,7 @@ export function createBridge({
       peer: Boolean(ctx.peer),
       pricing,
       stopId,
-      agentLabel: ctx.taskOnly ? '任务助手' : runtime.label,
+      agentLabel: ctx.namingOnly ? '项目命名' : ctx.taskOnly ? '任务助手' : runtime.label,
       taskOnly: ctx.taskOnly,
     });
     const active = { stopping: false, stop: null, state, updateCard: null, timeoutKind: null };
@@ -1207,8 +1250,10 @@ export function createBridge({
         runCtx.updateCard?.();
       },
     };
-    runCtx.relayAsk = (asks, timeoutSec) => getRelay().askPeers(runCtx, asks, timeoutSec);
-    runCtx.listPeers = () => getRelay().listPeersForChat(runCtx.chatId);
+    if (!ctx.noRelay) {
+      runCtx.relayAsk = (asks, timeoutSec) => getRelay().askPeers(runCtx, asks, timeoutSec);
+      runCtx.listPeers = () => getRelay().listPeersForChat(runCtx.chatId);
+    }
     if (ctx.linear) {
       try {
         ctx.linear.started?.();
@@ -1258,7 +1303,7 @@ export function createBridge({
           log,
           onStarted: (run) => activeRuns?.update(stopId, { pid: run.pid, cmdHint: run.cmdHint }),
           start: (onEvent) => {
-            if (ctx.taskOnly && (intent === 'summary' || !pluginTools.length)) {
+            if (!ctx.namingOnly && ctx.taskOnly && (intent === 'summary' || !pluginTools.length)) {
               return startSummary({ runCtx, pluginRegistry, onEvent });
             }
             return taskRunner.startTask({

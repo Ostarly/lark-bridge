@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export const DEFAULT_POLICY = Object.freeze({
   reviewMode: 'single',
+  intakeMode: 'smart',
   allowMemberRequests: false,
   maxConcurrentWorkers: 1,
   maxConcurrentReviews: 1,
@@ -63,6 +64,12 @@ export function normalizePolicy(input = {}, base = DEFAULT_POLICY) {
     if (!known.has(key)) throw new TeamError(`未知团队策略字段：${key}`, 'invalid_input');
   }
   const out = { ...base };
+  if (input.intakeMode !== undefined) {
+    if (!['smart', 'cautious', 'proactive'].includes(input.intakeMode)) {
+      throw new TeamError('协作模式只能为 smart、cautious 或 proactive', 'invalid_input');
+    }
+    out.intakeMode = input.intakeMode;
+  }
   if (input.reviewMode !== undefined) {
     if (!['single', 'all'].includes(input.reviewMode)) {
       throw new TeamError('reviewMode 只能为 single 或 all', 'invalid_input');
@@ -229,7 +236,7 @@ export class TeamService {
       managerBotId: team.manager_bot_id,
       workerBotIds: workers,
       reviewerBotIds: reviewers,
-      policy: JSON.parse(team.policy_json),
+      policy: { ...DEFAULT_POLICY, ...JSON.parse(team.policy_json) },
       configVersion: team.config_version,
       managementGeneration: team.management_generation,
       status: team.status,
@@ -461,7 +468,7 @@ export class TeamService {
 
   async cancelProposal({ proposalId, actor } = {}) {
     const pid = nonEmpty(proposalId, 'proposalId');
-    const proposal = await this.db.get('SELECT * FROM team_proposals WHERE proposal_id = ?', [pid]);
+    const proposal = await this.db.get("SELECT * FROM team_proposals WHERE proposal_id = ? AND token_hash <> 'task'", [pid]);
     if (!proposal) throw new TeamError('创建提案不存在', 'proposal_not_found');
     if (actor?.userType !== 'user' || this._assertUserActor(actor, proposal.tenant_id) !== proposal.owner_user_id) {
       throw new TeamError('只有原创建者可取消提案', 'proposal_owner_only');
@@ -476,7 +483,7 @@ export class TeamService {
 
   async confirmProposal({ proposalId, token, actor, joinedBotIds, chatId } = {}) {
     const pid = nonEmpty(proposalId, 'proposalId');
-    const proposal = await this.db.get('SELECT * FROM team_proposals WHERE proposal_id = ?', [pid]);
+    const proposal = await this.db.get("SELECT * FROM team_proposals WHERE proposal_id = ? AND token_hash <> 'task'", [pid]);
     if (!proposal) throw new TeamError('创建提案不存在', 'proposal_not_found');
     if (chatId !== undefined && proposal.chat_id !== chatId) throw new TeamError('提案不属于当前群', 'proposal_not_found');
     if (actor?.userType !== 'user' || this.userIdentity(actor.userId) !== proposal.owner_user_id) {
@@ -615,6 +622,17 @@ export class TeamService {
   }
 
   // ---- Owner 管理操作 ----
+
+  async setIntakeMode({ teamId, scope, actor, mode }) {
+    const team = await this._ownedTeam(teamId, scope, actor);
+    const current = JSON.parse(team.policy_json);
+    const policy = normalizePolicy({ intakeMode: mode }, current);
+    if (mode === (current.intakeMode || 'smart')) return;
+    const result = await this.db.run(`UPDATE teams SET policy_json=?, config_version=config_version+1,
+      updated_at=? WHERE team_id=? AND config_version=?`,
+    [JSON.stringify(policy), this.now(), teamId, team.config_version]);
+    if (!result.changes) throw new TeamError('团队配置已变化，请刷新重试', 'config_conflict');
+  }
 
   async replaceTeamConfig({
     teamId, scope, actor, managerBotId, workerBotIds = [], reviewerBotIds = [], policy,

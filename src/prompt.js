@@ -13,6 +13,13 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd, profile = 'default' } = {}
   });
   const chatId = ctx.chatId || String(ctx.scope || '').split(':')[0];
   const isGroupChat = ctx.msg?.chatType === 'group';
+  if (ctx.namingOnly) {
+    return [
+      '仅根据以下本条消息生成项目名称、包名、主标题或副标题候选。不要调用工具或执行其他操作。',
+      '只给候选文案，缺信息可请用户补充，不要声称查重、创建项目或更新了状态。',
+      ctx.msg.content,
+    ].join('\n');
+  }
   if (ctx.taskOnly) {
     return [
       `飞书本群任务请求。当前时间 ${now}（Asia/Shanghai）。`,

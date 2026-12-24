@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync,
 } from 'node:fs';
+import { isUtf8 } from 'node:buffer';
 import { basename, extname, join, relative, resolve } from 'node:path';
 import { CollabError } from './errors.js';
 
@@ -20,6 +21,19 @@ function sha256(data) {
 function isInside(parent, child) {
   const rel = relative(resolve(parent), resolve(child));
   return rel === '' || (!rel.startsWith('..') && !rel.startsWith('/') && !rel.startsWith('\\'));
+}
+
+// 在同一份字节上校验和解码，不能让截断内容或替代字符进入审查/交付。
+export function readFrozenText(artifacts, limit = 200_000) {
+  let remaining = limit;
+  return artifacts.map(({ location, checksum, kind, version }) => {
+    if (statSync(location).size > remaining) throw new CollabError('冻结成果超过全文审查上限', 'artifact_too_large');
+    const data = readFileSync(location);
+    remaining -= data.length;
+    if (remaining < 0 || !isUtf8(data) || data.includes(0)) throw new CollabError('需要可完整读取的文本成果', 'invalid_artifact');
+    if (`sha256:${sha256(data)}` !== checksum) throw new CollabError('冻结成果校验和变化', 'artifact_checksum_mismatch');
+    return { kind, version, text: data.toString('utf8') };
+  });
 }
 
 /** 冻结成果到受控目录：写入独立版本路径、计算校验和，后续审查只读该冻结版本。 */

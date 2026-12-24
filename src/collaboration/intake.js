@@ -1,0 +1,212 @@
+import { createHash } from 'node:crypto';
+import { assignments, classifyIntent, discussionOnly, proposalCard } from './intent.js';
+import { buildScope, buildSendOpts } from '../routing.js';
+
+const TTL = 30 * 60_000;
+const toast = (content, type = 'error') => ({ toast: { type, content } });
+const taskKey = (...parts) => `task_${createHash('sha256').update(JSON.stringify(parts)).digest('hex')}`;
+
+// 和建队提案共用持久化、过期时间与状态；task_ 命名空间不接受建队 token。
+export function createTaskIntake({ service, channel, enqueueSolo, log }) {
+  const { db, localBotId, teams, scopeForChat } = service;
+  async function membersFor(team) {
+    const ids = [...new Set([team.managerBotId, ...team.workerBotIds, ...team.reviewerBotIds])];
+    const rows = await db.all(`SELECT bot_id,display_name FROM bots WHERE bot_id IN (${ids.map(() => '?')})`, ids);
+    return ids.map(id => ({ id, name: rows.find(r => r.bot_id === id)?.display_name || id,
+      manager: id === team.managerBotId, worker: team.workerBotIds.includes(id), reviewer: team.reviewerBotIds.includes(id) }));
+  }
+
+  async function authorize(team, senderId) {
+    if (!team || team.status !== 'active' || team.managerBotId !== localBotId) throw new Error('请向本群当前 Manager 发起协作');
+    await teams.requireOwner({ teamId: team.teamId, scope: scopeForChat(team.chatId), actor: { userId: senderId, userType: 'user' } });
+  }
+
+  async function update(task, state) {
+    if (!task.cardId) return;
+    try { await channel.updateCard(task.cardId, proposalCard(task, state)); }
+    catch { log.warn('更新协作提案卡片失败'); }
+  }
+
+  async function report(task, state) {
+    if (task.cardId) {
+      try { await channel.updateCard(task.cardId, proposalCard(task, state)); return; }
+      catch { log.warn('协作状态改为话题回复'); }
+    }
+    await channel.send(task.chatId, { markdown: state }, { replyTo: task.messageId, replyInThread: true });
+  }
+
+  async function offer(task, direct = false) {
+    const now = Date.now();
+    const { changes } = await db.run(`INSERT OR IGNORE INTO team_proposals
+      (proposal_id,tenant_id,chat_id,owner_user_id,token_hash,payload_json,expires_at,created_at)
+      VALUES (?,?,?,?,'task',?,?,?)`, [task.id, task.tenantId, task.chatId, task.owner, JSON.stringify(task), now + TTL, now]);
+    if (!changes) return;
+    if (direct) {
+      if (await claim(task, 'team')) await execute(task, 'team');
+      else if (await cancel(task)) await report(task, '团队状态发生变化，未执行。请核对后重发。');
+      return;
+    }
+    try {
+      const sent = await channel.send(task.chatId, { card: proposalCard(task) }, { replyTo: task.messageId, replyInThread: true });
+      task.cardId = typeof sent === 'string' ? sent : sent?.messageId || sent?.message_id || sent?.data?.message_id;
+      if (!task.cardId) throw new Error('未取得确认卡 ID');
+      await db.run(`UPDATE team_proposals SET payload_json=? WHERE proposal_id=? AND status='pending'`, [JSON.stringify(task), task.id]);
+    } catch (err) {
+      await cancel(task);
+      throw err;
+    }
+  }
+
+  async function cancel(task) {
+    const result = await db.run(`UPDATE team_proposals SET status='cancelled' WHERE proposal_id=? AND status='pending'`, [task.id]);
+    return result.changes === 1;
+  }
+
+  // 先用单条条件更新竞争唯一执行权，再调用模型；不把飞书请求或模型等待放进 SQLite 事务。
+  async function claim(task, choice) {
+    const now = Date.now();
+    const result = await db.run(`UPDATE team_proposals SET status=?, confirmed_at=?,
+      payload_json=json_set(payload_json,'$.choice',?) WHERE proposal_id=? AND status='pending' AND expires_at>?
+      AND EXISTS (SELECT 1 FROM teams WHERE team_id=? AND status='active' AND manager_bot_id=? AND config_version=?)`,
+    ['confirmed', now, choice, task.id, now, task.teamId, localBotId, task.version]);
+    return result.changes === 1;
+  }
+
+  async function checkOriginal(task) {
+    for (const { messageId, text } of task.sources) {
+      const msg = await channel.fetchMessage(messageId);
+      if (msg?.messageId !== messageId || msg.senderId !== task.senderId || (msg.chatId && msg.chatId !== task.chatId)) return false;
+      let content = msg.content.trim();
+      for (const mention of msg.mentions || []) {
+        if (mention.isBot && mention.name) content = content.replace(`@${mention.name}`, ' ');
+      }
+      const normalized = content.replace(/[ \t]+/g, ' ').trim();
+      const original = text.replace(/[ \t]+/g, ' ').trim();
+      // 部分 SDK 的消息回查仅有 mention.name，无法标出 isBot；仅容许原始入站的本 Bot 前缀。
+      if (normalized !== original && !(task.botMention && normalized === `@${task.botMention} ${original}`)) return false;
+    }
+    return true;
+  }
+
+  async function execute(task, choice) {
+    let state;
+    try {
+      if (choice === 'cancel') return await update(task, '已关闭，未执行。');
+      if (task.cardId && !await checkOriginal(task)) {
+        return await report(task, '原需求已变更或无法核实，未执行。请重新发送完整需求。');
+      }
+      const team = await service.getTeamForChat(task.chatId);
+      await authorize(team, task.senderId);
+      if (team.configVersion !== task.version) return await refresh(task, team);
+      if (choice === 'solo') {
+        const msg = { chatType: 'group', senderType: 'user', senderId: task.senderId, chatId: task.chatId,
+          messageId: task.messageId, rootId: task.rootId, threadId: task.threadId, content: task.requirement };
+        enqueueSolo({ msg, scope: buildScope(msg, { isOwner: true }), chatId: msg.chatId, senderId: msg.senderId,
+          text: msg.content, sendOpts: buildSendOpts(msg), isOwner: true, guest: false, noRelay: true });
+        state = '仅由 Manager 处理，已加入单人队列。';
+      } else {
+        const { project } = await service.dispatch({ chatId: task.chatId, actorUserId: task.senderId,
+          requirement: task.requirement, threadRootMessageId: task.messageId, intake: task });
+        state = `已派单：${project.projectId}（${project.status}）`;
+      }
+    } catch (err) {
+      log.warn('处理协作选择失败', { code: err.code });
+      state = '未能完成协作请求，未转交其他会话。请先用 /collab status 核对状态。';
+    }
+    await report(task, state);
+  }
+
+  async function refresh(task, team) {
+    await update(task, '团队配置已变化，旧分工失效。');
+    await offer({ ...task, id: taskKey(task.id, team.configVersion), version: team.configVersion,
+      members: await membersFor(team), assigned: null, cardId: null });
+  }
+
+  async function decide(row, senderId, choice, cardId) {
+    if (!row || row.status !== 'pending' || row.expires_at <= Date.now()) return toast('提案已处理或过期');
+    const task = JSON.parse(row.payload_json);
+    if (!task.cardId || task.cardId !== cardId || task.senderId !== senderId || !['team', 'solo', 'cancel'].includes(choice)) {
+      return toast('请由发起人在原卡片上操作');
+    }
+    const team = await service.getTeamForChat(task.chatId);
+    await authorize(team, senderId);
+    if (team.teamId !== task.teamId) return toast('原团队已失效');
+    const failed = () => log.warn('协作提案状态通知失败');
+    if (team.configVersion !== task.version && choice !== 'cancel') {
+      if (await cancel(task)) void refresh(task, team).catch(failed);
+      return toast('团队已变化，请重新确认分工');
+    }
+    const won = choice === 'cancel' ? await cancel(task) : await claim(task, choice);
+    if (!won) return toast('提案已处理或失效');
+    void execute(task, choice).catch(failed);
+    return toast(choice === 'cancel' ? '已关闭' : '已收到选择，正在核对需求', 'success');
+  }
+
+  async function action(evt) {
+    const { id, choice } = evt.action.value;
+    if (typeof id !== 'string' || !id.startsWith('task_') || !evt.messageId) return toast('无效的协作提案');
+    const row = await db.get(`SELECT * FROM team_proposals WHERE proposal_id=? AND tenant_id=? AND chat_id=? AND token_hash='task'`,
+      [id, scopeForChat(evt.chatId).tenantId, evt.chatId]);
+    return decide(row, evt.operator?.openId, choice, evt.messageId);
+  }
+
+  async function handle(ctx) {
+    const { msg, text, senderId, chatId } = ctx;
+    const team = await service.getTeamForChat(chatId);
+    if (!team) return false;
+    // 已建队的自然语言只允许正式协作，不能由普通模型自行降级到旧 Relay。
+    ctx.noRelay = true;
+    if (!ctx.isOwner || msg.senderType !== 'user' || !msg.messageId) return false;
+    const members = await membersFor(team);
+    const mode = team.policy.intakeMode || 'smart';
+    let intent = classifyIntent(text, mode, members);
+    const revise = /^(?:请|帮我|把需求|需求)?(?:改成|改为|修改|变更|补充|调整为|再加|加上|新增|去掉|换成)/.test(text);
+    const stopPending = /先别执行|不要执行|暂不执行|取消协作|不要协作|不用协作|你自己处理/.test(text);
+    if (intent === 'ordinary' && !revise && !stopPending) return false;
+    if (intent === 'ordinary' && team.managerBotId !== localBotId) return false;
+    await authorize(team, senderId);
+    const root = msg.rootId || msg.threadId || msg.messageId;
+    const id = taskKey(team.teamId, msg.messageId);
+    if (await db.get('SELECT 1 FROM team_proposals WHERE proposal_id=?', [id])) return true;
+    // 确认消息也要去重。哪怕本次没有唯一候选，之后的重投也不能确认另一条需求。
+    if (intent === 'confirm' || intent === 'cancel') {
+      const now = Date.now();
+      const receipt = await db.run(`INSERT OR IGNORE INTO team_proposals
+        (proposal_id,tenant_id,chat_id,owner_user_id,token_hash,payload_json,status,expires_at,created_at)
+        VALUES (?,?,?,?,'task','{}','cancelled',?,?)`, [id, team.tenantId, chatId, team.ownerUserId, now, now]);
+      if (!receipt.changes) return true;
+    }
+    const pending = await db.all(`SELECT * FROM team_proposals WHERE tenant_id=? AND chat_id=? AND status='pending'
+      AND token_hash='task' AND expires_at>? AND json_extract(payload_json,'$.root')=? AND json_extract(payload_json,'$.senderId')=?`,
+    [team.tenantId, chatId, Date.now(), root, senderId]);
+    const say = markdown => channel.send(chatId, { markdown }, ctx.sendOpts);
+    if (intent === 'confirm' || intent === 'cancel') {
+      if (pending.length !== 1) {
+        await say(pending.length ? '有多条提案，请在对应卡片操作。' : '本话题没有待确认的协作提案。');
+      } else {
+        const result = await decide(pending[0], senderId, intent === 'confirm' ? 'team' : 'cancel', JSON.parse(pending[0].payload_json).cardId);
+        if (result.toast.type === 'error') await say(result.toast.content);
+      }
+      return true;
+    }
+    const sources = [{ messageId: msg.messageId, text }];
+    if ((revise || stopPending) && pending.length) {
+      if (pending.length !== 1) { await say('存在多个提案，请关闭旧提案后重发完整需求。'); return true; }
+      const old = JSON.parse(pending[0].payload_json);
+      if (!await cancel(old)) { await say('原提案状态已改变，请核对后重发。'); return true; }
+      await update(old, '需求已更新，此卡片已失效。');
+      if (discussionOnly(text)) return false;
+      sources.unshift(...old.sources);
+      intent = 'suggest';
+    } else if (intent === 'ordinary') return false;
+    if (msg.resources?.length) { await say('团队派单当前只支持文字，请把附件中的必要内容补充为文字。未启动任务。'); return true; }
+    if (!team.workerBotIds.some(w => team.reviewerBotIds.some(r => w !== r))) throw new Error('需要独立审查人');
+    const assigned = assignments(text, members);
+    const botMention = msg.mentions?.find(m => m.isBot)?.name;
+    await offer({ id, root, sources, assigned, botMention, messageId: msg.messageId, rootId: msg.rootId, threadId: msg.threadId,
+      senderId, chatId, owner: team.ownerUserId, teamId: team.teamId, tenantId: team.tenantId,
+      version: team.configVersion, members, requirement: sources.map(s => s.text).join('\n需求更新：') }, intent === 'dispatch');
+    return true;
+  }
+  return { action, handle };
+}
