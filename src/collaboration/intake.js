@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { assignments, classifyIntent, discussionOnly, proposalCard } from './intent.js';
+import { assessIntent, assignments, classifyIntent, discussionOnly, proposalCard } from './intent.js';
 import { buildScope, buildSendOpts } from '../routing.js';
 
 const TTL = 30 * 60_000;
@@ -35,22 +35,36 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
     await channel.send(task.chatId, { markdown: state }, { replyTo: task.messageId, replyInThread: true });
   }
 
-  async function offer(task, direct = false) {
+  async function offer(task, intent = 'refresh') {
     const now = Date.now();
+    // 判定前占位，重复投递不重复推理，判定期间允许在本话题取消。
     const { changes } = await db.run(`INSERT OR IGNORE INTO team_proposals
       (proposal_id,tenant_id,chat_id,owner_user_id,token_hash,payload_json,expires_at,created_at)
       VALUES (?,?,?,?,'task',?,?,?)`, [task.id, task.tenantId, task.chatId, task.owner, JSON.stringify(task), now + TTL, now]);
-    if (!changes) return;
-    if (direct) {
+    if (!changes) return true;
+    if (intent === 'assess' || intent === 'suggest') {
+      const result = await assessIntent(service, task.requirement, task.id, log);
+      if (intent === 'assess' && result.intent === 'ordinary' && task.sources.length === 1) {
+        const released = await db.run(`UPDATE team_proposals SET status='cancelled',payload_json='{}'
+          WHERE proposal_id=? AND status='pending'`, [task.id]);
+        return !released.changes;
+      }
+      if (!result.uncertain) task.question = result.question;
+      task.uncertain = result.uncertain;
+      if (!await db.get(`SELECT 1 FROM team_proposals WHERE proposal_id=? AND status='pending'`, [task.id])) return true;
+    }
+    if (intent === 'dispatch') {
       if (await claim(task, 'team')) await execute(task, 'team');
       else if (await cancel(task)) await report(task, '团队状态发生变化，未执行。请核对后重发。');
-      return;
+      return true;
     }
     try {
       const sent = await channel.send(task.chatId, { card: proposalCard(task) }, { replyTo: task.messageId, replyInThread: true });
       task.cardId = typeof sent === 'string' ? sent : sent?.messageId || sent?.message_id || sent?.data?.message_id;
       if (!task.cardId) throw new Error('未取得确认卡 ID');
-      await db.run(`UPDATE team_proposals SET payload_json=? WHERE proposal_id=? AND status='pending'`, [JSON.stringify(task), task.id]);
+      const saved = await db.run(`UPDATE team_proposals SET payload_json=? WHERE proposal_id=? AND status='pending'`, [JSON.stringify(task), task.id]);
+      if (!saved.changes) await update(task, '此提案已失效，未执行。');
+      return true;
     } catch (err) {
       await cancel(task);
       throw err;
@@ -67,13 +81,14 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
     const now = Date.now();
     const result = await db.run(`UPDATE team_proposals SET status=?, confirmed_at=?,
       payload_json=json_set(payload_json,'$.choice',?) WHERE proposal_id=? AND status='pending' AND expires_at>?
+      AND json_extract(payload_json,'$.waiting') IS NULL
       AND EXISTS (SELECT 1 FROM teams WHERE team_id=? AND status='active' AND manager_bot_id=? AND config_version=?)`,
     ['confirmed', now, choice, task.id, now, task.teamId, localBotId, task.version]);
     return result.changes === 1;
   }
 
   async function checkOriginal(task) {
-    for (const { messageId, text } of task.sources) {
+    for (const { messageId, text, botMention = task.botMention } of task.sources) {
       const msg = await channel.fetchMessage(messageId);
       if (msg?.messageId !== messageId || msg.senderId !== task.senderId || (msg.chatId && msg.chatId !== task.chatId)) return false;
       let content = msg.content.trim();
@@ -83,7 +98,7 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
       const normalized = content.replace(/[ \t]+/g, ' ').trim();
       const original = text.replace(/[ \t]+/g, ' ').trim();
       // 部分 SDK 的消息回查仅有 mention.name，无法标出 isBot；仅容许原始入站的本 Bot 前缀。
-      if (normalized !== original && !(task.botMention && normalized === `@${task.botMention} ${original}`)) return false;
+      if (normalized !== original && !(botMention && normalized === `@${botMention} ${original}`)) return false;
     }
     return true;
   }
@@ -132,9 +147,19 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
     await authorize(team, senderId);
     if (team.teamId !== task.teamId) return toast('原团队已失效');
     const failed = () => log.warn('协作提案状态通知失败');
+    if (task.waiting && choice !== 'cancel') return toast('请在本话题回复「补充：…」，等新卡再确认。');
     if (team.configVersion !== task.version && choice !== 'cancel') {
       if (await cancel(task)) void refresh(task, team).catch(failed);
       return toast('团队已变化，请重新确认分工');
+    }
+    if (task.question && choice === 'team') {
+      // 保持 pending 供原话题补充，但旧按钮和文字确认都不能再取得执行权。
+      const waiting = await db.run(`UPDATE team_proposals SET payload_json=json_set(payload_json,'$.waiting',1)
+        WHERE proposal_id=? AND status='pending' AND expires_at>? AND json_extract(payload_json,'$.waiting') IS NULL`,
+      [task.id, Date.now()]);
+      if (!waiting.changes) return toast('提案已处理或失效');
+      void report(task, '尚未派单。请在本话题回复「补充：…」，收到新卡后再确认。').catch(failed);
+      return toast('请先补充需求，尚未派单', 'success');
     }
     const won = choice === 'cancel' ? await cancel(task) : await claim(task, choice);
     if (!won) return toast('提案已处理或失效');
@@ -162,8 +187,10 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
     let intent = classifyIntent(text, mode, members);
     const revise = /^(?:请|帮我|把需求|需求)?(?:改成|改为|修改|变更|补充|调整为|再加|加上|新增|去掉|换成)/.test(text);
     const stopPending = /先别执行|不要执行|暂不执行|取消协作|不要协作|不用协作|你自己处理/.test(text);
+    const semantic = intent === 'assess';
     if (intent === 'ordinary' && !revise && !stopPending) return false;
-    if (intent === 'ordinary' && team.managerBotId !== localBotId) return false;
+    if ((semantic || intent === 'ordinary') && team.managerBotId !== localBotId) return false;
+    if (semantic && (team.status !== 'active' || msg.resources?.length)) return false;
     await authorize(team, senderId);
     const root = msg.rootId || msg.threadId || msg.messageId;
     const id = taskKey(team.teamId, msg.messageId);
@@ -184,29 +211,38 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
       if (pending.length !== 1) {
         await say(pending.length ? '有多条提案，请在对应卡片操作。' : '本话题没有待确认的协作提案。');
       } else {
-        const result = await decide(pending[0], senderId, intent === 'confirm' ? 'team' : 'cancel', JSON.parse(pending[0].payload_json).cardId);
+        const task = JSON.parse(pending[0].payload_json);
+        if (!task.cardId) {
+          const cancelled = intent === 'cancel' && await cancel(task);
+          await say(cancelled ? '已关闭，未执行。' : '提案尚未就绪，请等待确认卡。');
+          return true;
+        }
+        const result = await decide(pending[0], senderId, intent === 'confirm' ? 'team' : 'cancel', task.cardId);
         if (result.toast.type === 'error') await say(result.toast.content);
       }
       return true;
     }
-    const sources = [{ messageId: msg.messageId, text }];
-    if ((revise || stopPending) && pending.length) {
+    const botMention = msg.mentions?.find(m => m.isBot)?.name;
+    const sources = [{ messageId: msg.messageId, text, botMention }];
+    let question;
+    const answering = pending.length === 1 && JSON.parse(pending[0].payload_json).waiting;
+    if ((revise || stopPending || answering) && pending.length) {
       if (pending.length !== 1) { await say('存在多个提案，请关闭旧提案后重发完整需求。'); return true; }
       const old = JSON.parse(pending[0].payload_json);
       if (!await cancel(old)) { await say('原提案状态已改变，请核对后重发。'); return true; }
       await update(old, '需求已更新，此卡片已失效。');
       if (discussionOnly(text)) return false;
       sources.unshift(...old.sources);
+      question = old.question;
       intent = 'suggest';
     } else if (intent === 'ordinary') return false;
     if (msg.resources?.length) { await say('团队派单当前只支持文字，请把附件中的必要内容补充为文字。未启动任务。'); return true; }
     if (!team.workerBotIds.some(w => team.reviewerBotIds.some(r => w !== r))) throw new Error('需要独立审查人');
-    const assigned = assignments(text, members);
-    const botMention = msg.mentions?.find(m => m.isBot)?.name;
-    await offer({ id, root, sources, assigned, botMention, messageId: msg.messageId, rootId: msg.rootId, threadId: msg.threadId,
+    const requirement = sources.map(s => s.text).join('\n需求更新：');
+    const assigned = assignments(requirement, members);
+    return offer({ id, root, sources, assigned, question, messageId: msg.messageId, rootId: msg.rootId, threadId: msg.threadId,
       senderId, chatId, owner: team.ownerUserId, teamId: team.teamId, tenantId: team.tenantId,
-      version: team.configVersion, members, requirement: sources.map(s => s.text).join('\n需求更新：') }, intent === 'dispatch');
-    return true;
+      version: team.configVersion, members, requirement }, intent);
   }
   return { action, handle };
 }

@@ -18,7 +18,8 @@ export function createRuntimeExecutor({
 
   async function execute(ctx) {
     const token = randomBytes(16).toString('hex');
-    const saved = sessions.get(ctx.sessionKey) || {};
+    const taskOnly = ctx.role === 'intent';
+    const saved = taskOnly ? {} : sessions.get(ctx.sessionKey) || {};
     const cwd = ctx.workdir || runtime.guestCwd || config.workspace;
     const state = createRunState({
       cwd,
@@ -36,7 +37,7 @@ export function createRuntimeExecutor({
       }
     }
     const runCtx = {
-      taskOnly: false,
+      taskOnly,
       token,
       stopId: ctx.sessionKey,
       role: 'guest',
@@ -74,7 +75,7 @@ export function createRuntimeExecutor({
       approvals?.registerRun?.(token, runCtx);
       const invocation = buildInvocation({
         runtime,
-        ctx: { taskOnly: false },
+        ctx: { taskOnly },
         cwd,
         agentCwd: cwd,
         sessionId: saved.sessionId,
@@ -89,15 +90,12 @@ export function createRuntimeExecutor({
         task: ctx.prompt,
         onEvent: (event) => {
           if (!event || typeof event !== 'object') return;
-          if (event.type === 'session' && event.sessionId) {
+          if (!taskOnly && event.sessionId && ['session', 'final', 'error'].includes(event.type)) {
             sessions.patch(ctx.sessionKey, { sessionId: event.sessionId, cwd, agentType: runtime.type });
-            return;
           }
+          if (event.type === 'session') return;
           if (event.type === 'final' || event.type === 'error') {
             if (finalEvent?.type !== 'error') finalEvent = event;
-            if (event.sessionId) {
-              sessions.patch(ctx.sessionKey, { sessionId: event.sessionId, cwd, agentType: runtime.type });
-            }
             return;
           }
           applyDshEvent(state, event);
