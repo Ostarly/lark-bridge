@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { assessIntent, assignments, classifyIntent, discussionOnly, proposalCard } from './intent.js';
 import { buildScope, buildSendOpts } from '../routing.js';
+import { PLANNING_LEASE_MS, progressCard } from './progress.js';
 
 const TTL = 30 * 60_000;
 const toast = (content, type = 'error') => ({ toast: { type, content } });
@@ -28,6 +29,14 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
   }
 
   async function report(task, state) {
+    if (task.live) {
+      // 已取消或已经建项时，迟到的规划结果不能覆盖实际状态。
+      const result = await db.run(`UPDATE team_proposals SET payload_json=json_set(json_remove(payload_json,'$.live.planningUntil'),'$.live.notice',?)
+        WHERE proposal_id=? AND status='confirmed' AND json_extract(payload_json,'$.projectId') IS NULL
+        AND json_extract(payload_json,'$.live.planningUntil')>?`, [state, task.id, Date.now()]);
+      await service.progress.refresh(task.id);
+      return Boolean(result.changes);
+    }
     if (task.cardId) {
       try { await channel.updateCard(task.cardId, proposalCard(task, state)); return; }
       catch { log.warn('协作状态改为话题回复'); }
@@ -77,13 +86,17 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
   }
 
   // 先用单条条件更新竞争唯一执行权，再调用模型；不把飞书请求或模型等待放进 SQLite 事务。
-  async function claim(task, choice) {
+  async function claim(task, choice, callback = false) {
     const now = Date.now();
+    if (task.cardId && choice === 'team') {
+      task.live = { bot: localBotId, rev: 0, planningUntil: now + PLANNING_LEASE_MS };
+      if (callback) task.live.recheckAt = now + 4000;
+    }
     const result = await db.run(`UPDATE team_proposals SET status=?, confirmed_at=?,
-      payload_json=json_set(payload_json,'$.choice',?) WHERE proposal_id=? AND status='pending' AND expires_at>?
+      payload_json=json_patch(payload_json,?) WHERE proposal_id=? AND status='pending' AND expires_at>?
       AND json_extract(payload_json,'$.waiting') IS NULL
       AND EXISTS (SELECT 1 FROM teams WHERE team_id=? AND status='active' AND manager_bot_id=? AND config_version=?)`,
-    ['confirmed', now, choice, task.id, now, task.teamId, localBotId, task.version]);
+    ['confirmed', now, JSON.stringify({ choice, live: task.live }), task.id, now, task.teamId, localBotId, task.version]);
     return result.changes === 1;
   }
 
@@ -122,6 +135,7 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
       } else {
         const { project } = await service.dispatch({ chatId: task.chatId, actorUserId: task.senderId,
           requirement: task.requirement, threadRootMessageId: task.messageId, intake: task });
+        if (task.live) return service.progress.refresh(task.id);
         state = `已派单：${project.projectId}（${project.status}）`;
       }
     } catch (err) {
@@ -132,12 +146,12 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
   }
 
   async function refresh(task, team) {
-    await update(task, '团队配置已变化，旧分工失效。');
-    await offer({ ...task, id: taskKey(task.id, team.configVersion), version: team.configVersion,
+    if (await report(task, '团队配置已变化，旧分工失效。') === false) return;
+    await offer({ ...task, live: undefined, id: taskKey(task.id, team.configVersion), version: team.configVersion,
       members: await membersFor(team), assigned: null, cardId: null });
   }
 
-  async function decide(row, senderId, choice, cardId) {
+  async function decide(row, senderId, choice, cardId, callback = false) {
     if (!row || row.status !== 'pending' || row.expires_at <= Date.now()) return toast('提案已处理或过期');
     const task = JSON.parse(row.payload_json);
     if (!task.cardId || task.cardId !== cardId || task.senderId !== senderId || !['team', 'solo', 'cancel'].includes(choice)) {
@@ -161,10 +175,56 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
       void report(task, '尚未派单。请在本话题回复「补充：…」，收到新卡后再确认。').catch(failed);
       return toast('请先补充需求，尚未派单', 'success');
     }
-    const won = choice === 'cancel' ? await cancel(task) : await claim(task, choice);
+    const won = choice === 'cancel' ? await cancel(task) : await claim(task, choice, callback);
     if (!won) return toast('提案已处理或失效');
-    void execute(task, choice).catch(failed);
-    return toast(choice === 'cancel' ? '已关闭' : '已收到选择，正在核对需求', 'success');
+    if (task.live) service.progress.trackPlanning(task.id);
+    void execute(task, choice).catch(failed).finally(() => {
+      if (task.live) service.progress.endPlanning(task.id);
+    });
+    const response = toast(choice === 'cancel' ? '已关闭' : '已收到选择，正在核对需求', 'success');
+    if (task.live) response.card = { type: 'raw', data: progressCard(task) };
+    return response;
+  }
+
+  async function control(row, evt) {
+    const { choice, version, rev } = evt.action.value;
+    const senderId = evt.operator?.openId;
+    const task = JSON.parse(row?.payload_json || '{}');
+    const { live, projectId } = task;
+    const stale = () => toast('卡片状态已变化，请使用最新按钮');
+    if (row?.status !== 'confirmed' || task.choice !== 'team' || !live || live.bot !== localBotId || live.notice ||
+        task.senderId !== senderId || task.cardId !== evt.messageId || task.chatId !== evt.chatId ||
+        live.rev !== rev || !Number.isSafeInteger(version)) return stale();
+    const team = await service.getTeamForChat(task.chatId);
+    await authorize(team, senderId);
+    if (team.teamId !== task.teamId || team.ownerUserId !== row.owner_user_id) return stale();
+    const project = projectId && await service.workflow.getProjectView(projectId, scopeForChat(task.chatId));
+    if ((project?.statusVersion ?? 0) !== version || (project && project.teamId !== team.teamId)) return stale();
+    const confirming = live.confirm === version;
+    const allowed = confirming ? ['back', 'cancel'] : project ? ['details'] : [];
+    if (!confirming && (!project || ['RUNNING','REVIEWING','PAUSED','BLOCKED'].includes(project.status))) allowed.push('ask');
+    if (!confirming && ['RUNNING','REVIEWING'].includes(project?.status)) allowed.push('pause');
+    if (!confirming && project?.status === 'PAUSED') allowed.push('resume');
+    if (!allowed.includes(choice)) return stale();
+    const cancelPlan = !project && choice === 'cancel';
+    const patch = { rev: rev + 1, done: 0, confirm: choice === 'ask' ? version : null };
+    if (choice === 'details') patch.details = !live.details;
+    if (cancelPlan) Object.assign(patch, { planningUntil: null, cancelled: true, notice: '已取消规划，不会创建项目。' });
+    // 与建项争用同一条提案；未建项的取消一旦生效，建项事务必须回滚。
+    const won = await db.run(`UPDATE team_proposals SET status=?,payload_json=json_patch(payload_json,?)
+      WHERE proposal_id=? AND status='confirmed' AND json_extract(payload_json,'$.live.rev')=?
+      AND json_extract(payload_json,'$.live.notice') IS NULL AND json_extract(payload_json,'$.projectId') IS ?`,
+    [cancelPlan ? 'cancelled' : 'confirmed', JSON.stringify({ live: patch }), task.id, rev, projectId ?? null]);
+    if (!won.changes) return stale();
+    if (cancelPlan) service.progress.endPlanning(task.id);
+    try {
+      if (project && ['pause', 'resume', 'cancel'].includes(choice)) {
+        await service.manageProject({ chatId: task.chatId, actorUserId: senderId, projectId, action: choice, expectedVersion: version });
+      }
+      return toast(choice === 'ask' ? '请再次确认取消' : '已处理', 'success');
+    } finally {
+      void service.progress.refresh(task.id);
+    }
   }
 
   async function action(evt) {
@@ -172,7 +232,8 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
     if (typeof id !== 'string' || !id.startsWith('task_') || !evt.messageId) return toast('无效的协作提案');
     const row = await db.get(`SELECT * FROM team_proposals WHERE proposal_id=? AND tenant_id=? AND chat_id=? AND token_hash='task'`,
       [id, scopeForChat(evt.chatId).tenantId, evt.chatId]);
-    return decide(row, evt.operator?.openId, choice, evt.messageId);
+    if (evt.action.value.cmd === 'collab_progress') return control(row, evt);
+    return decide(row, evt.operator?.openId, choice, evt.messageId, true);
   }
 
   async function handle(ctx) {
@@ -219,6 +280,7 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
         }
         const result = await decide(pending[0], senderId, intent === 'confirm' ? 'team' : 'cancel', task.cardId);
         if (result.toast.type === 'error') await say(result.toast.content);
+        else if (result.card) void service.progress.refresh(task.id);
       }
       return true;
     }

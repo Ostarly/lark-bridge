@@ -280,14 +280,16 @@ export class WorkflowService {
     if (intake) {
       ops.unshift({
         method: 'assertChange',
-        sql: `UPDATE team_proposals SET payload_json=json_set(payload_json,'$.projectId',?)
+        sql: `UPDATE team_proposals SET payload_json=json_set(json_remove(payload_json,'$.live.planningUntil'),'$.projectId',?)
           WHERE proposal_id=? AND tenant_id=? AND chat_id=? AND owner_user_id=? AND status='confirmed'
           AND token_hash='task' AND json_extract(payload_json,'$.teamId')=?
           AND json_extract(payload_json,'$.projectId') IS NULL AND json_extract(payload_json,'$.choice')='team'
+          AND json_extract(payload_json,'$.live.notice') IS NULL
+          AND (json_extract(payload_json,'$.live') IS NULL OR json_extract(payload_json,'$.live.planningUntil')>?)
           AND json_extract(payload_json,'$.requirement')=?
           AND EXISTS (SELECT 1 FROM teams WHERE team_id=? AND status='active' AND config_version=?)`,
         params: [projectId, intake.id, team.tenantId, team.chatId, team.ownerUserId, teamId,
-          cleanRequirement, teamId, intake.version],
+          at, cleanRequirement, teamId, intake.version],
         message: '提案已派单或团队发生变化',
       });
     }
@@ -1535,7 +1537,7 @@ export class WorkflowService {
     return this.getWorkItemView(workItem.work_item_id);
   }
 
-  async pauseProject({ teamId, scope, actor, projectId, reason = 'paused' } = {}) {
+  async pauseProject({ teamId, scope, actor, expectedVersion, projectId, reason = 'paused' } = {}) {
     const team = await this.teams.requireOwner({ teamId, scope, actor });
     const project = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
     if (!project || project.team_id !== team.teamId) {
@@ -1543,6 +1545,9 @@ export class WorkflowService {
     }
     if (PROJECT_TERMINAL.has(project.status) || project.status === 'PAUSED') {
       throw new CollabError('项目当前状态不能暂停', 'invalid_state');
+    }
+    if (expectedVersion != null && project.status_version !== expectedVersion) {
+      throw new CollabError('卡片状态已变化', 'stale_state');
     }
     const at = this.now();
     try {
@@ -1569,7 +1574,7 @@ export class WorkflowService {
     return this.getProjectView(project.project_id, scope);
   }
 
-  async resumeProject({ teamId, scope, actor, projectId } = {}) {
+  async resumeProject({ teamId, scope, actor, expectedVersion, projectId } = {}) {
     const team = await this.teams.requireOwner({ teamId, scope, actor });
     const project = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
     if (!project || project.team_id !== team.teamId) {
@@ -1587,6 +1592,9 @@ export class WorkflowService {
       [project.project_id],
     );
     const nextStatus = waitingReview || reviewing ? 'REVIEWING' : 'RUNNING';
+    if (expectedVersion != null && project.status_version !== expectedVersion) {
+      throw new CollabError('卡片状态已变化', 'stale_state');
+    }
     const at = this.now();
     try {
       await this.db.transaction([
@@ -1735,7 +1743,7 @@ export class WorkflowService {
     return this.getJob(id);
   }
 
-  async cancelProject({ teamId, scope, actor, projectId, reason = 'cancelled' } = {}) {
+  async cancelProject({ teamId, scope, actor, expectedVersion, projectId, reason = 'cancelled' } = {}) {
     const team = await this.teams.requireOwner({ teamId, scope, actor });
     const project = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
     if (!project || project.team_id !== team.teamId) {
@@ -1743,6 +1751,9 @@ export class WorkflowService {
     }
     if (PROJECT_TERMINAL.has(project.status)) {
       throw new CollabError('项目已终态', 'invalid_state');
+    }
+    if (expectedVersion != null && project.status_version !== expectedVersion) {
+      throw new CollabError('卡片状态已变化', 'stale_state');
     }
     const at = this.now();
     try {

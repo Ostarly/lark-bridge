@@ -306,6 +306,14 @@ export async function startGuardServer({
         return;
       }
 
+      // 协作能力只由本地已登记的运行上下文分配，不能回落到普通访客工具或个人审批。
+      if (run.chatType === 'collab') {
+        const result = pathname === '/plugin/tool' && run.delegated
+          ? await run.delegated.invoke(body.tool, body.args || {})
+          : { ok: false, decision: 'deny', error: '当前协作未授权该操作' };
+        sendJson(res, 200, result);
+        return;
+      }
       if (run.taskOnly && pathname !== '/plugin/tool') {
         sendJson(res, 200, { ok: false, decision: 'deny', error: '当前仅允许使用任务工具' });
         return;

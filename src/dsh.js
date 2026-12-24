@@ -465,7 +465,8 @@ export function runDshTask(dsh, opts) {
         if (reply.ready !== true || !Array.isArray(reply.tools)) return stop(500);
         if (restricted) {
           const tools = JSON.parse(env.LARK_BRIDGE_PLUGIN_TOOLS);
-          if (!tools.length || !tools.every(({ name }) => reply.tools.includes(name))) {
+          const noTools = env.LARK_BRIDGE_COLLAB_NO_TOOLS === '1' && tools.length === 0 && reply.tools.length === 0;
+          if (!noTools && (!tools.length || !tools.every(({ name }) => reply.tools.includes(name)))) {
             guardError = '任务工具未完整加载，已阻止执行';
             return stop(500);
           }

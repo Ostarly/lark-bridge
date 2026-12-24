@@ -100,6 +100,7 @@ async function post(path, payload, signal) {
 export function apply(ctx) {
   const registeredPluginTools = new Set();
   const taskOnly = process.env.LARK_BRIDGE_TASK_ONLY === '1';
+  const collabWeb = process.env.LARK_BRIDGE_COLLAB_WEB === '1';
   function register(name, execute) {
     ctx.tools.register(
       defineTool({
@@ -254,6 +255,7 @@ export function apply(ctx) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (taskOnly) {
       if (exec.signal?.aborted) return { kind: 'cancel' };
+      if (collabWeb && (exec.name === 'web_search' || exec.name === 'web_fetch')) return next();
       if (!registeredPluginTools.has(exec.name)) return { kind: 'deny', reason: '本轮只允许使用任务工具' };
       return next();
     }

@@ -681,10 +681,11 @@ export function createBridge({
           const value = evt?.action?.value;
           if (!value) return;
           if (value.cmd === 'business_transition') return business.action(evt);
-          if (value.cmd === 'collab_task') {
+          if (value.cmd === 'collab_access' || value.cmd === 'collab_task' || value.cmd === 'collab_progress') {
             if (!intake || closed || !ownerId || evt.operator?.openId !== ownerId) {
               return { toast: { type: 'error', content: '请由发起人在原卡片上操作' } };
             }
+            if (value.cmd === 'collab_access') return await collaboration.delegation.action(evt);
             return await intake.action(evt);
           }
           if (value.cmd === 'lark_dsh_stop') {
