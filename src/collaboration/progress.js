@@ -27,7 +27,51 @@ const events = {
   'work_item.accepted': '工作项通过', 'work_item.manual_accepted': '人工验收', 'work_item.blocked': '工作项阻塞',
   'project.paused': '暂停', 'project.resumed': '恢复', 'project.accepted': '验收通过',
   'project.delivered': '交付完成', 'project.cancelled': '取消', 'job.failed': '任务失败',
+  'job.retry': '审查异常，等待重试', 'work_item.recovered': '复用成果重新送审',
 };
+
+function blockReason(reason) {
+  if (!reason) return '';
+  if (reason === 'max_reworks_exceeded') return '整改次数已达上限';
+  if (/^reviewer_execute_failed:/.test(reason)) {
+    return /reasoning|token/i.test(reason) ? '审查输出预算耗尽，未获得有效结论' : '审查执行异常，未获得有效结论';
+  }
+  if (/^artifact_(freeze|verify)_failed:/.test(reason)) return '交付文件读取或校验失败，未完成送审';
+  return short(reason);
+}
+
+export async function threadProgress(service, team, root, members) {
+  const { db, workflow, runner } = service;
+  const rows = await db.all(`SELECT p.project_id FROM projects p WHERE p.team_id=? AND p.chat_id=?
+    AND p.requester_user_id=? AND (p.thread_root_message_id=? OR EXISTS (
+      SELECT 1 FROM team_proposals t WHERE t.tenant_id=? AND t.chat_id=p.chat_id AND t.owner_user_id=p.requester_user_id
+        AND t.status='confirmed' AND t.token_hash='task' AND json_extract(t.payload_json,'$.projectId')=p.project_id
+        AND ? IN (json_extract(t.payload_json,'$.root'), json_extract(t.payload_json,'$.threadId'), json_extract(t.payload_json,'$.cardId'))
+    )) LIMIT 2`, [team.teamId, team.chatId, team.ownerUserId, root, team.tenantId, root]);
+  if (!rows.length) return null;
+  if (rows.length !== 1) return '本话题关联多个协作项目，请在对应进度卡上查看。';
+  const { project, items } = await snapshot(db, { ...team, projectId: rows[0].project_id, live: {} });
+  const name = id => members.find(m => m.id === id)?.name || id;
+  const lines = [`${short(project.title)} · ${phases[project.status] || project.status}（${project.project_id}）`];
+  for (const w of items) {
+    const reviewer = w.status === 'REVIEWING' ? JSON.parse(w.pending_reviewers) : JSON.parse(w.reviewer_bot_ids_json);
+    const finding = JSON.parse(w.findings || '[]')[0];
+    const issue = typeof finding === 'string' ? finding : finding?.issue || finding?.summary || finding?.title;
+    let reason = blockReason(w.blocked_reason);
+    if (w.blocked_reason === 'max_reworks_exceeded') {
+      const attempt = await db.get(`SELECT * FROM attempts WHERE work_item_id=? AND project_id=? AND attempt_number=?`,
+        [w.work_item_id, project.project_id, w.current_attempt]);
+      try {
+        if (attempt && await workflow.misdeliveredDraft(attempt, runner.workRoot)) {
+          reason = '送审的是交付说明而非工作区正文，整改次数已达上限';
+        }
+      } catch { /* 原始文件无法核实时，只报告已记录的阻塞原因 */ }
+    }
+    lines.push(`- ${short(w.title)}：${labels[w.status] || w.status}（执行：${name(w.worker_bot_id)}，审查：${reviewer.map(name).join('、')}）` +
+      (reason ? `；${reason}` : '') + (issue ? `；审查意见：${short(issue, 150)}` : ''));
+  }
+  return lines.join('\n');
+}
 
 export function progressCard(task, snapshot = {}) {
   const { project: p, items = [], review, delivery, history = [] } = snapshot;
@@ -53,7 +97,7 @@ export function progressCard(task, snapshot = {}) {
     if (p.status === 'DELIVERED') lines.push('完整成果已在本话题交付。');
     if (p.status === 'ACCEPTED') lines.push(`已确认送达 ${delivery.sent || 0}/${delivery.total} 页${delivery.issues ? '，请用 /collab status 核对。' : ''}`);
     if (p.status === 'PAUSED') lines.push('暂停领取新任务，已开始的调用可能仍在运行。');
-    if (p.status === 'BLOCKED') lines.push(`阻塞原因：${short(p.blocked_reason || '请核对工作项')}`);
+    if (p.status === 'BLOCKED') lines.push(`阻塞原因：${blockReason(p.blocked_reason || '请核对工作项')}`);
     const limit = live.details ? 14 : 6;
     for (const [i, w] of items.slice(0, limit).entries()) {
       const state = w.reworks && ['READY', 'RUNNING'].includes(w.status) ? `第 ${w.reworks} 轮整改 · ` : '';
@@ -62,7 +106,7 @@ export function progressCard(task, snapshot = {}) {
       lines.push(`${i + 1}. ${short(w.title, 36)} · ${state}${labels[w.status] || w.status} · ${assignee}`);
       if (live.details) {
         const role = reviewing ? `提交：${name(w.worker_bot_id)}` : `审查配置：${short(JSON.parse(w.reviewer_bot_ids_json).map(name).join('、'), 48)}`;
-        lines.push(`${w.current_attempt ? `第 ${w.current_attempt} 轮` : '尚未开始'} · ${role}${w.blocked_reason ? ` · ${short(w.blocked_reason)}` : ''}`);
+        lines.push(`${w.current_attempt ? `第 ${w.current_attempt} 轮` : '尚未开始'} · ${role}${w.blocked_reason ? ` · ${blockReason(w.blocked_reason)}` : ''}`);
       }
     }
     if (items.length > limit) lines.push(`另有 ${items.length - limit} 个工作项`);
@@ -107,7 +151,9 @@ async function snapshot(db, task, confirmedAt) {
   const params = [task.projectId];
   const [project, items, review, delivery, history] = await db.transaction([
     { method: 'get', sql: 'SELECT project_id,team_id,chat_id,status,status_version,title,updated_at,blocked_reason FROM projects WHERE project_id=?', params },
-    { method: 'all', sql: `SELECT title,status,worker_bot_id,reviewer_bot_ids_json,reworks,current_attempt,blocked_reason,
+    { method: 'all', sql: `SELECT work_item_id,title,status,worker_bot_id,reviewer_bot_ids_json,reworks,current_attempt,blocked_reason,
+      CASE WHEN w.status='BLOCKED' THEN (SELECT r.findings_json FROM reviews r JOIN attempts a USING(attempt_id)
+        WHERE a.work_item_id=w.work_item_id AND a.attempt_number=w.current_attempt ORDER BY r.created_at DESC LIMIT 1) END AS findings,
       CASE WHEN w.status='REVIEWING' THEN (SELECT json_group_array(r.reviewer_bot_id ORDER BY r.rowid)
         FROM attempts a JOIN review_assignments r ON r.attempt_id=a.attempt_id
         WHERE a.work_item_id=w.work_item_id AND a.attempt_number=w.current_attempt AND r.status='pending') END AS pending_reviewers

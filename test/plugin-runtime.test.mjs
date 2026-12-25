@@ -783,6 +783,21 @@ test('DSH 插件：非法 schema 被拒，单个工具转换/注册抛错隔离�
   );
 });
 
+test('DSH 群消息禁止自动启动 Orca，不影响其他工具和非桥接执行', async t => {
+  const { dir, mod } = await loadDshPlugin();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const enabled of ['1', '']) {
+    await withEnv({ LARK_DSH_GUARD_ROLE: 'owner', LARK_BRIDGE_NO_ORCA: enabled }, async () => {
+      const ctx = makeDshCtx();
+      mod.apply(ctx);
+      const call = (name, args) => ctx.handlers['tools/pre-execute']({ name, arguments: args }, () => ({ kind: 'next' }));
+      assert.equal((await call('skill', { name: 'orchestration' })).kind, enabled ? 'deny' : 'next');
+      assert.equal((await call('bash', { command: 'orca status --json' })).kind, enabled ? 'deny' : 'next');
+      assert.equal((await call('skill', { name: 'writing' })).kind, 'next');
+    });
+  }
+});
+
 test('DSH 任务轮：本人也只能使用注册成功的当轮任务工具', async (t) => {
   const { dir, mod } = await loadDshPlugin();
   t.after(() => rmSync(dir, { recursive: true, force: true }));

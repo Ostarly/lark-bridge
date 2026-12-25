@@ -53,6 +53,7 @@ export function buildInvocation({
       LARK_BRIDGE_PROFILE: profile ?? 'default',
       LARK_BRIDGE_CWD: cwd,
       LARK_BRIDGE_AGENT: runtime.type,
+      LARK_BRIDGE_NO_ORCA: ctx?.msg?.chatType === 'group' ? '1' : '',
       LARK_BRIDGE_TASK_ONLY: ctx?.taskOnly ? '1' : '',
       LARK_BRIDGE_PLUGIN_TOOLS: serializedPluginTools,
       LARK_BRIDGE_PLUGIN_TOOLS_TRUSTED: guestToolsTrusted,

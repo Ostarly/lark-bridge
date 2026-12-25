@@ -247,6 +247,11 @@ export async function createCollaborationService({
     const team = await getTeamForChat(chatId);
     if (!team) throw Object.assign(new Error('本群尚未创建协作团队'), { code: 'team_not_found' });
     const scope = scopeForChat(chatId);
+    if (action === 'recover') {
+      await requireManager(chatId, actorUserId);
+      return workflow.recoverReviews({ teamId: team.teamId, scope, actor: actorFor(actorUserId), projectId,
+        artifactStore, workRoot: runner.workRoot });
+    }
     if (action === 'pause') {
       return workflow.pauseProject({ teamId: team.teamId, scope, actor: actorFor(actorUserId), projectId, reason, expectedVersion });
     }

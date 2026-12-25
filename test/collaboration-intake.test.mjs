@@ -29,7 +29,7 @@ async function until(check) {
 async function setup(t, { unavailable = false, classify = () => '{"intent":"suggest"}', readDoc } = {}) {
   const checks = [];
   const dir = mkdtempSync(join(tmpdir(), 'lb-intake-'));
-  const calls = [], sent = [], runs = [], services = [], edits = [];
+  const calls = [], invocations = [], sent = [], runs = [], services = [], edits = [];
   const originals = new Map();
   let revision = 0;
   const channel = {
@@ -69,6 +69,7 @@ async function setup(t, { unavailable = false, classify = () => '{"intent":"sugg
           return { code: 0 };
         }) };
       }
+      invocations.push(args);
       calls.push(task);
       let text = '独立完成';
       if (task.includes('协作团队的 Manager')) text = JSON.stringify({
@@ -127,7 +128,7 @@ async function setup(t, { unavailable = false, classify = () => '{"intent":"sugg
       action: { tag: 'button', value: buttons[button].behaviors[0].value } });
   }
   const projects = () => manager.db.all('SELECT * FROM projects');
-  return { manager, worker, reviewer, channel, checks, checkRuns, calls, runs, sent, edits, message, click, projects, originals, start, approvals, config, agent };
+  return { manager, worker, reviewer, channel, checks, checkRuns, calls, invocations, runs, sent, edits, message, click, projects, originals, start, approvals, config, agent };
 }
 
 const research = '有个复杂需求 需要点研究海外游戏增长方案';
@@ -148,6 +149,48 @@ async function launched(e) {
   await until(() => e.edits.some(edit => JSON.stringify(edit.card).includes('project_')));
   return e.edits.at(-1).card;
 }
+
+test('已有项目的话题追问只读，不派单、不调用模型、不串话题；普通追问带上项目上下文', async t => {
+  const e = await setup(t, { classify: text => text.includes('解释措辞') ? '{"intent":"ordinary"}' : '{"intent":"suggest"}' });
+  await launched(e);
+  const [project] = await e.projects();
+  const count = () => e.manager.db.get('SELECT count(*) n FROM team_proposals');
+  const before = await count(), calls = e.calls.length, checks = e.checks.length;
+  for (const text of ['为什么阻塞了', '当前进度怎么样', '谁在处理', '为什么没有结果']) {
+    await e.message(text, text, { rootId: 'om_task' });
+    assert.ok(e.sent.at(-1).payload.markdown?.includes(project.project_id));
+    assert.equal(e.sent.at(-1).opts.replyInThread, true);
+  }
+  await e.message('为什么阻塞了', 'other', { rootId: 'unrelated' });
+  assert.match(e.sent.at(-1).payload.markdown, /未关联/);
+  assert.deepEqual(await count(), before);
+  assert.deepEqual(await e.projects(), [project]);
+  assert.equal(e.calls.length, calls);
+  assert.equal(e.checks.length, checks);
+  await e.message('请解释措辞', 'more', { rootId: 'om_task' });
+  await until(() => e.calls.length === calls + 1);
+  assert.ok(e.calls.at(-1).includes(project.project_id));
+  assert.equal(e.invocations.at(-1).runEnv.LARK_BRIDGE_NO_ORCA, '1');
+});
+
+test('同一话题多项目不猜测，访客不注入，只有团队 Owner 能查', async t => {
+  const e = await setup(t);
+  await launched(e);
+  const [{ project_id: id, team_id: teamId }] = await e.projects();
+  const scope = e.manager.scopeForChat(chatId);
+  await e.manager.workflow.createProject({ teamId, scope, actor: { userType: 'user', userId: owner },
+    title: '另一个项目', requirement: '新任务', threadRootMessageId: 'om_task' });
+  const ctx = { isOwner: true, msg: { senderType: 'user', rootId: 'om_task', messageId: 'q' },
+    text: '项目进度如何', senderId: owner, chatId, sendOpts: { replyInThread: true } };
+  const intake = createTaskIntake({ service: e.manager, channel: e.channel, log });
+  const guest = { ...ctx, isOwner: false, senderId: 'guest' };
+  assert.equal(await intake.handle(guest), false);
+  assert.equal(guest.collabProgress, undefined);
+  await assert.rejects(intake.handle({ ...ctx, senderId: 'other' }));
+  assert.ok(await intake.handle(ctx));
+  assert.match(e.sent.at(-1).payload.markdown, /多个协作项目/);
+  assert.ok(!e.sent.at(-1).payload.markdown.includes(id));
+});
 
 const docUrl = 'https://example.feishu.cn/docx/TestOnly123';
 async function delegationFixture(t, needed = true) {
@@ -889,6 +932,9 @@ test('初始化失败时，启用群的协作不能退回旧 Relay，普通聊�
   const e = await setup(t, { unavailable: true });
   await e.message(clear);
   assert.match(e.sent[0]?.payload.markdown || '', /协作服务暂不可用/);
+  assert.equal(e.calls.length, 0);
+  await e.message('为什么阻塞了', 'blocked', { rootId: 'om_task' });
+  assert.match(e.sent.at(-1).payload.markdown, /协作服务暂不可用/);
   assert.equal(e.calls.length, 0);
   await e.message('你好', 'm2');
   await e.message('加拿大的首都是哪里？', 'm3');

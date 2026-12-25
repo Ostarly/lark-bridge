@@ -178,6 +178,9 @@ Claude owner 和访客都由同一个 stdio MCP server 提供工具：
 - 从该群当前 Manager 发起 `/collab dispatch` 或 `/collab plan`，仅 Manager 投递结果。`/collab status` 列出异常分片。Owner 核对话题后用 `/collab reconcile <outboxId> confirmed <messageId>` 确认送达，或确认未送达后用 `/collab reconcile <outboxId> not_found` 重新排队。未知结果不会直接重发。
 - 隔离门禁：Claude 需要 `guestCwd`，DSH 需要 `guardUrl` 与 `dsh.installDir`；Worker 写入还要求 `allowWrites` 与 `isolatedWorkspaceRoot`。隔离不达标时 Job 失败，不调用模型。
 - 若交付内容要求精确匹配，在工作项设置 `exactOutput`（非空字符串）。系统核对完整冻结原文，包括空白；不匹配不得通过，不能用 JSON 内的某个字段替代。未设置时只走常规审查。
+- 在原话题向 Manager 追问「为什么阻塞了」「谁在处理」「进度怎么样」时，只读当前团队与话题的项目记录。无法唯一匹配就提示查原进度卡，不从引用文字重新派单。群消息禁用 Orca 编排入口，不影响本地终端。
+- Worker 可直接回复纯文本正文，或在本轮目录通过 `collab_write` 新建完整文本并仅回复 `交付文件：result.md`（也可用中文文件名）。不按文件时间或目录顺序猜终稿。声明缺失文件、路径越界、内容为空或校验失败会中止送审。
+- Reviewer 空回复、推理耗尽或无有效结论时按该 Job 剩余重试次数（默认 2）换会话复审，失败运行单独结算，不扣整改。Owner 可向本群 Manager 发 `/collab recover <projectId>`：从审查执行异常或经核实误送说明导致整改耗尽的项目新开复审轮次。保留历史结果，只返还可核实的误送次数；不能跳过正常业务退回。直接依赖全部通过后，下游执行与审查收到已验收全文（前置材料合计最多 200,000 字节，不截断）。
 - 成果冻结：Worker 产出按团队/项目/工作项/尝试冻结并校验 sha256；Reviewer 只读校验后给出 `PASS / REWORK / BLOCKED`，全部主张通过后才 `ACCEPTED`。
 - 交付：项目验收后按 `chunkText` 分片写入 Outbox；仅必要分片全部确认后才标记 `DELIVERED`。未知回包保留 `unknown` 等待对账，不盲目重发；重启只补投未确认分片，不重跑已冻结成果。
 

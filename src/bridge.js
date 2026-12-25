@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { log, errorMessage } from './log.js';
 import { createBusinessGrants } from './business-grants.js';
 import { appendNotice } from './notices.js';
-import { classifyIntent } from './collaboration/intent.js';
+import { classifyIntent, isProgressQuery } from './collaboration/intent.js';
 import { createTaskIntake } from './collaboration/intake.js';
 import { fetchQuotedMessage } from './quoted.js';
 import { buildTaskPrompt } from './prompt.js';
@@ -925,7 +925,7 @@ export function createBridge({
         const intent = classifyIntent(text);
         // 服务不可用时无法做语义判断；只拦截明确操作或带协作、复杂任务信号的消息。
         const needsTeam = intent === 'assess' ? /协作|分工|团队|复杂|独立审|多人|交叉审/.test(text) : intent !== 'ordinary';
-        if (needsTeam) {
+        if (needsTeam || isProgressQuery(text)) {
           await reply(ctx, '协作服务暂不可用，未派单。请稍后重试。');
           return;
         }

@@ -259,6 +259,13 @@ export function apply(ctx) {
       if (!registeredPluginTools.has(exec.name)) return { kind: 'deny', reason: '本轮只允许使用任务工具' };
       return next();
     }
+    if (process.env.LARK_BRIDGE_NO_ORCA === '1') {
+      const args = exec.arguments || {};
+      if ((exec.name === 'skill' && (args.name || args.skill) === 'orchestration') ||
+          (/^(shell|bash|exec|terminal)$/.test(exec.name) && /(?:^|[\s;/|&])orca(?:\s|$)/.test(args.command || args.cmd || ''))) {
+        return { kind: 'deny', reason: '飞书团队协作请使用 Bridge' };
+      }
+    }
     if (role() !== 'guest') return next();
     if (exec.signal?.aborted) return { kind: 'cancel' };
     const tool = exec.name;

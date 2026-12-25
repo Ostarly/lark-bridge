@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { assessIntent, assignments, classifyIntent, discussionOnly, proposalCard } from './intent.js';
+import { assessIntent, assignments, classifyIntent, discussionOnly, isProgressQuery, proposalCard } from './intent.js';
 import { buildScope, buildSendOpts } from '../routing.js';
-import { PLANNING_LEASE_MS, progressCard } from './progress.js';
+import { PLANNING_LEASE_MS, progressCard, threadProgress } from './progress.js';
 
 const TTL = 30 * 60_000;
 const toast = (content, type = 'error') => ({ toast: { type, content } });
@@ -244,6 +244,17 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
     ctx.noRelay = true;
     if (!ctx.isOwner || msg.senderType !== 'user' || !msg.messageId) return false;
     const members = await membersFor(team);
+    const root = msg.rootId || msg.threadId || msg.messageId;
+    const query = isProgressQuery(text);
+    const progressRoot = msg.rootId || msg.threadId || msg.replyToMessageId || msg.messageId;
+    if (query || (progressRoot !== msg.messageId && team.managerBotId === localBotId && team.status === 'active')) {
+      await authorize(team, senderId);
+      ctx.collabProgress = await threadProgress(service, team, progressRoot, members);
+      if (query) {
+        await channel.send(chatId, { markdown: ctx.collabProgress || '本话题未关联协作项目，请在原项目话题查看进度。' }, ctx.sendOpts);
+        return true;
+      }
+    }
     const mode = team.policy.intakeMode || 'smart';
     let intent = classifyIntent(text, mode, members);
     const revise = /^(?:请|帮我|把需求|需求)?(?:改成|改为|修改|变更|补充|调整为|再加|加上|新增|去掉|换成)/.test(text);
@@ -253,7 +264,6 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
     if ((semantic || intent === 'ordinary') && team.managerBotId !== localBotId) return false;
     if (semantic && (team.status !== 'active' || msg.resources?.length)) return false;
     await authorize(team, senderId);
-    const root = msg.rootId || msg.threadId || msg.messageId;
     const id = taskKey(team.teamId, msg.messageId);
     if (await db.get('SELECT 1 FROM team_proposals WHERE proposal_id=?', [id])) return true;
     // 确认消息也要去重。哪怕本次没有唯一候选，之后的重投也不能确认另一条需求。
@@ -297,7 +307,7 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
       sources.unshift(...old.sources);
       question = old.question;
       intent = 'suggest';
-    } else if (intent === 'ordinary') return false;
+    } else if (intent === 'ordinary' || (ctx.collabProgress && semantic && /[？?]|解释|怎么|为何|原因|情况/.test(text))) return false;
     if (msg.resources?.length) { await say('团队派单当前只支持文字，请把附件中的必要内容补充为文字。未启动任务。'); return true; }
     if (!team.workerBotIds.some(w => team.reviewerBotIds.some(r => w !== r))) throw new Error('需要独立审查人');
     const requirement = sources.map(s => s.text).join('\n需求更新：');

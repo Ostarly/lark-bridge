@@ -239,6 +239,9 @@ export function prepareClaudeAgent({ config, stateDir }) {
     } else {
       args.push('--permission-mode', 'bypassPermissions');
     }
+    if (runEnv?.LARK_BRIDGE_NO_ORCA === '1') {
+      args.push('--disallowedTools', 'Skill(orchestration)', 'Bash(orca:*)', 'Bash(orca)');
+    }
     args.push('--mcp-config', JSON.stringify(mcpConfig));
     const requestedModel = modelOverride || configuredModel;
     const activeModel = requestedModel && requestedModel !== 'default' ? requestedModel : undefined;
