@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -79,6 +79,182 @@ async function createTeam(teams, {
 }
 
 const READY_ISOLATION = { readOnlyReady: true, writeReady: true };
+
+async function reviewFixture(t, work, policy) {
+  const env = await setup(t);
+  const { workflow, teams, db, artifactStore, dir } = env;
+  const { teamId } = await createTeam(teams, { policy });
+  const args = { teamId, scope: SCOPE, actor: ACTOR_OWNER };
+  const { projectId } = await workflow.createProject({ ...args, title: '研究', requirement: '报告', budgetLimitUsd: 3 });
+  const create = (title, dependsOn = []) => workflow.createWorkItem({ ...args, projectId, title, objective: title,
+    workerBotId: 'bot_b', reviewerBotIds: ['bot_d'], dependsOn, reviewEstimatedCostUsd: 0.1 });
+  const item = await create('市场');
+  const opts = { workflow, db, artifactStore, isolation: READY_ISOLATION, workRoot: join(dir, 'work') };
+  const review = execute => new CollaborationRunner({ ...opts, botId: 'bot_d', execute });
+  const worker = new CollaborationRunner({ ...opts, botId: 'bot_b', execute: work });
+  await worker.tick();
+  return { ...env, create, worker, review, item, projectId, recover: () => workflow.recoverReviews({
+    ...args, projectId, artifactStore, workRoot: opts.workRoot }) };
+}
+
+test('按当前轮次指定文件冻结全文，中文终稿、旧稿和笔记并存；空回复用新会话复审不扣整改', async t => {
+  const body = '完整正文 https://example.org\n'.repeat(1300);
+  const e = await reviewFixture(t, async ({ workdir }) => {
+    writeFileSync(join(workdir, '研究_终稿.md'), body);
+    writeFileSync(join(workdir, '研究.md'), '旧稿');
+    writeFileSync(join(workdir, 'test.md'), '无关');
+    return { text: '**权威交付文件（可冻结）**\n- `研究_终稿.md`\n- 初稿 `研究.md`' };
+  });
+  const calls = [];
+  const reviewer = e.review(async ctx => {
+    calls.push(ctx);
+    if (calls.length === 1) throw Object.assign(new Error('an empty reply — the whole output spent on reasoning (32768 tokens)'), { costUsd: 0.1 });
+    return { verdict: 'PASS', costUsd: 0.2 };
+  });
+  await reviewer.tick();
+  assert.ok(calls[0].prompt.includes(body));
+  assert.equal(calls[0].artifacts.length, 1);
+  e.advance(10000);
+  await reviewer.tick();
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0].sessionKey, calls[1].sessionKey);
+  assert.ok(calls[1].prompt.includes(body));
+  const item = await e.workflow.getWorkItemView(e.item.workItemId);
+  assert.equal(item.reworks, 0);
+  assert.equal(item.status, 'ACCEPTED');
+  assert.equal((await e.db.get('SELECT count(*) n FROM reviews')).n, 1);
+  const project = await e.workflow.getProjectView(e.projectId, SCOPE);
+  assert.ok(Math.abs(project.budgetSpentUsd - 0.3) < 1e-6);
+  assert.equal(project.budgetReservedUsd, 0);
+});
+
+test('声明文件缺失时不把交付说明送审', async t => {
+  const e = await reviewFixture(t, async () => ({ text: '已写入 `result.md`' }));
+  const item = await e.workflow.getWorkItemView(e.item.workItemId);
+  assert.match(item.blockedReason, /artifact_freeze_failed/);
+  assert.equal(item.reworks, 0);
+  assert.equal((await e.db.get('SELECT count(*) n FROM artifacts')).n, 0);
+});
+
+test('审查持续空回复有上限；恢复只复用成果，不生成虚假审查，依赖仅在双通过后解锁一次', async t => {
+  const e = await reviewFixture(t, async () => ({ text: '纯文本正文' }));
+  const second = await e.create('竞品');
+  const downstream = await e.create('建议', [e.item.workItemId, second.workItemId]);
+  await e.worker.tick();
+  const failed = e.review(async () => ({ text: '' }));
+  for (let i = 0; i < 5; i++) { await failed.tick(); e.advance(10000); }
+  assert.equal((await e.db.get("SELECT count(*) n FROM runs WHERE role='reviewer'")).n, 6);
+  assert.equal((await e.db.get('SELECT count(*) n FROM reviews')).n, 0);
+  assert.equal((await e.workflow.getWorkItemView(downstream.workItemId)).status, 'CREATED');
+  await e.recover();
+  await assert.rejects(e.recover());
+  const reviewer = e.review(async ctx => ({ verdict: ctx.prompt.includes('纯文本正文') ? 'PASS' : 'BLOCKED' }));
+  await reviewer.tick();
+  assert.equal((await e.db.get('SELECT count(*) n FROM reviews')).n, 2);
+  assert.equal((await e.workflow.getWorkItemView(downstream.workItemId)).status, 'READY');
+  assert.equal((await e.db.get('SELECT count(*) n FROM jobs WHERE work_item_id=?', [downstream.workItemId])).n, 1);
+});
+
+test('一个审查失败不妨碍另一个完成，最后停滞时显示项目阻塞，复审不重跑通过项', async t => {
+  const e = await reviewFixture(t, async () => ({ text: '正文' }));
+  const second = await e.create('竞品');
+  await e.worker.tick();
+  const reviewer = e.review(async ctx => {
+    if (ctx.job.workItemId === e.item.workItemId) throw new Error('runtime unavailable');
+    return { verdict: 'PASS' };
+  });
+  await reviewer.tick();
+  assert.equal((await e.workflow.getWorkItemView(second.workItemId)).status, 'ACCEPTED');
+  assert.equal((await e.workflow.getProjectView(e.projectId, SCOPE)).status, 'BLOCKED');
+  await e.recover();
+  const final = e.review(async () => ({ verdict: 'PASS' }));
+  assert.equal((await final.tick()).processed, 1);
+  assert.equal((await e.workflow.getProjectView(e.projectId, SCOPE)).status, 'ACCEPTED');
+});
+
+test('并发审查通过后只派一次下游，执行和独立审查均能核对两份上游原文', async t => {
+  const prompts = [];
+  const e = await reviewFixture(t, async ctx => {
+    prompts.push(ctx.prompt);
+    return { text: `${ctx.workItem.title}的正文` };
+  }, { maxConcurrentReviews: 2 });
+  const second = await e.create('竞品');
+  const third = await e.create('建议', [e.item.workItemId, second.workItemId]);
+  await e.worker.tick();
+  const reviewer = e.review(async ctx => { prompts.push(ctx.prompt); return { verdict: 'PASS' }; });
+  const firstJob = await e.workflow.claimJob({ botId: 'bot_d' });
+  const secondJob = await e.workflow.claimJob({ botId: 'bot_d' });
+  await Promise.all([reviewer.runJob(firstJob), reviewer.runJob(secondJob)]);
+  assert.equal((await e.workflow.getWorkItemView(third.workItemId)).status, 'READY');
+  assert.equal((await e.worker.tick()).processed, 1);
+  assert.equal((await reviewer.tick()).processed, 1);
+  for (const prompt of prompts.slice(-2)) {
+    assert.match(prompt, /市场的正文/);
+    assert.match(prompt, /竞品的正文/);
+  }
+  assert.equal((await e.workflow.getProjectView(e.projectId, SCOPE)).status, 'ACCEPTED');
+});
+
+test('文件协议拒绝歧义、越界、链接、缺失和空文件；忽略未声明的草稿，保留纯文本', async t => {
+  const { artifactStore, dir } = await setup(t);
+  const workRoot = join(dir, 'work');
+  const opts = { teamId: 'team', projectId: 'p', workItemId: 'w', attemptId: 'a', workRoot };
+  const cwd = join(workRoot, 'p', 'w', 'a');
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(cwd, 'result.md'), '本轮正文');
+  writeFileSync(join(cwd, 'empty.md'), '');
+  symlinkSync(join(cwd, 'result.md'), join(cwd, 'link.md'));
+  for (const name of ['../old.md', '/tmp/out.md', 'link.md', 'empty.md', 'missing.md', 'wrong.pdf', 'result.md\n交付文件：other.md']) {
+    assert.throws(() => artifactStore.freeze({ ...opts, fallbackText: `交付文件：${name}` }));
+  }
+  assert.throws(() => artifactStore.freeze({ ...opts, artifacts: [{ sourcePath: '../result.md' }] }));
+  const [plain] = artifactStore.freeze({ ...opts, fallbackText: '纯文本正文，例子见 result.md。' });
+  const [file] = artifactStore.freeze({ ...opts, leaseGeneration: 2, fallbackText: '交付文件：result.md' });
+  assert.equal(readFileSync(plain.location, 'utf8'), '纯文本正文，例子见 result.md。');
+  assert.equal(readFileSync(file.location, 'utf8'), '本轮正文');
+});
+
+test('历史交付说明可按原轮次复审，只有误送消耗的整改返还一次，保留原始记录', async t => {
+  const env = await setup(t);
+  const { db, workflow, teams, dir, artifactStore, advance } = env;
+  const { teamId } = await createTeam(teams);
+  const args = { teamId, scope: SCOPE, actor: ACTOR_OWNER };
+  const { projectId } = await workflow.createProject({ ...args, title: '旧项目', requirement: '报告', budgetLimitUsd: 5 });
+  const { workItemId } = await workflow.createWorkItem({ ...args, projectId, title: '旧稿', objective: '报告',
+    maxReworks: 1, workerBotId: 'bot_b', reviewerBotIds: ['bot_d'] });
+  const workRoot = join(dir, 'work');
+  const opts = { db, workflow, artifactStore, workRoot, isolation: READY_ISOLATION };
+  const review = execute => new CollaborationRunner({ ...opts, botId: 'bot_d', execute });
+  const recover = () => workflow.recoverReviews({ ...args, projectId, workRoot, artifactStore });
+  const redo = review(async () => ({ verdict: 'REWORK', findings: [{ issue: '正文需修订' }] }));
+  const originals = [];
+  for (let i = 1; i <= 2; i++) {
+    const job = await workflow.claimJob({ botId: 'bot_b' });
+    const workdir = join(workRoot, projectId, workItemId, job.attemptId);
+    mkdirSync(workdir, { recursive: true });
+    writeFileSync(join(workdir, 'result.md'), `正文第${i}版`);
+    const artifacts = artifactStore.freeze({ teamId, projectId, workItemId, attemptId: job.attemptId, fallbackText: '已写入 `result.md`' });
+    originals.push(artifacts[0].location);
+    await workflow.submitJob({ jobId: job.jobId, botId: 'bot_b', leaseGeneration: job.leaseGeneration, artifacts });
+    await redo.tick();
+  }
+  const results = await Promise.allSettled([recover(), recover()]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal((await workflow.getWorkItemView(workItemId)).reworks, 0);
+  assert.equal((await db.get("SELECT count(*) n FROM jobs WHERE status='pending'")).n, 1);
+  for (const file of originals) assert.equal(readFileSync(file, 'utf8'), '已写入 `result.md`');
+  const prompts = [];
+  await review(async ctx => { prompts.push(ctx.prompt); return { verdict: 'REWORK', findings: ['真实问题'] }; }).tick();
+  assert.ok(prompts[0].includes('正文第2版'));
+  assert.equal((await workflow.getWorkItemView(workItemId)).reworks, 1);
+  await new CollaborationRunner({ ...opts, botId: 'bot_b', execute: async () => ({ text: '修订后完整正文' }) }).tick();
+  const empty = review(async () => ({ text: '' }));
+  for (let i = 0; i < 3; i++) { await empty.tick(); advance(5000); }
+  await recover();
+  assert.equal((await workflow.getWorkItemView(workItemId)).reworks, 1);
+  await redo.tick();
+  await assert.rejects(recover(), /不能自动恢复/);
+});
 
 test('E：Manager 派单后退出，双 Runtime Worker/Reviewer 在独立会话自动推进，首轮结束不提前完结项目', async (t) => {
   const { workflow, teams, db, artifactStore } = await setup(t);

@@ -29,6 +29,7 @@ function helpText() {
     '- `/collab confirm <proposalId> <token>` 由创建者本人确认',
     '- `/collab dispatch <需求>` 由 Manager 生成计划并派单',
     '- `/collab plan <JSON>` 直接落地经过校验的计划',
+    '- `/collab recover <projectId>` 复用已核实成果，恢复异常中断的审查',
     '- `/collab pause|resume|cancel <projectId> [原因]` 管理项目',
   ].join('\n');
 }
@@ -137,7 +138,7 @@ export async function handleCollaboration(ctx, arg, deps) {
         chatId: ctx.chatId,
         actorUserId: ctx.senderId,
         requirement: rest,
-        threadRootMessageId: ctx.msg?.messageId || null,
+        threadRootMessageId: ctx.msg?.rootId || ctx.msg?.messageId || null,
       });
       await reply(ctx, [
         `✅ 已派单：${result.project.projectId}`,
@@ -157,12 +158,12 @@ export async function handleCollaboration(ctx, arg, deps) {
         chatId: ctx.chatId,
         actorUserId: ctx.senderId,
         plan,
-        threadRootMessageId: ctx.msg?.messageId || null,
+        threadRootMessageId: ctx.msg?.rootId || ctx.msg?.messageId || null,
       });
       await reply(ctx, `✅ 已派单：${result.project.projectId}，工作项 ${result.workItems.length} 个。`);
       return true;
     }
-    if (['pause', 'resume', 'cancel'].includes(action)) {
+    if (['pause', 'resume', 'cancel', 'recover'].includes(action)) {
       const [projectId, ...reasonParts] = rest.split(/\s+/);
       if (!projectId) {
         await reply(ctx, `用法：\`/collab ${action} <projectId> [原因]\``);

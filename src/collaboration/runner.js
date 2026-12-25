@@ -34,13 +34,7 @@ function normalizeReviewResult(result) {
       evidence = parsed.evidence ?? evidence;
     }
   }
-  if (!VERDICTS.has(verdict)) {
-    return {
-      verdict: 'BLOCKED',
-      findings: [{ issue: 'review_result_unparseable', priority: 'high' }],
-      evidence: { raw: typeof result?.text === 'string' ? result.text.slice(0, 500) : null },
-    };
-  }
+  if (!VERDICTS.has(verdict)) return null;
   const normalizedFindings = Array.isArray(findings) ? findings : [];
   if (verdict === 'REWORK' && normalizedFindings.length === 0) {
     return {
@@ -65,12 +59,13 @@ function resolveActualCost(result, job) {
   return Number.isFinite(estimate) && estimate >= 0 ? estimate : 0;
 }
 
-function buildWorkerPrompt({ contract, workItem, job, prior }) {
+function buildWorkerPrompt({ contract, workItem, job, prior, dependencies }) {
   const lines = [
     '你是协作团队中的 Worker。请严格按合同完成工作并给出可冻结的成果。不得代写独立审查结论。',
     `工作项：${workItem.title}`,
     `目标：${contract.objective || workItem.objective}`,
   ];
+  if (contract.exactOutput == null) lines.push('直接回复完整正文，或使用 collab_write 将完整正文写入本轮 result.md，最后仅回复一行「交付文件：result.md」。不要提交摘要或索引。');
   if (contract.repository) lines.push(`仓库：${contract.repository}`);
   if (contract.baseRevision) lines.push(`基线版本：${contract.baseRevision}`);
   if (Array.isArray(contract.allowedPaths) && contract.allowedPaths.length) {
@@ -86,6 +81,7 @@ function buildWorkerPrompt({ contract, workItem, job, prior }) {
     lines.push('验收标准：');
     for (const item of contract.acceptance) lines.push(`- ${item}`);
   }
+  lines.push(...dependencies);
   const findings = job?.payload?.findings;
   if (Array.isArray(findings) && findings.length) {
     lines.push(`整改意见：${JSON.stringify(findings)}`);
@@ -95,7 +91,7 @@ function buildWorkerPrompt({ contract, workItem, job, prior }) {
   return lines.join('\n');
 }
 
-function buildReviewerPrompt({ contract, workItem, artifacts, job, contents = [] }) {
+function buildReviewerPrompt({ contract, workItem, artifacts, job, contents, dependencies }) {
   const lines = [
     '你是协作团队中的独立 Reviewer。请只读检查冻结成果，独立给出 PASS / REWORK / BLOCKED 结论。',
     '本次独立核对由你执行，在 evidence 写明依据。只对 Worker 能修正的成果问题要求 REWORK；无法核实的必要流程证据应标记 BLOCKED，不可虚构。',
@@ -110,7 +106,7 @@ function buildReviewerPrompt({ contract, workItem, artifacts, job, contents = []
     lines.push('验收标准：');
     for (const item of contract.acceptance) lines.push(`- ${item}`);
   }
-  lines.push('冻结成果：');
+  lines.push(...dependencies, '冻结成果：');
   for (const artifact of artifacts) {
     lines.push(`- [${artifact.kind} v${artifact.version}] ${artifact.location} (${artifact.checksum})`);
   }
@@ -124,6 +120,7 @@ function buildReviewerPrompt({ contract, workItem, artifacts, job, contents = []
   if (Array.isArray(reworkFindings) && reworkFindings.length) {
     lines.push(`历史整改意见：${JSON.stringify(reworkFindings)}`);
   }
+  if (job.retryCount || job.payload?.recoveredFrom) lines.push('上轮执行异常或送审材料已修复。请控制推理长度，逐项简明核对，保留具体证据，只返回一个 JSON 对象。');
   lines.push('请输出 JSON：{"verdict":"PASS|REWORK|BLOCKED","findings":[],"evidence":{}}');
   return lines.join('\n');
 }
@@ -260,13 +257,14 @@ export class CollaborationRunner {
 
   async _fail(job, reason, actualCostUsd = 0) {
     try {
-      await this.workflow.failJob({
+      const failed = await this.workflow.failJob({
         jobId: job.jobId,
         botId: this.botId,
         leaseGeneration: job.leaseGeneration,
         reason,
         actualCostUsd,
       });
+      if (failed?.status === 'pending') return { jobId: job.jobId, status: 'retry', reason };
     } catch (err) {
       this._log('debug', '标记 Job 失败时租约已变化', { jobId: job.jobId, error: err.message });
     }
@@ -295,6 +293,7 @@ export class CollaborationRunner {
     const sessionKey = this._sessionKey(job, 'worker', job.attemptId);
     let result;
     try {
+      const dependencies = await this.workflow.dependencyText(job);
       const previous = job.payload?.reworkOfAttemptId;
       const prior = previous ? readFrozenText(await this.workflow.listArtifacts(previous)) : [];
       result = await this.execute({
@@ -306,7 +305,7 @@ export class CollaborationRunner {
         workdir,
         permissionMode: gate.permissionMode,
         approvalPolicy: gate.approvalPolicy,
-        prompt: buildWorkerPrompt({ contract, workItem: view, job, prior }),
+        prompt: buildWorkerPrompt({ contract, workItem: view, job, prior, dependencies }),
         timeoutMs: Number(contract.maxExecutionMinutes || 30) * 60_000,
       });
     } catch (err) {
@@ -323,10 +322,11 @@ export class CollaborationRunner {
         attemptId: job.attemptId,
         artifacts: result.artifacts,
         fallbackText: result.text,
+        workRoot: this.workRoot,
+        literalText: contract.exactOutput != null && contract.exactOutput === result.text,
+        leaseGeneration: job.leaseGeneration,
       });
-      for (const artifact of frozen) {
-        this.artifactStore.verify(artifact.location, artifact.checksum);
-      }
+      readFrozenText(frozen);
     } catch (err) {
       return this._fail(job, `artifact_freeze_failed:${err.message}`, cost);
     }
@@ -359,16 +359,17 @@ export class CollaborationRunner {
       return this._fail(job, 'work_item_not_reviewing');
     }
     let artifacts;
-    let contents;
+    let contents, dependencies;
     try {
       artifacts = await this.workflow.listArtifacts(job.attemptId);
       if (artifacts.length === 0) throw new CollabError('没有可审查的冻结成果', 'artifact_missing');
       contents = readFrozenText(artifacts);
+      dependencies = await this.workflow.dependencyText(job);
     } catch (err) {
       return this._fail(job, `artifact_verify_failed:${err.message}`);
     }
     const contract = view.contract || {};
-    const sessionKey = this._sessionKey(job, 'reviewer', job.attemptId);
+    const sessionKey = this._sessionKey(job, 'reviewer', job.attemptId) + (job.retryCount ? `:retry:${job.leaseGeneration}` : '');
     const workdir = join(
       this.workRoot,
       String(job.projectId).replace(/[^A-Za-z0-9._-]/g, '_'),
@@ -389,7 +390,7 @@ export class CollaborationRunner {
         workdir,
         permissionMode: gate.permissionMode,
         approvalPolicy: gate.approvalPolicy,
-        prompt: buildReviewerPrompt({ contract, workItem: view, artifacts, job, contents }),
+        prompt: buildReviewerPrompt({ contract, workItem: view, artifacts, job, contents, dependencies }),
         timeoutMs: Number(contract.maxExecutionMinutes || 30) * 60_000,
       });
     } catch (err) {
@@ -397,6 +398,7 @@ export class CollaborationRunner {
     }
     const cost = resolveActualCost(result, job);
     const review = normalizeReviewResult(result);
+    if (!review) return this._fail(job, 'reviewer_execute_failed:empty or invalid review', cost);
     try {
       for (const artifact of artifacts) this.artifactStore.verify(artifact.location, artifact.checksum);
     } catch (err) {

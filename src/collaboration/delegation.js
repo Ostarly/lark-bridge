@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
-import { isSensitivePath } from '../guest-risk.js';
+import { safeDraftName as safeName } from './artifacts.js';
 import { fetchDocContent, resolveLarkCliPath } from '../feishu.js';
 
 const denied = { ok: false, error: '未获项目授权，不能访问。请使用现有材料或报告缺口。' };
@@ -33,8 +33,7 @@ function tool(name, description, fields = []) {
 }
 const tools = [tool('list', '列出本轮隔离目录中的文本草稿'), tool('read', '读取本轮文本草稿，只填文件名', ['path']),
   tool('document', '仅当任务必需时向 Manager 申请读取原需求列出的飞书文档，禁止猜测链接', ['url'])];
-const write = tool('write', '在本轮目录新建文本草稿，不覆盖文件，仍须返回完整正文', ['path', 'text']);
-const safeName = name => typeof name === 'string' && /^[\p{L}\p{N}_-][\p{L}\p{N}_. -]{0,99}\.(txt|md|json|csv)$/iu.test(name) && !isSensitivePath(name);
+const write = tool('write', '在本轮目录新建文本，不覆盖文件；提交文件时最后回复「交付文件：文件名」', ['path', 'text']);
 
 async function draft(cwd, name, args) {
   if (name === 'collab_list') {
