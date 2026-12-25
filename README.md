@@ -318,10 +318,10 @@ node bin/lark-bridge service logs [--profile <name>] [-n 80]
 在对应 profile 的状态目录中单独管理 `business-grants.json`（当前服务用户持有的普通文件，权限 600）。例：
 
 ```json
-{"grants":[{"appId":"cli_example","chatId":"oc_group","senderId":"ou_member","projectKey":"meego_space_key","actions":["status","transition","naming"]}]}
+{"grants":[{"appId":"cli_example","chatId":"oc_group","senderId":"ou_member","projectKey":"meego_space_key","actions":["status","transition","naming"]}],"meegleProfiles":{"oc_group":"zhangqi"}}
 ```
 
-仅匹配本应用视角的真人 open_id、已开启访客访问的原群、指定业务和指定 Meego 空间。没有通配符，不授予 Shell、私人消息搜索、通用 Meego API 或主人权限。变更文件后按请求重新核对，关群或撤权可阻止下一次操作；已发出的请求不能撤销。
+仅匹配本应用视角的真人 open_id、已开启访客访问的原群、指定业务和指定 Meego 空间。`meegleProfiles` 可按群指定 `meegle --profile <name>`，让该群所有授权的流转都走指定账号（profile 名称只允许字母、数字、下划线、连字符）；未配置时使用本机当前 profile。没有通配符，不授予 Shell、私人消息搜索、通用 Meego API 或主人权限。变更文件后按请求重新核对，关群或撤权可阻止下一次操作；已发出的请求不能撤销。
 
 - `确认项目状态`：只读核对本群最近 24 小时内的 `daily-report` 提审未流转清单。依赖已登录的 `meegle` CLI，限定「社交业务线 / Features」及已核实的 iOS 多包 1.0、1.1 模板。
 - `流转确认`：在原话题生成草稿，列出匹配的工作项、当前状态、所需前置和目标。仅原发起人可在 15 分钟内点原卡确认或取消，不再请求主人审批。重启后旧卡无效。每步只确认预览中处于进行中的节点，回读不符、日报变化或权限失效立即停止；部分执行不自动回滚，结果不确定不重发。未匹配项、建下一版本和过审不在本授权内。
