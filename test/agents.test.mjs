@@ -132,13 +132,17 @@ test('Claude profile：guest 使用干净配置/hook，owner 保留用户配置'
       role: 'owner',
       model: 'other-model',
       guard: { role: 'owner', url: 'http://127.0.0.1:9', token: 'ot' },
-      runEnv: { LARK_BRIDGE_CWD: '/tmp/work', CAPTURE_FILE: ownerCapture },
+      runEnv: { LARK_BRIDGE_CWD: '/tmp/work', CAPTURE_FILE: ownerCapture, LARK_BRIDGE_NO_ORCA: '1' },
       onEvent: () => {},
       log: { warn() {}, error() {}, debug() {} },
     });
     await ownerRun.done;
     const owner = JSON.parse(readFileSync(ownerCapture, 'utf8'));
     assert.ok(owner.argv.includes('bypassPermissions'));
+    assert.ok(owner.argv.includes('--disallowedTools'));
+    assert.ok(owner.argv.includes('Skill(orchestration)'));
+    assert.ok(owner.argv.includes('Bash(orca:*)'));
+    assert.ok(!guest.argv.includes('--disallowedTools'));
     assert.ok(!owner.argv.includes('--strict-mcp-config'));
     assert.equal(owner.argv[owner.argv.indexOf('--model') + 1], 'other-model');
     assert.equal(owner.env.CLAUDE_CONFIG_DIR, configDir);
