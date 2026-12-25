@@ -92,9 +92,11 @@ test('授权访客只走日报草稿，原卡本人确认后逐节点回读，�
   assert.deepEqual(e.writes, []);
   const results = await Promise.all([e.click(), e.click()]);
   assert.equal(results.filter(r => r.toast.type === 'success').length, 1);
-  await until(() => e.updates.length > 0);
+  await until(() => /已完成/.test(JSON.stringify(e.updates)));
+  assert.match(JSON.stringify(e.updates[0].card), /处理中···/);
+  assert.equal(e.updates[0].card.body.elements.some(el => el.tag === 'button'), false);
   assert.deepEqual(e.writes, [['111', 'state_26'], ['111', 'state_45']]);
-  assert.match(JSON.stringify(e.updates), /已完成/);
+  assert.match(JSON.stringify(e.updates.at(-1)), /已完成/);
 });
 
 for (const kind of ['撤权', '关群', '日报变化', '依赖变化', '匹配不唯一', '取消']) {
@@ -107,7 +109,9 @@ for (const kind of ['撤权', '关群', '日报变化', '依赖变化', '匹配�
     if (kind === '匹配不唯一') e.rows.push({ ...e.rows[0], id: '222' });
     if (kind === '取消') await e.click({}, 0, 1);
     const r = await e.click();
-    if (r.toast.type === 'success') await until(() => e.updates.length > 0);
+    if (r.toast.type === 'success') {
+      await until(() => e.updates.some(u => /已完成|已停止|已取消/.test(JSON.stringify(u.card))));
+    }
     assert.deepEqual(e.writes, []);
   });
 }
@@ -115,7 +119,7 @@ for (const kind of ['撤权', '关群', '日报变化', '依赖变化', '匹配�
 test('写入回包成功但回读不符时，不宣布成功也不继续下一个节点', async t => {
   const e = await setup(t); await e.send();
   e.client.confirm = async (...args) => { e.writes.push(args); };
-  await e.click(); await until(() => e.updates.length > 0);
+  await e.click(); await until(() => /已停止/.test(JSON.stringify(e.updates)));
   assert.equal(e.writes.length, 1);
   assert.doesNotMatch(JSON.stringify(e.updates), /已完成/);
 });
@@ -150,7 +154,7 @@ test('中途撤权：已写节点仍回读，后续节点不再执行', async t 
   const e = await setup(t); await e.send();
   const confirm = e.client.confirm;
   e.client.confirm = async (...args) => { await confirm(...args); e.save({ ...grant, actions: [] }); };
-  await e.click(); await until(() => e.updates.length > 0);
+  await e.click(); await until(() => /已停止/.test(JSON.stringify(e.updates)));
   assert.deepEqual(e.writes, [['111', 'state_26']]);
   assert.match(JSON.stringify(e.updates), /已停止.*回读通过.*iOS 开发/);
 });
@@ -223,7 +227,7 @@ test('同一批次多张草稿只保留一次执行权，写入超时不重试',
   const e = await setup(t);
   await e.send(); await e.send({ messageId: 'om_two' });
   e.client.confirm = async (...args) => { e.writes.push(args); throw new Error('timeout'); };
-  await e.click(); await until(() => e.updates.length > 0);
+  await e.click(); await until(() => /已停止/.test(JSON.stringify(e.updates)));
   assert.equal((await e.click({}, 1)).toast.type, 'error');
   assert.deepEqual(e.writes, [['111', 'state_26']]);
 });

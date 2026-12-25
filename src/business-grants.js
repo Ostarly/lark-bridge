@@ -76,11 +76,11 @@ async function preview(client, report) {
   return { lines, plans };
 }
 
-function card(id, text, actionable) {
+function card(id, text, actionable, title) {
   const button = (choice, label) => ({ tag: 'button', type: choice === 'confirm' ? 'primary' : 'default', text: plain(label),
     behaviors: [{ type: 'callback', value: { cmd: 'business_transition', id, choice } }] });
   return { schema: '2.0', config: { update_multi: true },
-    header: { title: plain(actionable ? 'Meego 流转草稿 · 尚未执行' : 'Meego 流转结果'), template: 'blue' },
+    header: { title: plain(title ?? (actionable ? 'Meego 流转草稿 · 尚未执行' : 'Meego 流转结果')), template: 'blue' },
     body: { elements: [{ tag: 'div', text: plain(text) },
       ...(actionable ? [button('confirm', '确认完成上述节点'), button('cancel', '取消')] : [])] } };
 }
@@ -205,7 +205,10 @@ export function createBusinessGrants({ stateDir, appId, channel, access, client,
       if (other.projectKey === d.projectKey && other.plans.some(a => d.plans.some(b => a.id === b.id))) drafts.delete(otherId);
     }
     busy.add(d.projectKey);
-    void execute(d).catch(failed).finally(() => busy.delete(d.projectKey));
+    void (async () => {
+      try { await channel.updateCard(d.cardId, card(null, '处理中···', false, 'Meego 流转处理中')); } catch { }
+      await execute(d);
+    })().catch(failed).finally(() => busy.delete(d.projectKey));
     return toast('正在核对并执行，请以回读结果为准', 'success');
   }
   return { handle, action, namingAllowed: ctx => Boolean(allowed(ctx.chatId, ctx.senderId, 'naming')) };
