@@ -205,6 +205,20 @@ test('CLI 适配限制精确名称、完整分页、纯数字工作项和固定 
 });
 
 
+test('按群指定 meegle 账号时，查询和写入都带 --profile', async () => {
+  const calls = [];
+  const api = createMeegoClient(grant.projectKey, async argv => {
+    calls.push(argv);
+    return { list: [{ count: 0 }], data: { '1': [] } };
+  }, 'zhangqi');
+  assert.deepEqual(await api.items(['Alpha 1.1']), []);
+  await api.confirm('111', 'state_45');
+  assert.deepEqual(calls.map(argv => argv.slice(0, 2)), [['--profile', 'zhangqi'], ['--profile', 'zhangqi']]);
+  assert.deepEqual(calls[1].slice(2), ['workflow', 'transition', '--project-key', grant.projectKey,
+    '--work-item-id', '111', '--node-id', 'state_45', '--action', 'confirm']);
+  assert.throws(() => createMeegoClient(grant.projectKey, async () => ({}), 'bad profile'), /无效账号/);
+});
+
 test('同一批次多张草稿只保留一次执行权，写入超时不重试', async t => {
   const e = await setup(t);
   await e.send(); await e.send({ messageId: 'om_two' });

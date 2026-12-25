@@ -19,10 +19,13 @@ function grantFor(stateDir, appId, chatId, senderId, action) {
     const file = join(stateDir, 'business-grants.json');
     const stat = lstatSync(file);
     if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) || stat.size > 64_000) return null;
-    const { grants } = JSON.parse(readFileSync(file, 'utf8'));
+    const { grants, meegleProfiles } = JSON.parse(readFileSync(file, 'utf8'));
     const matches = grants.filter(g => g.appId === appId && g.chatId === chatId && g.senderId === senderId &&
       Array.isArray(g.actions) && g.actions.includes(action) && typeof g.projectKey === 'string' && /^[\w-]{1,80}$/.test(g.projectKey));
-    return matches.length === 1 ? matches[0] : null;
+    if (matches.length !== 1) return null;
+    const profile = meegleProfiles?.[chatId];
+    if (profile != null && (typeof profile !== 'string' || !/^[a-zA-Z0-9_-]{1,40}$/.test(profile))) return null;
+    return profile ? { ...matches[0], meegleProfile: profile } : matches[0];
   } catch { return null; }
 }
 
@@ -126,7 +129,7 @@ export function createBusinessGrants({ stateDir, appId, channel, access, client,
     const report = reportFor(stateDir, chatId);
     if (!report) { await say('本群没有有效的当日通报，未执行流转。'); return true; }
     try {
-      const api = client ?? createMeegoClient(grant.projectKey);
+      const api = client ?? createMeegoClient(grant.projectKey, undefined, grant.meegleProfile);
       const { plans, lines } = await preview(api, report);
       if (allowed(chatId, senderId, action)?.projectKey !== grant.projectKey) return true;
       if (action === 'status' || !plans.length) {

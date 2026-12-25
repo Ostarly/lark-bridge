@@ -15,8 +15,10 @@ async function invoke(args) {
 }
 
 // 只接受本机配置的空间和日报中的精确名称，不提供任意 MQL、CLI 或回滚入口。
-export function createMeegoClient(projectKey, call = invoke) {
+export function createMeegoClient(projectKey, call = invoke, profile = '') {
   if (!/^[a-zA-Z0-9_-]{1,80}$/.test(projectKey)) throw new Error('无效空间');
+  if (profile !== '' && !/^[a-zA-Z0-9_-]{1,40}$/.test(profile)) throw new Error('无效账号');
+  const account = profile ? ['--profile', profile] : [];
   const project = ['--project-key', projectKey];
   // 只读查询遇到 CLI 明确的限流错误时退避一次。写入结果不确定绝不能重发。
   async function query(args) {
@@ -38,7 +40,7 @@ export function createMeegoClient(projectKey, call = invoke) {
       }
       const mql = 'SELECT `work_item_id`, `name`, `work_item_status`, `template` FROM `社交业务线`.`Features` ' +
         `WHERE \`name\` IN (${names.map(n => `'${n}'`).join(', ')})`;
-      const res = await query(['workitem', 'query', ...project, '--mql', mql]);
+      const res = await query([...account, 'workitem', 'query', ...project, '--mql', mql]);
       const rows = res.data?.['1'] ?? [];
       if (!Array.isArray(rows) || rows.length !== Number(res.list?.[0]?.count)) throw new Error('工作项结果不完整');
       return rows.map(row => {
@@ -50,7 +52,7 @@ export function createMeegoClient(projectKey, call = invoke) {
       });
     },
     async nodes(id) {
-      const res = await query(['workflow', 'get-node', ...itemArgs(id), '--node-id-list', '_all', '--field-key-list', '_all']);
+      const res = await query([...account, 'workflow', 'get-node', ...itemArgs(id), '--node-id-list', '_all', '--field-key-list', '_all']);
       if (!res.list?.length || res.pagination?.has_more || res.list.length !== Number(res.pagination?.total)) {
         throw new Error('节点结果不完整');
       }
@@ -58,7 +60,7 @@ export function createMeegoClient(projectKey, call = invoke) {
     },
     async confirm(id, key) {
       if (!/^state_\d+$/.test(key)) throw new Error('无效节点');
-      await call(['workflow', 'transition', ...itemArgs(id), '--node-id', key, '--action', 'confirm']);
+      await call([...account, 'workflow', 'transition', ...itemArgs(id), '--node-id', key, '--action', 'confirm']);
     },
   };
 }
