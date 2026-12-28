@@ -47,6 +47,12 @@ export function appendNotice(stateDir, { chatId, jobId, jobName, text, sentAt = 
   renameSync(tmp, file);
 }
 
+/** 业务核对按任务检索，不受聊天上下文条数限制。 */
+export function latestNoticeForJob(stateDir, chatId, jobId, ttlMs = TTL_MS) {
+  const cutoff = Date.now() - ttlMs;
+  return readAll(stateDir, chatId).findLast(item => item?.jobId === jobId && Number(item.sentAt) > cutoff);
+}
+
 /** 读取当前聊天最近的定时通报（新→旧）。 */
 export function listRecentNotices(stateDir, chatId, { limit = 3, now = Date.now(), ttlMs = TTL_MS } = {}) {
   const max = Math.min(3, Math.max(1, Number.parseInt(String(limit), 10) || 3));

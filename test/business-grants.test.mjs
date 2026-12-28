@@ -27,9 +27,11 @@ async function until(fn) {
 async function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'lb-business-'));
   const sent = [], updates = [], calls = [], queries = [], writes = [];
-  const save = g => writeFileSync(join(dir, 'business-grants.json'), JSON.stringify({ grants: [g] }), { mode: 0o600 });
+  const save = (g, profile) => writeFileSync(join(dir, 'business-grants.json'),
+    JSON.stringify({ grants: [g], meegleProfiles: { [g.chatId]: profile } }), { mode: 0o600 });
   save(grant);
-  const push = (sentAt = Date.now(), text = notice) => appendNotice(dir, { chatId: grant.chatId, jobId: 'daily-report', text, sentAt });
+  const push = (sentAt = Date.now(), text = notice, jobId = 'daily-report') =>
+    appendNotice(dir, { chatId: grant.chatId, jobId, text, sentAt });
   push();
   const channel = {
     on(h) { this.h = h; }, async send(to, payload, opts) {
@@ -242,4 +244,36 @@ test('只读 CLI 明确限流时退避一次，写入遇同一错误不重试', 
   assert.deepEqual(await api.items(['Alpha']), []);
   await assert.rejects(api.confirm('111', 'state_45'), /busy/);
   assert.deepEqual(calls, ['query', 'query', 'transition']);
+});
+
+for (const [before, after] of [['a', 'b'], ['a', undefined], [undefined, 'b']]) {
+  test(`群账号变更 ${before} → ${after} 后旧草稿不能执行`, async t => {
+    const e = await setup(t);
+    e.save(grant, before);
+    await e.send();
+    e.save(grant, after);
+    assert.equal((await e.click()).toast.type, 'error');
+    assert.deepEqual(e.writes, []);
+  });
+}
+
+test('节点间更换群账号，已发出的写入回读后停止', async t => {
+  const e = await setup(t);
+  e.save(grant, 'a');
+  await e.send();
+  const confirm = e.client.confirm;
+  e.client.confirm = async (...args) => { await confirm(...args); e.save(grant, 'b'); };
+  await e.click();
+  await until(() => /已停止|已完成并回读/.test(JSON.stringify(e.updates)));
+  assert.equal(e.writes.length, 1);
+});
+
+test('日报被其他通报挤出最近三条仍可核对，新日报失效不得回退到旧日报', async t => {
+  const e = await setup(t);
+  for (let i = 0; i < 4; i++) e.push(Date.now(), '通知', 'other');
+  await e.send();
+  assert.ok(e.sent[0].payload.card);
+  e.push(Date.now() + 1, '日报无效');
+  assert.equal((await e.click()).toast.type, 'error');
+  assert.deepEqual(e.writes, []);
 });

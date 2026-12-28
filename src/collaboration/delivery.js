@@ -1,3 +1,4 @@
+import { createPoller } from './poll.js';
 import { classifyDeliveryError } from '../delivery/sender.js';
 import { CollabError } from './errors.js';
 
@@ -27,42 +28,47 @@ export class OutboxDeliveryWorker {
     this.send = send;
     this.db = db;
     this.log = log;
-    this.pollIntervalMs = pollIntervalMs;
     this.onDelivered = onDelivered;
-    this.timer = null;
-    this.stopped = true;
+    this.stopped = false;
     this.running = false;
+    this.poll = createPoller(pollIntervalMs, async () => (await this.tick()).processed,
+      err => this._log('warn', 'Outbox tick 失败', { error: err.message }));
   }
 
   start() {
-    if (!this.stopped) return;
     this.stopped = false;
-    this.timer = setInterval(() => {
-      void this.tick().catch((err) => this._log('warn', 'Outbox tick 失败', { error: err.message }));
-    }, this.pollIntervalMs);
-    this.timer.unref?.();
-    void this.tick().catch((err) => this._log('warn', 'Outbox 启动 tick 失败', { error: err.message }));
+    this.poll.start();
   }
 
-  stop() {
+  async stop() {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    await this.poll.stop();
+    await this.inflight;
   }
 
   _log(level, message, fields = {}) {
     if (this.log && typeof this.log[level] === 'function') this.log[level](message, fields);
   }
 
-  async tick() {
-    if (this.running) return { processed: 0, skipped: true };
+  tick() {
+    if (this.stopped) return Promise.resolve({ processed: 0, skipped: true });
+    if (this.running) return Promise.resolve({ processed: 0, skipped: true });
+    this.inflight = this._drain();
+    return this.inflight;
+  }
+
+  async _drain() {
     this.running = true;
     let processed = 0;
     const results = [];
     try {
-      while (true) {
+      while (!this.stopped) {
         const record = await this.outbox.claimNext();
         if (!record) break;
+        if (this.stopped) {
+          await this.outbox.releaseUnsent(record);
+          break;
+        }
         processed += 1;
         const result = await this._deliver(record);
         results.push(result);

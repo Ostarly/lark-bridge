@@ -1,3 +1,4 @@
+import { createPoller } from './poll.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath, writeFile } from 'node:fs/promises';
@@ -67,8 +68,8 @@ function requested(text, url) {
 }
 
 export function createDelegation({ db, teams, localBotId, tenantId, channel, approvals, config, isolation, root,
-  log, pollIntervalMs = 2000, assess, readDoc = fetchDocContent, now = Date.now }) {
-  let stopped = false, timer, polling;
+  log, notify, pollIntervalMs = 2000, assess, readDoc = fetchDocContent, now = Date.now }) {
+  let stopped = false, polling;
   const owner = () => approvals?.getOwnerId?.();
   const get = async key => JSON.parse((await db.get('SELECT value FROM db_metadata WHERE key=?', [key]))?.value || 'null');
   async function replace(r, patch) {
@@ -146,6 +147,7 @@ export function createDelegation({ db, teams, localBotId, tenantId, channel, app
       for (const row of rows) {
         try { await processRequest(JSON.parse(row.value)); } catch { log?.warn?.('协作审批未完成，未放行'); }
       }
+      return rows.length;
     })().finally(() => { polling = null; });
     return polling;
   }
@@ -178,7 +180,8 @@ export function createDelegation({ db, teams, localBotId, tenantId, channel, app
   async function document(r, alive) {
     let g = await grant(r);
     if (!g) {
-      await db.run('INSERT OR IGNORE INTO db_metadata(key,value,updated_at) VALUES(?,?,?)', [keyFor(r), JSON.stringify(r), now()]);
+      const { changes } = await db.run('INSERT OR IGNORE INTO db_metadata(key,value,updated_at) VALUES(?,?,?)', [keyFor(r), JSON.stringify(r), now()]);
+      if (changes) notify?.();
       g = await get(keyFor(r));
     }
     while (['queued','sending','pending'].includes(g.state)) {
@@ -228,12 +231,8 @@ export function createDelegation({ db, teams, localBotId, tenantId, channel, app
       } catch { return denied; }
     } };
   }
-  return { bind, action, tick,
-    start() {
-      if (timer) return;
-      const poll = () => void tick().catch(() => log?.warn?.('扫描协作审批失败'));
-      timer = setInterval(poll, pollIntervalMs); timer.unref?.(); poll();
-    },
-    async stop() { stopped = true; clearInterval(timer); await polling; },
+  const poll = createPoller(pollIntervalMs, tick, () => log?.warn?.('扫描协作审批失败'));
+  return { bind, action, tick, start: poll.start, wake: poll.wake,
+    async stop() { stopped = true; await poll.stop(); await polling; },
   };
 }

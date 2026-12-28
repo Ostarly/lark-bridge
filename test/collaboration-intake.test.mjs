@@ -945,3 +945,16 @@ test('初始化失败时，启用群的协作不能退回旧 Relay，普通聊�
   assert.match(e.sent.at(-1)?.payload.markdown || '', /协作服务暂不可用/);
   assert.equal(e.calls.length, 2);
 });
+
+
+test('单项查询直接回复，不额外请求模型或写协作提案，复杂请求保留判定', async t => {
+  const e = await setup(t);
+  for (const [i, query] of ['帮我看看今天新增', '这个怎么理解？', '今天天气怎么样'].entries()) {
+    await e.message(query, `simple${i}`);
+  }
+  await until(() => e.calls.length === 3 || e.sent.length > 0);
+  assert.equal(e.checks.length, 0);
+  assert.equal((await e.manager.db.get("SELECT COUNT(*) n FROM team_proposals WHERE token_hash='task'")).n, 0);
+  await e.message('帮我看看今天新增，研究一下渠道变化和竞品策略', 'complex');
+  assert.equal(e.checks.length, 1);
+});

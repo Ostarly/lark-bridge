@@ -1,17 +1,6 @@
-import { randomBytes } from 'node:crypto';
 import { chunkText } from '../delivery/markdown.js';
 import { CollabError } from './errors.js';
-
-function newId(prefix) {
-  return `${prefix}_${randomBytes(8).toString('hex')}`;
-}
-
-function required(value, label) {
-  if (typeof value !== 'string' || !value.trim()) {
-    throw new CollabError(`${label} 不能为空`, 'invalid_input');
-  }
-  return value.trim();
-}
+import { newId, required } from './workflow/shared.js';
 
 function parseContent(row) {
   try { return JSON.parse(row.content_json); } catch { return row.content_json; }
@@ -152,6 +141,15 @@ export class OutboxService {
       }
     }
     return null;
+  }
+
+  // 仅在调用 send 前归还，保留递增的 attempt_count 以区分后续领取。
+  async releaseUnsent({ outboxId, attemptCount }) {
+    await this.db.run(
+      `UPDATE outbox SET status = 'pending', updated_at = ?
+       WHERE outbox_id = ? AND status = 'sending' AND attempt_count = ?`,
+      [this.now(), outboxId, attemptCount],
+    );
   }
 
   async markConfirmed({ outboxId, remoteMessageId, now = this.now() } = {}) {

@@ -224,8 +224,8 @@ export class TeamService {
     };
   }
 
-  async _teamView(teamId) {
-    const team = await this.db.get('SELECT * FROM teams WHERE team_id = ?', [teamId]);
+  async _teamView(teamId, existing) {
+    const team = existing ?? await this.db.get('SELECT * FROM teams WHERE team_id = ?', [teamId]);
     if (!team) throw new TeamError('团队不存在', 'team_not_found');
     const { workers, reviewers } = await this._rolesOf(teamId);
     return {
@@ -557,8 +557,8 @@ export class TeamService {
   // ---- 读取与跨群隔离 ----
 
   async requireOwner({ teamId, scope, actor } = {}) {
-    await this._ownedTeam(teamId, scope, actor);
-    return this._teamView(teamId);
+    const team = await this._ownedTeam(teamId, scope, actor);
+    return this._teamView(teamId, team);
   }
 
   async requireDispatcher({ teamId, scope, actor } = {}) {
@@ -570,13 +570,13 @@ export class TeamService {
     if (actor?.userType === 'user') {
       const userId = this._assertUserActor(actor, team.tenant_id);
       if (userId !== team.owner_user_id) throw new TeamError('只有团队 Owner 或 Manager 可派单', 'owner_or_manager_only');
-      return this._teamView(teamId);
+      return this._teamView(teamId, team);
     }
     if (actor?.userType === 'bot' || actor?.botId) {
       const botId = nonEmpty(actor.botId, 'actor.botId');
       if (botId !== team.manager_bot_id) throw new TeamError('只有当前 Manager 可派单', 'manager_only');
       await this._assertUsableBot(botId);
-      return this._teamView(teamId);
+      return this._teamView(teamId, team);
     }
     throw new TeamError('无权限执行该操作', 'actor_forbidden');
   }
@@ -587,7 +587,7 @@ export class TeamService {
     if (!team || team.tenant_id !== trusted.tenantId || team.chat_id !== trusted.chatId) {
       throw new TeamError('团队不存在', 'team_not_found');
     }
-    return this._teamView(teamId);
+    return this._teamView(teamId, team);
   }
 
   async getBotTeamContext(teamId, botId) {
