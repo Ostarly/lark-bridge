@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { listRecentNotices } from './notices.js';
+import { latestNoticeForJob } from './notices.js';
 import { createMeegoClient, planNodes } from './business-meego.js';
 
 const ttl = 15 * 60_000;
@@ -30,8 +30,7 @@ function grantFor(stateDir, appId, chatId, senderId, action) {
 }
 
 function reportFor(stateDir, chatId) {
-  const report = listRecentNotices(stateDir, chatId, { ttlMs: 24 * 60 * 60_000 })
-    .find(n => n.jobId === 'daily-report');
+  const report = latestNoticeForJob(stateDir, chatId, 'daily-report', 24 * 60 * 60_000);
   if (!report || typeof report.text !== 'string' || !report.text.startsWith('📋 **多包每日通报**')) return null;
   return report;
 }
@@ -92,10 +91,13 @@ export function createBusinessGrants({ stateDir, appId, channel, access, client,
     if (isClosed() || access.isGroupEnabled(chatId) !== true) return null;
     return grantFor(stateDir, appId, chatId, senderId, action);
   }
+  function sameAccount(grant, expected) {
+    return grant?.projectKey === expected.projectKey && grant.meegleProfile === expected.meegleProfile;
+  }
   function current(draft) {
     const grant = allowed(draft.chatId, draft.senderId, 'transition');
     const report = reportFor(stateDir, draft.chatId);
-    return draft.expires > Date.now() && grant?.projectKey === draft.projectKey &&
+    return draft.expires > Date.now() && sameAccount(grant, draft) &&
       report?.sentAt === draft.report.sentAt && report.text === draft.report.text;
   }
   function prune() {
@@ -131,13 +133,14 @@ export function createBusinessGrants({ stateDir, appId, channel, access, client,
     try {
       const api = client ?? createMeegoClient(grant.projectKey, undefined, grant.meegleProfile);
       const { plans, lines } = await preview(api, report);
-      if (allowed(chatId, senderId, action)?.projectKey !== grant.projectKey) return true;
+      if (!sameAccount(allowed(chatId, senderId, action), grant)) return true;
       if (action === 'status' || !plans.length) {
         await say(`${lines.join('\n\n') || '本期没有待流转项。'}\n\n仅查询，未执行流转。`);
         return true;
       }
       const id = randomUUID();
-      const draft = { chatId, senderId, projectKey: grant.projectKey, plans, report, api, sendOpts, expires: Date.now() + ttl };
+      const draft = { chatId, senderId, projectKey: grant.projectKey, meegleProfile: grant.meegleProfile,
+        plans, report, api, sendOpts, expires: Date.now() + ttl };
       if (!current(draft)) throw new Error('旧通报');
       const body = `${lines.join('\n\n')}\n\n仅在确认以上前置工作均已完成后点击。15 分钟内仅本人有效。`;
       const sent = await channel.send(chatId, { card: card(id, body, true) }, sendOpts);
