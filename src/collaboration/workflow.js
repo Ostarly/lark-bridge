@@ -158,17 +158,9 @@ function blockIfStalled(projectId, at) {
   };
 }
 
-function claimSql() {
-  // 租约、团队/Bot 状态、Bot 全局并发、团队角色并发、同仓写入和预算都在同一条件更新中核对。
-  return `UPDATE jobs
-    SET status = 'claimed',
-        lease_generation = lease_generation + 1,
-        lease_owner = ?,
-        lease_expires_at = ?,
-        updated_at = ?
-    WHERE job_id = ?
-      AND status = 'pending'
-      AND available_at <= ?
+// 候选查询与事务内抢占共用条件，避免不可运行的队首占满候选窗口。
+const runnableProject = `(status IN ('RUNNING', 'REVIEWING') OR (status = 'BLOCKED' AND blocked_reason = 'reviewer_unavailable'))`;
+const eligibleJob = `status = 'pending' AND available_at <= ?
       AND (SELECT status FROM teams WHERE team_id = jobs.team_id) = 'active'
       AND (SELECT status FROM bots WHERE bot_id = jobs.target_bot_id) = 'active'
       AND EXISTS (SELECT 1 FROM team_bot_roles r WHERE r.team_id = jobs.team_id
@@ -199,6 +191,17 @@ function claimSql() {
              FROM teams WHERE team_id = jobs.team_id)
         ELSE 1
       END) = 1`;
+
+function claimSql() {
+  // 租约、团队/Bot 状态、Bot 全局并发、团队角色并发、同仓写入和预算都在同一条件更新中核对。
+  return `UPDATE jobs
+    SET status = 'claimed',
+        lease_generation = lease_generation + 1,
+        lease_owner = ?,
+        lease_expires_at = ?,
+        updated_at = ?
+    WHERE job_id = ?
+      AND ${eligibleJob}`;
 }
 
 /**
@@ -280,7 +283,32 @@ export class WorkflowService {
     }));
   }
 
-  async createProject({
+  async createProject(args) {
+    const { ops, projectId } = await this._projectOps(args);
+    await this.db.transaction(ops);
+    return this.getProjectView(projectId, args.scope);
+  }
+
+  // 计划在内存中构建，只有所有校验通过后才一次提交，避免 Worker 看见部分工作项。
+  async createPlan(args, items) {
+    const { ops, projectId, team } = await this._projectOps(args);
+    const project = { project_id: projectId, requirement_version: 1 };
+    const ids = new Map();
+    for (const item of items) {
+      const dependsOn = item.dependsOn.map(key => ids.get(key));
+      const work = await this._workItemOps({ ...item, actor: args.actor, dependsOn }, team, project, !dependsOn.length);
+      ids.set(item.key, work.workItemId);
+      ops.push(...work.ops);
+    }
+    await this.db.transaction(ops);
+    return {
+      project: await this.getProjectView(projectId, args.scope),
+      workItems: await Promise.all([...ids.values()].map(id => this.getWorkItemView(id))),
+      keyToWorkItemId: Object.fromEntries(ids),
+    };
+  }
+
+  async _projectOps({
     teamId, scope, actor, title, requirement, budgetLimitUsd = 0, threadRootMessageId = null, managerRun, intake,
   } = {}) {
     const team = await this.teams.requireOwner({ teamId, scope, actor });
@@ -291,16 +319,18 @@ export class WorkflowService {
     const at = this.now();
     const ops = [
       {
-        method: 'run',
+        method: 'assertChange',
+        message: '团队配置已变化，请重新派单',
         sql: `INSERT INTO projects (
           project_id, team_id, requester_user_id, chat_id, thread_root_message_id,
           title, requirement_text, requirement_version, budget_limit_usd,
           budget_reserved_usd, budget_spent_usd, status, status_version,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 0, 0, 'PLANNING', 1, ?, ?)`,
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, 0, 'PLANNING', 1, ?, ?
+          FROM teams WHERE team_id=? AND config_version=?`,
         params: [
           projectId, team.teamId, team.ownerUserId, team.chatId, threadRootMessageId,
-          cleanTitle, cleanRequirement, budget, at, at,
+          cleanTitle, cleanRequirement, budget, at, at, team.teamId, team.configVersion,
         ],
       },
       eventOp({
@@ -352,19 +382,11 @@ export class WorkflowService {
         params: [cost ?? 0, cost, cost, projectId],
       });
     }
-    await this.db.transaction(ops);
-    return this.getProjectView(projectId, scope);
+    return { ops, projectId, team };
   }
 
-  async createWorkItem({
-    teamId, scope, actor, projectId,
-    title, objective, workerBotId, reviewerBotIds = [], reviewMode = 'single',
-    requiredCapabilities = [], repository = null, baseRevision = null,
-    allowedPaths = [], constraints = [], acceptance = [], exactOutput = null,
-    maxExecutionMinutes = 30, maxReworks = 2,
-    estimatedCostUsd = 0, reviewEstimatedCostUsd = 0,
-    dependsOn = [],
-  } = {}) {
+  async createWorkItem(args = {}) {
+    const { teamId, scope, actor, projectId } = args;
     const team = await this.teams.requireDispatcher({ teamId, scope, actor });
     const project = await this.db.get('SELECT * FROM projects WHERE project_id = ?', [projectId]);
     if (!project || project.team_id !== team.teamId) {
@@ -373,6 +395,28 @@ export class WorkflowService {
     if (PROJECT_TERMINAL.has(project.status)) {
       throw new CollabError(`项目状态 ${project.status} 不允许新增工作项`, 'project_closed');
     }
+    let ready = true;
+    for (const depId of jsonList(args.dependsOn, 'dependsOn')) {
+      const dep = await this.db.get('SELECT project_id, status FROM work_items WHERE work_item_id = ?', [depId]);
+      if (!dep || dep.project_id !== projectId) {
+        throw new CollabError('依赖工作项不存在或不在同一项目', 'invalid_dependency');
+      }
+      if (dep.status !== 'ACCEPTED') ready = false;
+    }
+    const { ops, workItemId } = await this._workItemOps(args, team, project, ready);
+    await this.db.transaction(ops);
+    return this.getWorkItemView(workItemId);
+  }
+
+  async _workItemOps({
+    actor,
+    title, objective, workerBotId, reviewerBotIds = [], reviewMode = 'single',
+    requiredCapabilities = [], repository = null, baseRevision = null,
+    allowedPaths = [], constraints = [], acceptance = [], exactOutput = null,
+    maxExecutionMinutes = 30, maxReworks = 2,
+    estimatedCostUsd = 0, reviewEstimatedCostUsd = 0,
+    dependsOn = [],
+  }, team, project, ready) {
     const cleanTitle = required(title, 'title');
     const cleanObjective = required(objective, 'objective');
     if (exactOutput !== null) required(exactOutput, 'exactOutput');
@@ -406,12 +450,6 @@ export class WorkflowService {
     const estimated = money(estimatedCostUsd, 'estimatedCostUsd');
     const reviewEstimated = money(reviewEstimatedCostUsd, 'reviewEstimatedCostUsd');
     const deps = jsonList(dependsOn, 'dependsOn');
-    for (const depId of deps) {
-      const dep = await this.db.get('SELECT project_id, status FROM work_items WHERE work_item_id = ?', [depId]);
-      if (!dep || dep.project_id !== project.project_id) {
-        throw new CollabError('依赖工作项不存在或不在同一项目', 'invalid_dependency');
-      }
-    }
     const workItemId = newId('item');
     const attemptId = newId('attempt');
     const jobId = newId('job');
@@ -438,12 +476,6 @@ export class WorkflowService {
       estimatedCostUsd: estimated,
       reviewEstimatedCostUsd: reviewEstimated,
     };
-    const depsAccepted = [];
-    for (const depId of deps) {
-      const dep = await this.db.get('SELECT status FROM work_items WHERE work_item_id = ?', [depId]);
-      depsAccepted.push(dep.status === 'ACCEPTED');
-    }
-    const ready = depsAccepted.every(Boolean);
     const payload = {
       workItemId,
       attemptId,
@@ -517,8 +549,7 @@ export class WorkflowService {
         payload: { status: ready ? 'READY' : 'CREATED' }, now: at,
       }),
     ];
-    await this.db.transaction(ops);
-    return this.getWorkItemView(workItemId);
+    return { ops, workItemId };
   }
 
   async addDependency({
@@ -592,7 +623,9 @@ export class WorkflowService {
     const now = this.now();
     const candidates = await this.db.all(
       `SELECT * FROM jobs
-       WHERE target_bot_id = ? AND status = 'pending' AND available_at <= ?
+       WHERE target_bot_id = ? AND ${eligibleJob}
+         AND EXISTS (SELECT 1 FROM projects WHERE project_id = jobs.project_id AND ${runnableProject}
+           AND budget_spent_usd + budget_reserved_usd + jobs.estimated_cost_usd <= budget_limit_usd + 0.000001)
          AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.work_item_id = jobs.work_item_id AND w.status = 'CREATED')
        ORDER BY available_at, created_at, rowid LIMIT 20`,
       [target, now],
@@ -608,8 +641,7 @@ export class WorkflowService {
           sql: `UPDATE projects
                 SET budget_reserved_usd = budget_reserved_usd + ?, updated_at = ?
                 WHERE project_id = ?
-                  AND (status IN ('PLANNING', 'RUNNING', 'REVIEWING')
-                       OR (status = 'BLOCKED' AND blocked_reason = 'reviewer_unavailable'))
+                  AND ${runnableProject}
                   AND budget_spent_usd + budget_reserved_usd + ? <= budget_limit_usd + 0.000001`,
           params: [reserve, now, job.project_id, reserve],
           message: 'budget_exhausted',

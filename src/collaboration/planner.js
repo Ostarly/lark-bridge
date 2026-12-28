@@ -73,74 +73,40 @@ function normalizePlan(plan) {
   };
 }
 
-/**
- * 校验并落地 Manager 计划。先完整校验依赖与字段结构，再按拓扑顺序创建项目与工作项；
- * 中途失败时尽力取消已创建项目，避免留下半派发状态。
- */
 export async function dispatchPlan({ workflow, teamId, scope, actor, plan, managerRun, intake } = {}) {
   const normalized = normalizePlan(plan);
   const team = await workflow.teams.getTeamView(teamId, scope);
-  const project = await workflow.createProject({
-    teamId,
-    scope,
-    actor,
-    title: normalized.title,
-    requirement: normalized.requirement,
-    budgetLimitUsd: normalized.budgetLimitUsd,
-    threadRootMessageId: normalized.threadRootMessageId,
-    managerRun,
-    intake,
+  const items = normalized.workItems.map(item => {
+    const workerBotId =
+      item.workerBotId || item.worker_bot_id || (team.workerBotIds.length ? team.workerBotIds[0] : undefined);
+    const reviewers =
+      item.reviewerBotIds ?? item.reviewer_bot_ids ??
+      team.reviewerBotIds.filter((botId) => botId !== workerBotId);
+    return {
+      key: item.key, dependsOn: item.dependsOn,
+      title: item.title || item.objective || item.key,
+      objective: item.objective || item.title || item.key,
+      workerBotId,
+      reviewerBotIds: reviewers,
+      reviewMode: item.reviewMode ?? item.review_mode ?? team.policy.reviewMode,
+      requiredCapabilities: item.requiredCapabilities ?? item.required_capabilities ?? [],
+      repository: item.repository ?? null,
+      baseRevision: item.baseRevision ?? item.base_revision ?? null,
+      allowedPaths: item.allowedPaths ?? item.allowed_paths ?? [],
+      constraints: item.constraints ?? [],
+      acceptance: item.acceptance ?? [],
+      exactOutput: item.exactOutput,
+      maxExecutionMinutes: item.maxExecutionMinutes ?? item.max_execution_minutes ?? 30,
+      maxReworks: item.maxReworks ?? item.max_reworks ?? 2,
+      estimatedCostUsd: item.estimatedCostUsd ?? item.estimated_cost_usd ?? 0,
+      reviewEstimatedCostUsd: item.reviewEstimatedCostUsd ?? item.review_estimated_cost_usd ?? 0,
+    };
   });
-  const ids = new Map();
-  const created = [];
-  try {
-    for (const item of normalized.workItems) {
-      const workerBotId =
-        item.workerBotId || item.worker_bot_id || (team.workerBotIds.length ? team.workerBotIds[0] : undefined);
-      const reviewers =
-        item.reviewerBotIds ?? item.reviewer_bot_ids ??
-        team.reviewerBotIds.filter((botId) => botId !== workerBotId);
-      const workItem = await workflow.createWorkItem({
-        teamId,
-        scope,
-        actor,
-        projectId: project.projectId,
-        title: item.title || item.objective || item.key,
-        objective: item.objective || item.title || item.key,
-        workerBotId,
-        reviewerBotIds: reviewers,
-        reviewMode: item.reviewMode ?? item.review_mode ?? team.policy.reviewMode,
-        requiredCapabilities: item.requiredCapabilities ?? item.required_capabilities ?? [],
-        repository: item.repository ?? null,
-        baseRevision: item.baseRevision ?? item.base_revision ?? null,
-        allowedPaths: item.allowedPaths ?? item.allowed_paths ?? [],
-        constraints: item.constraints ?? [],
-        acceptance: item.acceptance ?? [],
-        exactOutput: item.exactOutput,
-        maxExecutionMinutes: item.maxExecutionMinutes ?? item.max_execution_minutes ?? 30,
-        maxReworks: item.maxReworks ?? item.max_reworks ?? 2,
-        estimatedCostUsd: item.estimatedCostUsd ?? item.estimated_cost_usd ?? 0,
-        reviewEstimatedCostUsd: item.reviewEstimatedCostUsd ?? item.review_estimated_cost_usd ?? 0,
-        dependsOn: item.dependsOn.map((dep) => ids.get(dep)).filter(Boolean),
-      });
-      ids.set(item.key, workItem.workItemId);
-      created.push(workItem);
-    }
-  } catch (err) {
-    try {
-      await workflow.cancelProject({
-        teamId, scope, actor, projectId: project.projectId, reason: `plan_failed:${err.message}`,
-      });
-    } catch {
-      // 取消失败不掩盖原始错误。
-    }
-    throw err;
-  }
-  return {
-    project: await workflow.getProjectView(project.projectId, scope),
-    workItems: created,
-    keyToWorkItemId: Object.fromEntries(ids),
-  };
+  return workflow.createPlan({
+    teamId, scope, actor, managerRun, intake,
+    title: normalized.title, requirement: normalized.requirement,
+    budgetLimitUsd: normalized.budgetLimitUsd, threadRootMessageId: normalized.threadRootMessageId,
+  }, items);
 }
 
 /** 让 Manager Bot 在独立会话中生成计划并落地；Manager 结束不等待后续执行。 */
@@ -167,6 +133,7 @@ export async function dispatchRequirement({
   const startedAt = workflow.now();
   const result = await executeManager({
     role: 'manager',
+    timeoutMs: 5 * 60_000,
     team,
     sessionKey,
     prompt,

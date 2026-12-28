@@ -8,7 +8,7 @@ import { openDatabase } from '../src/db/client.js';
 import { ArtifactStore } from '../src/collaboration/artifacts.js';
 import { OutboxDeliveryWorker } from '../src/collaboration/delivery.js';
 import { OutboxService } from '../src/collaboration/outbox.js';
-import { dispatchRequirement } from '../src/collaboration/planner.js';
+import { dispatchPlan, dispatchRequirement } from '../src/collaboration/planner.js';
 import { CollaborationRunner } from '../src/collaboration/runner.js';
 import { TeamService } from '../src/collaboration/teams.js';
 import { WorkflowService } from '../src/collaboration/workflow.js';
@@ -327,6 +327,7 @@ test('E：Manager 派单后退出，双 Runtime Worker/Reviewer 在独立会话�
     executeManager: async (ctx) => {
       managerCalls.push(ctx);
       assert.equal(ctx.role, 'manager');
+      assert.equal(ctx.timeoutMs, 300_000);
       assert.match(ctx.sessionKey, /:manager:plan:/);
       return { costUsd: 0.25, text: `\`\`\`json\n${JSON.stringify(plan)}\n\`\`\`` };
     },
@@ -710,4 +711,56 @@ test('末片已获回执后中断，三个投递器并发恢复只收尾一次�
   assert.equal((await workflow.getProjectView(project.projectId, SCOPE)).status, 'DELIVERED');
   assert.equal((await workflow.listEvents(project.projectId)).filter((e) => e.type === 'project.delivered').length, 1);
   assert.equal(await outbox.claimNext(), null);
+});
+
+
+test('暂停和超预算项目占满前 20 条时仍能领取后续任务', async t => {
+  const { workflow, teams } = await setup(t);
+  const { teamId } = await createTeam(teams);
+  const ctx = { teamId, scope: SCOPE, actor: ACTOR_OWNER };
+  const create = async (title, n, budgetLimitUsd) => {
+    const { projectId } = await workflow.createProject({ ...ctx, title, requirement: title, budgetLimitUsd });
+    for (let i = 0; i < n; i++) await workflow.createWorkItem({ ...ctx, projectId, title, objective: title,
+      workerBotId: 'bot_b', reviewerBotIds: ['bot_d'], estimatedCostUsd: 1 });
+    return projectId;
+  };
+  await workflow.pauseProject({ ...ctx, projectId: await create('暂停', 20, 10) });
+  await create('预算不足', 20, 0);
+  const next = await create('正常', 1, 10);
+  assert.equal((await workflow.claimJob({ botId: 'bot_b' }))?.projectId, next);
+});
+
+test('计划末项失败时没有可见项目或提前派出的任务，成功时依赖保持锁定', async t => {
+  const { workflow, teams, db } = await setup(t);
+  const { teamId } = await createTeam(teams);
+  const dispatch = last => dispatchPlan({ workflow, teamId, scope: SCOPE, actor: ACTOR_OWNER,
+    plan: { requirement: 'plan', workItems: [{ key: 'one' }, { key: 'two', dependsOn: ['one'], ...last }] } });
+  await assert.rejects(dispatch({ requiredCapabilities: ['missing'] }), { code: 'capability_missing' });
+  for (const table of ['projects', 'work_items', 'attempts', 'jobs', 'events']) {
+    assert.equal((await db.get(`SELECT COUNT(*) n FROM ${table}`)).n, 0, table);
+  }
+  const { workItems, keyToWorkItemId } = await dispatch({});
+  assert.deepEqual(workItems.map(w => w.status), ['READY', 'CREATED']);
+  assert.equal((await workflow.claimJob({ botId: 'bot_b' })).workItemId, keyToWorkItemId.one);
+  assert.equal(await workflow.claimJob({ botId: 'bot_b' }), null);
+});
+
+test('停止期间等在途任务完成，Runner 与 Outbox 均不再领取下一项', async () => {
+  for (const kind of ['runner', 'delivery']) {
+    const queue = [1, 2];
+    const claim = async () => queue.shift();
+    const worker = kind === 'runner'
+      ? new CollaborationRunner({ workflow: { claimJob: claim }, db: {}, botId: 'b', execute() {}, artifactStore: { rootDir: '.' } })
+      : new OutboxDeliveryWorker({ outbox: { claimNext: claim }, workflow: {}, send() {} });
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    worker[kind === 'runner' ? 'runJob' : '_deliver'] = async () => {
+      entered.resolve(); await release.promise; return { status: 'confirmed' };
+    };
+    worker.start(); await entered.promise;
+    const draining = worker.stop();
+    release.resolve(); await draining;
+    await worker.tick();
+    assert.deepEqual(queue, [2]);
+    assert.equal(worker.running, false);
+  }
 });

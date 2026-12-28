@@ -15,6 +15,7 @@ export function createRuntimeExecutor({
   if (!runtime?.runTask) throw new Error('createRuntimeExecutor 需要 agent runtime');
   const sessions = new SessionStore(join(stateDir, 'collaboration', 'collab-sessions.json'));
   const active = new Map();
+  let closing = false;
 
   async function execute(ctx) {
     const token = randomBytes(16).toString('hex');
@@ -37,6 +38,7 @@ export function createRuntimeExecutor({
         state.pricing = undefined;
       }
     }
+    if (closing) throw new Error('协作运行已停止');
     const runCtx = {
       taskOnly: true,
       delegated,
@@ -155,6 +157,7 @@ export function createRuntimeExecutor({
     for (const item of active.values()) if (item.jobId === jobId) item.stop();
   };
   execute.stopAll = () => {
+    closing = true;
     for (const item of active.values()) {
       try { item.stop?.(); } catch { /* 尽力停止 */ }
     }

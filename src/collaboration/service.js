@@ -303,10 +303,9 @@ export async function createCollaborationService({
     async stop() {
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       heartbeatTimer = null;
-      runner.stop();
-      delivery.stop();
+      const draining = [runner.stop(), delivery.stop()];
       execute.stopAll?.();
-      await Promise.all([recovering, progress.stop(), delegation.stop()]);
+      await Promise.allSettled([...draining, recovering, progress.stop(), delegation.stop()]);
       await db.close().catch(() => {});
     },
   };

@@ -148,14 +148,14 @@ export class CollaborationRunner {
     this.pollIntervalMs = pollIntervalMs;
     this.leaseMs = leaseMs;
     this.workRoot = workRoot || this.isolation.isolatedWorkspaceRoot || join(artifactStore.rootDir, 'work');
-    this.stopped = true;
+    this.stopped = null; // 未启动定时器时也支持手动 tick。
     this.timer = null;
     this.running = false;
     this._again = false;
   }
 
   start() {
-    if (!this.stopped) return;
+    if (this.stopped === false) return;
     this.stopped = false;
     this.timer = setInterval(() => {
       void this.tick().catch((err) => this._log('warn', '协作 Runner tick 失败', { error: err.message }));
@@ -168,10 +168,11 @@ export class CollaborationRunner {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    return this.inflight;
   }
 
   async wake() {
-    if (this.stopped) return null;
+    if (this.stopped !== false) return null;
     return this.tick();
   }
 
@@ -206,15 +207,18 @@ export class CollaborationRunner {
     }
   }
 
-  async tick() {
-    if (this.running) {
-      this._again = true;
-      return null;
-    }
+  tick() {
+    if (this.stopped) return Promise.resolve({ processed: 0, skipped: true });
+    if (this.running) return Promise.resolve({ processed: 0, skipped: true });
+    this.inflight = this._drain();
+    return this.inflight;
+  }
+
+  async _drain() {
     this.running = true;
     let processed = 0;
     try {
-      while (true) {
+      while (!this.stopped) {
         let job;
         try {
           job = await this.workflow.claimJob({ botId: this.botId, leaseMs: this.leaseMs });

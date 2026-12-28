@@ -30,12 +30,12 @@ export class OutboxDeliveryWorker {
     this.pollIntervalMs = pollIntervalMs;
     this.onDelivered = onDelivered;
     this.timer = null;
-    this.stopped = true;
+    this.stopped = null; // 未启动定时器时也支持手动 tick。
     this.running = false;
   }
 
   start() {
-    if (!this.stopped) return;
+    if (this.stopped === false) return;
     this.stopped = false;
     this.timer = setInterval(() => {
       void this.tick().catch((err) => this._log('warn', 'Outbox tick 失败', { error: err.message }));
@@ -48,19 +48,26 @@ export class OutboxDeliveryWorker {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    return this.inflight;
   }
 
   _log(level, message, fields = {}) {
     if (this.log && typeof this.log[level] === 'function') this.log[level](message, fields);
   }
 
-  async tick() {
-    if (this.running) return { processed: 0, skipped: true };
+  tick() {
+    if (this.stopped) return Promise.resolve({ processed: 0, skipped: true });
+    if (this.running) return Promise.resolve({ processed: 0, skipped: true });
+    this.inflight = this._drain();
+    return this.inflight;
+  }
+
+  async _drain() {
     this.running = true;
     let processed = 0;
     const results = [];
     try {
-      while (true) {
+      while (!this.stopped) {
         const record = await this.outbox.claimNext();
         if (!record) break;
         processed += 1;
