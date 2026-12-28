@@ -89,7 +89,7 @@ export function createTaskRunner({ runtime, store, log }) {
   }) {
     const recordSession = (id) => store.patch(ctx.scope, {
       sessionId: id, cwd, agentType: runtime.type,
-      ...(ctx.taskOnly || store.get?.(ctx.scope)?.taskOnly ? { taskOnly: Boolean(ctx.taskOnly) } : {}),
+      ...(ctx.taskOnly || store.get?.(ctx.scope)?.taskOnly ? { taskOnly: Boolean(ctx.taskOnly), pluginId: ctx.pluginRoute?.id ?? null } : {}),
     });
     const handleEvent = (evt) => {
       if (evt?.type === 'session' && evt.sessionId) {

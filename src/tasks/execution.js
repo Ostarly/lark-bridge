@@ -39,7 +39,10 @@ export async function executeTask({ active, timeouts, start, onStarted, log, lab
 
   try {
     const run = start(onEvent);
-    active.stop = () => run.stop();
+    active.stop = () => {
+      active.pluginAbort?.abort();
+      run.stop();
+    };
     if (active.stopping) active.stop();
     try {
       if (run.pid) onStarted(run);
@@ -53,6 +56,7 @@ export async function executeTask({ active, timeouts, start, onStarted, log, lab
     exit = { code: null, spawnError: errorMessage(err) };
   } finally {
     finished = true;
+    active.pluginAbort?.abort();
     clearInterval(timer);
     active.stop = null;
   }

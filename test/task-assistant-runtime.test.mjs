@@ -573,3 +573,77 @@ test('plugin tick：同群根失效/错群不降级；阻塞兼计逾期/明日�
     temp.cleanup();
   }
 });
+
+
+test('运行中绑定暂时失效，恢复后仍能按原定时器巡检', async t => {
+  const temp = makeTemp();
+  t.after(temp.cleanup);
+  const bindings = { oc_a: { profile: 'profile-a', appId: 'cli_a' } };
+  writeBindings(temp.rootDir, bindings);
+  writeState(temp, { oc_a: { associations: { g: makeAssociation('g', 'om_root') }, plans: {} } });
+  const channel = new FakeChannel(() => ({ code: 0, data: { task: makeTask('g', { completed_at: '1' }) } }));
+  const plugin = createPlugin(makeContext(temp, channel, { oc_a: { enabled: true } }));
+  t.after(() => plugin.stop());
+  const now = ms('2026-12-23T10:00:00+08:00');
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now });
+  plugin.start();
+  writeBindings(temp.rootDir, {});
+  await plugin.tick(now);
+  assert.equal(channel.requests.length, 0);
+  writeBindings(temp.rootDir, bindings);
+  t.mock.timers.tick(300000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(channel.requests.length, 1);
+});
+
+test('日报和催办仅在根消息读取暂时失败时释放占位，回执不明不重试', async t => {
+  const temp = makeTemp();
+  t.after(temp.cleanup);
+  writeBindings(temp.rootDir, { oc_a: { profile: 'profile-a', appId: 'cli_a' } });
+  writeState(temp, { oc_a: { associations: { g: makeAssociation('g', 'om_root') }, plans: {} } });
+  let reads = 0, posts = 0;
+  const channel = new FakeChannel(req => {
+    if (req.url.includes('/tasks/')) return { code: 0, data: { task: makeTask('g') } };
+    if (req.method === 'POST') { posts++; throw new Error('reply timeout'); }
+    if (++reads <= 2) throw new Error('lookup timeout');
+    return { code: 0, data: { items: [{ chat_id: 'oc_a', message_id: 'om_root' }] } };
+  });
+  const group = { enabled: true, report: { chatId: 'oc_a', rootMessageId: 'om_root', time: '10:00' } };
+  const plugin = createPlugin(makeContext(temp, channel, { oc_a: group }));
+  t.after(() => plugin.stop());
+  const now = ms('2026-12-23T10:00:00+08:00');
+  await plugin.tick(now);
+  assert.equal(posts, 0);
+  await plugin.tick(now + 300000);
+  assert.equal(posts, 2);
+  await plugin.tick(now + 600000);
+  assert.equal(posts, 2);
+});
+
+test('跨群巡检合并同群重入，限制总回读数，等待期间撤销绑定则跳过', async t => {
+  const temp = makeTemp();
+  t.after(temp.cleanup);
+  const ids = ['oc_a', 'oc_b', 'oc_c'];
+  const bindings = Object.fromEntries(ids.map(id => [id, { profile: 'profile-a', appId: 'cli_a' }]));
+  writeBindings(temp.rootDir, bindings);
+  writeState(temp, Object.fromEntries(ids.map(id => [id, { plans: {}, associations:
+    Object.fromEntries([1, 2, 3, 4].map(n => [id + n, makeAssociation(id + n, 'om_root')])) }])));
+  const gate = deferred();
+  const channel = new FakeChannel(async req => {
+    await gate.promise;
+    const guid = req.url.split('/').at(-1);
+    return { code: 0, data: { task: makeTask(guid, { completed_at: '1' }) } };
+  });
+  const groups = Object.fromEntries(ids.map(id => [id, { enabled: true }]));
+  const plugin = createPlugin(makeContext(temp, channel, groups));
+  t.after(() => plugin.stop());
+  const now = ms('2026-12-23T10:00:00+08:00');
+  const jobs = [plugin.tick(now), plugin.tick(now)];
+  await new Promise(resolve => setImmediate(resolve));
+  const before = channel.requests.map(r => r.url.split('/').at(-1));
+  writeBindings(temp.rootDir, { oc_a: bindings.oc_a, oc_b: bindings.oc_b });
+  gate.resolve();
+  await Promise.all(jobs);
+  assert.deepEqual(before.sort(), ['oc_a1', 'oc_a2', 'oc_a3', 'oc_a4', 'oc_b1', 'oc_b2', 'oc_b3', 'oc_b4']);
+  assert.equal(channel.requests.length, 8);
+});

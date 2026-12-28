@@ -27,6 +27,7 @@ export function createRunContext({
     linear: ctx.linear ?? null,
     directOwnerMessageId: ctx.directOwnerMessageId,
     requestText: (ctx.taskText ?? ctx.msg.content ?? '').trim().slice(0, 20000),
+    pluginSignal: active.pluginAbort?.signal,
     pluginContext,
     pluginTools,
     guestAccessCheck: () => {

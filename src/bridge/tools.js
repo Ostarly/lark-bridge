@@ -49,22 +49,17 @@ export function buildPluginRunContext(ctx) {
   });
 }
 
-const TASK_TOOLS = new Set([
-  'task_summary', 'task_create', 'task_query', 'task_update', 'task_confirm_delete',
-  'task_assigned_query', 'task_assigned_update',
-]);
-
-// 直接调用注册表的只读入口，沿用队列、停用、卡片和终态处理。不把任务正文交给模型。
-export function startSummary({ runCtx, pluginRegistry, onEvent }) {
+// 路由明确指定的无参数工具可以直接执行，无需把业务正文交给模型。
+export function startDirectTool({ runCtx, pluginRegistry, onEvent, route }) {
   let stopped = false;
   const guest = runCtx.role === 'guest';
-  const allowed = () => !stopped && (!guest || runCtx.guestAccessCheck());
+  const allowed = () => !stopped && !runCtx.pluginSignal?.aborted && (!guest || runCtx.guestAccessCheck());
   const done = (async () => {
     try {
-      if (allowed() && runCtx.pluginTools.some((tool) => tool.name === 'task_summary')) {
-        const context = Object.freeze({ ...runCtx.pluginContext, guestAccessCheck: allowed });
-        const result = guest ? await pluginRegistry.handleGuestTool(context, 'task_summary', {})
-          : await pluginRegistry.handleTool(context, 'task_summary', {});
+      if (allowed() && runCtx.pluginTools.some((tool) => tool.name === route.direct)) {
+        const context = Object.freeze({ ...runCtx.pluginContext, signal: runCtx.pluginSignal, guestAccessCheck: allowed });
+        const result = guest ? await pluginRegistry.handleGuestTool(context, route.direct, {})
+          : await pluginRegistry.handleTool(context, route.direct, {});
         if (allowed() && result?.ok && typeof result.text === 'string' && result.text.trim()) {
           onEvent({ type: 'final', text: result.text, reason: { kind: 'completed' } });
           return { code: 0 };
@@ -73,12 +68,12 @@ export function startSummary({ runCtx, pluginRegistry, onEvent }) {
     } catch {
       // 不向群聊透传接口响应或插件异常。
     }
-    return { spawnError: '本群任务功能暂不可用或未授权，请稍后重试。' };
+    return { spawnError: route.unavailable ?? '插件暂不可用或未授权。' };
   })();
   return { done, stop() { stopped = true; } };
 }
 
-export function toolsForRun({ ctx, pluginContext, pluginRegistry, access, taskGroup, intent }) {
+export function toolsForRun({ ctx, pluginContext, pluginRegistry, access }) {
   let pluginTools = [];
   if (
     pluginContext?.role === 'owner' &&
@@ -110,12 +105,6 @@ export function toolsForRun({ ctx, pluginContext, pluginRegistry, access, taskGr
       pluginTools = [];
     }
   }
-  if (taskGroup && !ctx.taskOnly) {
-    pluginTools = pluginTools.filter(({ name }) => !TASK_TOOLS.has(name));
-  } else if (ctx.taskOnly) {
-    const names = ctx.guest ? ['task_assigned_query', 'task_assigned_update']
-      : ['task_create', 'task_query', 'task_update', 'task_confirm_delete'];
-    pluginTools = pluginTools.filter(({ name }) => intent === 'summary' ? name === 'task_summary' : names.includes(name));
-  }
-  return pluginTools;
+  if (!ctx.pluginRoute) return pluginTools;
+  return pluginTools.filter(({ name }) => ctx.pluginRoute.tools?.includes(name));
 }

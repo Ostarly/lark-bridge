@@ -664,3 +664,71 @@ test('停止等待有界：超时明确失败，其他正常实例仍清理，�
   assert.equal(lateStop, 1);
   assert.deepEqual(registry.toolsForRun(directRun), []);
 });
+
+
+test('慢工厂不影响其他插件，启动超时后只清理晚到实例', async () => {
+  const gate = deferred();
+  const events = [];
+  const registry = createPluginRegistry({ startTimeoutMs: 40, entries: [
+    { id: 'slow', enabled: true, load: () => gate.promise },
+    { id: 'ok', enabled: true, load: () => ({ toolsForRun: () => [{ name: 'ok' }] }) },
+  ] });
+  const started = registry.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(registry.running('ok'), true);
+  await started;
+  assert.equal(registry.running('slow'), false);
+  gate.resolve({ start: () => events.push('start'), stop: () => events.push('stop') });
+  await registry.stop();
+  assert.deepEqual(events, ['stop']);
+});
+
+test('单插件描述超限或循环引用不影响其他插件', async () => {
+  const circular = {}; circular.self = circular;
+  const registry = createPluginRegistry({ entries: ['good', 'large', 'bad'].map(id => ({
+    id, enabled: true, load: () => ({ toolsForRun: () => [{ name: id,
+      description: id === 'large' ? 'z'.repeat(65536) : id, ...(id === 'bad' ? { circular } : {}) }] }),
+  })) });
+  await registry.start();
+  assert.deepEqual(registry.toolsForRun(directRun).map(t => t.name), ['good']);
+  await registry.stop();
+});
+
+test('工具合计超限时整组跳过，后续小插件仍可用，调用时沿用下发规则', async t => {
+  const entries = ['first', 'second', 'small'].map(id => ({
+    id, enabled: true, guestTools: [id], load: () => ({
+      toolsForRun: () => [{ name: id, description: '字'.repeat(id === 'small' ? 10 : 12000),
+        inputSchema: { type: 'object', properties: {} } }],
+      handleTool: () => id,
+    }),
+  }));
+  const registry = createPluginRegistry({ entries });
+  await registry.start();
+  t.after(() => registry.stop());
+  for (const role of ['owner', 'guest']) {
+    const run = { ...directRun, role };
+    const tools = registry.toolsForRun(run);
+    assert.deepEqual(tools.map(t => t.name), ['first', 'small']);
+    assert.ok(Buffer.byteLength(JSON.stringify(tools)) <= 65536);
+    assert.equal(await registry.handleTool(run, 'small', {}), 'small');
+    await assert.rejects(registry.handleTool(run, 'second', {}), { code: 'unknown_tool' });
+  }
+});
+
+test('启动超时中止已创建的实例，迟到的 start 不得重新上线', async () => {
+  const gate = deferred();
+  const events = [];
+  const registry = createPluginRegistry({ startTimeoutMs: 20, entries: [{
+    id: 'late', enabled: true, load: () => ({
+      start: () => gate.promise, abort: () => events.push('abort'), stop: () => events.push('stop'),
+    }),
+  }] });
+  await registry.start();
+  assert.deepEqual(registry.healthIssues(), ['插件 late 启动超时']);
+  assert.deepEqual(events, ['abort']);
+  gate.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(registry.running('late'), false);
+  await registry.stop();
+  assert.deepEqual(events, ['abort', 'stop']);
+});

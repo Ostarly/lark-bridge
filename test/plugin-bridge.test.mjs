@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { AccessStore } from '../src/access.js';
 import { ApprovalManager } from '../src/approvals.js';
+import { selectRoute } from '../src/tasks/intent.js';
+import * as notice from '../docs/plugins/examples/notice.js';
+import * as taskRoute from '../plugins/routes/task-assistant.js';
 import { createBridge } from '../src/bridge.js';
 import { startGuardServer } from '../src/guard-server.js';
 import { createPlugins } from '../src/plugins/loader.js';
@@ -134,7 +137,7 @@ function gatedRunTaskFactory(calls, releases) {
   };
 }
 
-async function setupBridge({ pluginRegistry, runTaskFactory, relaySecret = null, groupOnFinish = 'off' } = {}) {
+async function setupBridge({ pluginRegistry, runTaskFactory, relaySecret = null, groupOnFinish = 'off', maxTurnMinutes = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'lb-plugin-bridge-'));
   const channel = new FakeChannel();
   const store = new SessionStore(join(dir, 'sessions.json'));
@@ -153,7 +156,7 @@ async function setupBridge({ pluginRegistry, runTaskFactory, relaySecret = null,
       attachments: { maxInboundMb: 50, maxOutboundMb: 50, maxTotalMb: 100, maxPerMessage: 10, ttlDays: 7 },
       notify: { groupOnFinish },
       relay: { enabled: Boolean(relaySecret) },
-      timeouts: { idleMinutes: 0, maxTurnMinutes: 0 },
+      timeouts: { idleMinutes: 0, maxTurnMinutes },
     },
     channel,
     agent: makeAgent(factory(calls, releases)),
@@ -163,7 +166,7 @@ async function setupBridge({ pluginRegistry, runTaskFactory, relaySecret = null,
     guardUrl: 'http://127.0.0.1:1',
     pricing: null,
     activeRuns: null,
-    timeouts: { idleMinutes: 0, maxTurnMinutes: 0 },
+    timeouts: { idleMinutes: 0, maxTurnMinutes },
     profile: 'test',
     stateDir: dir,
     relaySecret,
@@ -1218,8 +1221,8 @@ test('群验收：汇总仅调用一次插件，停用不退回模型；建任�
   const invoked = [];
   let available = true;
   const registry = {
-    taskConfigured: () => true,
-    toolsForRun: () => available ? tools : [],
+    routeForRun: (run, saved) => selectRoute([{ id: 'task-assistant', policy: taskRoute, settings: { ok: false } }], run, saved),
+    toolsForRun: run => available ? tools.filter(t => run.pluginId || t.name === 'other_tool') : [],
     handleTool: async (run, name) => {
       invoked.push([run.senderId, name]);
       return { ok: true, text: '已核实 1 项' };
@@ -1261,7 +1264,7 @@ test('任务卡：短成功只发结果，普通对话、失败、终态更新�
   let elapsed = 0;
   t.mock.method(Date, 'now', () => clock() + elapsed);
   const registry = {
-    taskConfigured: () => true,
+    routeForRun: (run, saved) => selectRoute([{ id: 'task-assistant', policy: taskRoute, settings: { ok: false } }], run, saved),
     toolsForRun: () => ['task_summary', 'task_create'].map(name => ({ name, description: name, inputSchema: VALID_SCHEMA })),
     handleTool: async () => {
       if (slow) elapsed += 60_000;
@@ -1306,4 +1309,192 @@ test('任务卡：短成功只发结果，普通对话、失败、终态更新�
   slow = true;
   await send('总结今日任务');
   assert.match(env.channel.sent[4].input.text, /跑完了/);
+});
+
+function pluginProfile(t, ids) {
+  const rootDir = mkdtempSync(join(tmpdir(), 'lb-plugins-'));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  const stateDir = join(rootDir, 'state');
+  const pluginsRoot = join(rootDir, 'plugins');
+  const identity = { profile: 'test', appId: 'cli_test' };
+  const bindingDir = join(rootDir, 'task-assistant', 'bindings');
+  mkdirSync(bindingDir, { recursive: true });
+  writeFileSync(join(bindingDir, 'groups.json'), JSON.stringify({ oc_g1: identity }));
+  for (const id of ids) {
+    const dir = join(stateDir, 'plugins', id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({
+      enabled: true, groups: { oc_g1: { enabled: true, text: '周五下午例会' } },
+    }));
+    if (id === 'missing') continue;
+    const path = id === 'notice' ? '../docs/plugins/examples/notice' : `../plugins/${id}`;
+    mkdirSync(join(pluginsRoot, id), { recursive: true });
+    const url = new URL(`${path}/plugin.mjs`, import.meta.url).href;
+    writeFileSync(join(pluginsRoot, id, 'plugin.mjs'), `export * from ${JSON.stringify(url)};`);
+  }
+  return { ...identity, rootDir, stateDir, pluginsRoot, log: SILENT_LOG };
+}
+
+for (const mode of ['停止本轮', 'HTTP 断线', '模型已退出', '整轮超时']) {
+  test(`本机 Guard → 任务助手：${mode}后只记首笔结果，重放只补未发项`, async t => {
+    const opts = pluginProfile(t, ['task-assistant']);
+    const gate = deferred();
+    const sent = [];
+    const channel = { rawClient: { async request({ method, data }) {
+      assert.equal(method, 'POST');
+      sent.push(data.summary);
+      await gate.promise;
+      return { code: 0, data: { task: { guid: data.summary } } };
+    } } };
+    const registry = createPlugins({ ...opts, channel });
+    await registry.start();
+    let signal;
+    const handle = registry.handleTool;
+    registry.handleTool = (run, ...args) => {
+      signal = run.signal;
+      return handle(run, ...args);
+    };
+    const env = await setupBridge({
+      pluginRegistry: registry, runTaskFactory: gatedRunTaskFactory,
+      maxTurnMinutes: mode === '整轮超时' ? 0.01 : 0,
+    });
+    const guard = await startGuardServer({ approvals: env.approvals, config: { larkCli: '/bin/false' },
+      log: SILENT_LOG, pluginRegistry: registry });
+    try {
+      env.channel.handlers.message(groupMsg());
+      await waitFor(() => env.calls.length === 1);
+      const token = env.calls[0].guard.token;
+      const run = env.approvals.getRun(token);
+      const args = { items: ['first', 'second'].map(summary => ({
+        summary, assignee: '我', due: '2027-02-01T12:00:00+08:00',
+      })) };
+      const client = new AbortController();
+      const pending = fetch(guard.url + '/plugin/tool', {
+        method: 'POST', signal: client.signal, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token, tool: 'task_create', args }),
+      }).then(res => res.json(), err => err.name);
+      await waitFor(() => sent.length === 1);
+      if (mode === 'HTTP 断线') client.abort();
+      else if (mode === '停止本轮') run.requestStop();
+      else if (mode === '模型已退出') env.releases[0]();
+      await waitFor(() => signal.aborted);
+      assert.equal(run.pluginSignal.aborted, mode !== 'HTTP 断线');
+      gate.resolve();
+      const response = await pending;
+      if (mode === 'HTTP 断线') assert.equal(response, 'AbortError');
+      else assert.equal(response.result.items[1].status, 'ready');
+      const plan = () => JSON.parse(readFileSync(join(opts.stateDir, 'plugins/task-assistant/state.json')))
+        .chats.oc_g1.plans.om_group_1.items;
+      await waitFor(() => plan()[0].status === 'succeeded');
+      assert.deepEqual(plan().map(item => item.status), ['succeeded', 'ready']);
+      assert.deepEqual(sent, ['first']);
+      assert.equal((await handle(run.pluginContext, 'task_create', args)).ok, true);
+      assert.deepEqual(sent, ['first', 'second']);
+    } finally {
+      gate.resolve();
+      for (const release of env.releases) release();
+      await guard.close();
+      await registry.stop();
+      env.cleanup();
+    }
+  });
+}
+
+test('示例插件与任务助手共存，直调不进入模型，切换业务、冲突和撤权均隔离', async t => {
+  const opts = pluginProfile(t, ['task-assistant', 'notice']);
+  const registry = createPlugins({ ...opts, policies: { 'task-assistant': taskRoute, notice } });
+  await registry.start();
+  t.after(() => registry.stop());
+  assert.deepEqual(registry.healthIssues('ou_owner'), []);
+  const env = await setupBridge({ pluginRegistry: registry });
+  t.after(env.cleanup);
+  const results = [];
+  const handle = registry.handleTool;
+  registry.handleTool = async (...args) => {
+    const result = await handle(...args);
+    results.push(result.text);
+    return result;
+  };
+  let count = 0;
+  async function send(content, senderId = 'ou_owner') {
+    env.channel.handlers.message(groupMsg({ content, senderId, messageId: `om_route_${++count}` }));
+    await env.channel.waitForStreams(count);
+  }
+  await send('帮我建任务');
+  await send('解读群公告');
+  await send('再简短些');
+  await send('查看群公告');
+  await send('解读群公告里的任务');
+  await send('查看群公告', 'ou_guest');
+  assert.deepEqual(results, ['周五下午例会']);
+  assert.equal(env.calls.length, 3);
+  assert.equal(env.calls[1].sessionId, undefined);
+  assert.equal(env.calls[2].sessionId, 'sid-2');
+  assert.deepEqual(JSON.parse(env.calls[1].runEnv.LARK_BRIDGE_PLUGIN_TOOLS).map(t => t.name), ['notice_read']);
+  await send('普通消息');
+  assert.equal(env.calls[3].sessionId, undefined);
+  assert.equal(env.calls[3].runEnv.LARK_BRIDGE_PLUGIN_TOOLS, '[]');
+  await registry.stop();
+  await send('解读群公告');
+  assert.equal(env.calls.length, 4);
+});
+
+test('受限策略在入口缺失、加载失败或配置损坏时仍阻止普通模型接管', async t => {
+  const opts = pluginProfile(t, ['missing', 'broken', 'invalid']);
+  writeFileSync(join(opts.stateDir, 'plugins/invalid/config.json'), '{');
+  const policies = Object.fromEntries(['missing', 'broken', 'invalid'].map(id =>
+    [id, { ...notice, match: run => run.text === id ? { tools: ['notice_read'] } : null }]));
+  const pluginRegistry = createPlugins({ ...opts, policies });
+  await pluginRegistry.start();
+  t.after(() => pluginRegistry.stop());
+  const issues = pluginRegistry.healthIssues('ou_owner');
+  assert.ok(issues.some(issue => issue.includes('missing 缺少入口')));
+  assert.ok(issues.some(issue => issue.includes('broken 启动失败')));
+  assert.ok(issues.some(issue => issue.includes('invalid 配置异常')));
+  const env = await setupBridge({ pluginRegistry });
+  t.after(env.cleanup);
+  let count = 0;
+  for (const content of ['missing', 'broken', 'invalid', '普通消息']) {
+    env.channel.handlers.message(groupMsg({ content, messageId: `om_fail_${++count}` }));
+    await env.channel.waitForStreams(count);
+  }
+  assert.equal(env.calls.length, 1);
+  assert.notEqual(env.calls[0].runEnv.LARK_BRIDGE_TASK_ONLY, '1');
+});
+
+test('旧版任务追问保留工具限制，缺失插件标识时新建模型会话', async t => {
+  const opts = pluginProfile(t, ['task-assistant']);
+  const pluginRegistry = createPlugins(opts);
+  await pluginRegistry.start();
+  t.after(() => pluginRegistry.stop());
+  const env = await setupBridge({ pluginRegistry });
+  t.after(env.cleanup);
+  env.store.patch('oc_g1:om_root_1', { taskOnly: true, sessionId: 'legacy', agentType: 'dsh' });
+  env.channel.handlers.message(groupMsg({ content: '第一条已完成' }));
+  await env.channel.waitForStreams();
+  assert.equal(env.calls[0].runEnv.LARK_BRIDGE_TASK_ONLY, '1');
+  assert.equal(env.calls[0].sessionId, undefined);
+  assert.equal(env.store.get('oc_g1:om_root_1').pluginId, 'task-assistant');
+});
+
+test('受限策略异常、返回非法工具范围或绑定失效时拒绝执行并可自检', async t => {
+  const opts = pluginProfile(t, ['notice', 'task-assistant']);
+  writeFileSync(join(opts.rootDir, 'task-assistant/bindings/groups.json'), '{}');
+  const invalid = { ...notice, match(run) {
+    if (run.text === taskRoute.probe.text) return null;
+    if (run.text === 'bad') return { tools: 'notice_read' };
+    throw new Error('PRIVATE_EXAMPLE');
+  } };
+  const registry = createPlugins({ ...opts, policies: { notice: invalid, 'task-assistant': taskRoute } });
+  await registry.start();
+  t.after(() => registry.stop());
+  for (const text of ['bad', 'throw']) {
+    const route = registry.routeForRun({ chatId: 'oc_g1', text });
+    assert.deepEqual(route.tools, []);
+    assert.equal(route.id, '');
+  }
+  const issues = registry.healthIssues('ou_owner');
+  assert.ok(issues.some(issue => issue.includes('任务助手')));
+  assert.ok(issues.some(issue => issue.includes('群公告')));
+  assert.doesNotMatch(JSON.stringify(issues), /PRIVATE_EXAMPLE/);
 });

@@ -19,7 +19,9 @@
 | 卡片展示、长回复和发送失败 | `card.js` 渲染，`card-session.js` 更新卡片，`delivery/planner.js` 分页，`delivery/sender.js` 投递 | `card`、`delivery-bridge` |
 | 访客开关、审批和工具权限 | `access.js` 管群开关，`approvals.js` 管审批，`bridge/run-context.js` 传身份，`guard-server.js` 统一鉴权，`guard/policy.js` 判定读取权限 | `access`、`guard`、`agent-guards` |
 | 文件、云文档、消息检索 | `media.js` 收附件，`guard/attachments.js` 发附件，`guard/documents.js`、`guard/messages.js` 做授权，`feishu.js`、`feishu-doc-write.js` 调接口，`outbound-audit.js` 审计结果 | `attachments`、`feishu-doc-write`、`outbound-audit` |
-| 插件和任务助手 | `plugins/loader.js` 加载，`plugins/registry.js` 注册，`bridge/tools.js` 下发，`guard/plugins.js` 调用前复核。业务实现放仓库根目录 `plugins/<id>/` | `plugin-bridge`、`plugin-registry`、`task-assistant-*` |
+| 插件发现、启停和自检 | `plugins/loader.js` 读取配置，`plugins/registry.js` 管实例生命周期，`startup-check.js` 汇总故障 | `plugin-loader`、`plugin-registry`、`startup-check` |
+| 插件路由、工具授权和取消 | `tasks/intent.js` 选路由，`bridge/tools.js` 筛选工具，`plugins/tool-list.js` 校验描述，`guard/plugins.js` 复核授权并传递取消信号 | `plugin-bridge`、`plugin-registry`、`plugin-runtime` |
+| 任务助手的业务规则 | 见[模块归属](docs/plugins/task-assistant/design.md#2-模块归属)。业务代码和受限策略都在仓库根目录的 `plugins/` 下 | `task-assistant-*`、`plugin-bridge` |
 | 定时任务、通报、Meego、Linear | `cron/` 管调度，`notices.js` 取通报，`business-grants.js` 核对授权和确认卡，`business-meego.js` 调 Meego，`linear.js` 同步 Issue | `cron-bridge-e2e`、`notices`、`business-grants`、`linear` |
 | Bot 互问与团队项目 | `relay/service.js` 管临时互问。正式项目从 `collaboration/intake.js` 接入，见下表 | `bridge-relay`、`collaboration-e2e` |
 
@@ -43,6 +45,20 @@
 1. **归属**。哪些能力可以复用？已有模块能完整负责就扩展它。可独立开关的业务优先考虑插件。确实有独立职责再建模块。
 2. **接口**。从哪里接入，输入和输出是什么，谁持有状态，谁负责鉴权、失败处理和停止清理？让 `bridge.js`、`guard-server.js`、`collaboration/workflow.js` 保持精简。
 3. **验证**。怎样证明正常路径能走通，权限不足、重复触发或中途失败时不会产生多余副作用？新增模块或改变职责时，同步上表和 [Agent.md](Agent.md#目录结构)。
+
+## 新增或修改插件
+
+开发和发 PR 前都要读[插件接入与验收](docs/plugins/README.md)。以下路径从仓库根目录开始。
+
+- **普通插件**在 `plugins/<id>/plugin.mjs` 提供工具、业务鉴权与状态管理。只需让模型在普通对话中选用工具时，可参考[群公告示例](docs/plugins/examples/notice/plugin.mjs)。
+- **受限插件**还要在 `plugins/routes/` 定义并登记策略。需要限制工具范围、隔离模型会话或直接执行只读工具时选用。匹配规则必须能在业务实例启动失败时独立运行。业务关键词、专属提示词和探针跟随策略维护。
+- **桥核心**负责通用生命周期、可信身份、权限复核、工具分发和取消。若改动 `src/` 下的插件接口，用第二个插件验证兼容性，确保一个插件超时、故障或返回超大描述时，其他插件仍能使用。
+
+在 PR 中说明哪些群和角色能调用、配置何时生效、停用后保留哪些状态。涉及写入时，覆盖排队期间撤权、第一笔发出后中止、同一消息重放和回执未知。受限路由另测冲突、不可用时拒绝执行，以及跨插件切换时不复用会话。
+
+```bash
+node --test test/plugin-*.test.mjs test/startup-check.test.mjs test/task-assistant-*.test.mjs test/tasks.test.mjs
+```
 
 ## 发 PR 前
 

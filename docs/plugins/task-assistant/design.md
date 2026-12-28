@@ -1,6 +1,6 @@
 # Task Assistant 插件设计
 
-> 基线 `b99346e`。配置、启停及使用示例见 [README](./README.md)。具体环境的调研及验收原始记录不随插件发布。
+> 配置、启停及使用示例见 [README](./README.md)。具体环境的调研及验收原始记录不随插件发布。
 
 ## 1. 范围与硬约束
 - 范围：自然语言批量建任务与维护、逾期跟进、日报、查询；不另建任务库、审批或升级流程。
@@ -8,22 +8,22 @@
 - 只逐条 `GET /task/v2/tasks/{guid}` 回读本群关联任务；禁用 `/tasks` 全量列表与 `/tasks/search` 作数据源；不要求固定清单或用户 OAuth。
 - 进度/ETA 不改 `due`；不主动设原生提醒；原话题 @ 仅催逾期负责人；日报不 @；个人反馈限本人任务；访客不获通用写；仅取消任务需逐次二次确认后 `DELETE`，确认产品方案不等于确认删除某条任务。
 
-## 2. 文件级最小通用插件接口
-| 文件 | 最小改动 |
-|---|---|
-| `src/plugins/loader.js` | 启动时发现 `plugins/*/plugin.mjs`，读取 `<stateDir>/plugins/<id>/config.json`，缺省关闭。读取模块静态 `guestTools` 声明。 |
-| `src/plugins/registry.js` | 管理 `start/stop`、逐轮 `toolsForRun/handleTool` 与独立 `guestToolsForRun/handleGuestTool`，隔离插件失败。 |
-| `plugins/task-assistant/plugin.mjs` | 创建、查询、静态绑定和调度入口；维护、持久化、定时判断、话题发送分别在 `maintain.mjs`、`store.mjs`、`checker.mjs`、`transport.mjs`。不直接读取应用凭据。 |
-| `src/main.js` | 启动 registry；缺 `plugins/` 时跳过；插件 load/init/tick/handleTool 异常只记日志，不阻断普通聊天/内置工具；shutdown 统一 `stop` |
-| `src/bridge.js` | 直接用户群消息生成 `pluginContext`，含 `messageId/rootId/threadId/mentions/text` 和可信身份；正文不拼接引用。 |
-| `src/tasks/runner.js` | 经本轮 `LARK_BRIDGE_PLUGIN_TOOLS` 传入筛选后的描述，不使用共享 manifest。 |
-| `src/guard-server.js` | `POST /plugin/tool` 校验 run token、当轮已下发的工具和实时权限，按可信身份分别分发。 |
-| `dsh-plugin/guard.mjs`、`bin/lark-bridge-mcp` | 只读取本轮 `runEnv` 下发的工具描述动态注册；未下发则不注册；执行仍走 guard token，不读 profile 级清单 |
+## 2. 模块归属
+
+通用契约见[插件接入与验收](../README.md)。`src/plugins/` 负责加载和生命周期，`src/bridge/tools.js` 构造可信上下文，`src/guard/plugins.js` 在调用前复核身份与工具。`plugins/routes/task-assistant.js` 负责意图、提示、直接汇总和探针。`src/tasks/intent.js` 处理通用路由选择与冲突。
+
+`plugins/task-assistant/` 内按职责分工。
+
+- `plugin.mjs` 管绑定、群队列与定时器，`tools.mjs` 定义工具和成员白名单。
+- `create.mjs` 固定创建计划，`query.mjs` 做查询和可见性过滤，`api.mjs` 统一接口解析与错误分类。
+- `maintain.mjs` 管本人维护，`assigned.mjs` 管成员更新，`members.mjs` 解析成员与改派，`feedback.mjs` 校验反馈，`cancel.mjs` 管删除确认。
+- `checker.mjs` 执行巡检，`schedule.mjs` 判断时段，`observations.mjs` 回读和解析任务，`report.mjs` 汇总，`transport.mjs` 校验并回复原话题。
+- `store.mjs` 保留 v1 JSON。单进程中同群串行，跨群并行，提交前将当前群合并到最新快照再原子替换整个文件。绑定与状态缓存按文件身份和修改信息失效，读失败时拒绝使用旧授权。
 
 ## 3. 双运行时工具可见性与可信身份
 - 可见性：**禁止全 profile 共用 manifest**。只有直接用户入站、已启用群、正确身份时，本轮 runEnv 才下发筛选后的工具描述；私聊/relay/cron/禁用群/插件 disabled 一律不下发，DSH 与 Claude 均不注册。
 - 身份：工具参数不接收操作者/群/负责人身份；**可信 `senderId` 必须来自直接入站**（`source=user`、`chatType=group`，并带非空 `chatId/messageId`），guard 调用时复核 token 对应的 `senderId/source/chatType/chatId`、群启用、静态绑定与插件状态；缺少/不匹配直接拒绝。
-- 权限：管理工具仅 owner；成员只可使用 `task_assigned_query` 和 `task_assigned_update`，需桥的群访客访问有效，并满足第 12 节的插件授权与实时任务关系校验。
+- 权限：管理工具仅 owner；成员只可使用 `task_assigned_query`、`task_assigned_update` 和限本人的 `task_summary`，需桥的群访客访问有效，并满足第 12 节的插件授权与实时任务关系校验。
 
 ## 4. 启停、缺目录、故障隔离与停用顺序
 - 配置按 profile：`<stateDir>/plugins/task-assistant/config.json`，默认关闭；按群白名单；停用不删关联，重建启用按原 GUID 恢复。
@@ -38,13 +38,13 @@
 
 ## 6. 关联、逐条回读与状态机
 - `state.json` 顶层校验 `appId/profile`，按 `chats[chatId].associations[taskGuid]` 存 `rootId/threadId`、首次截止 `originalDue`、本地反馈 `local`、停催标记 `followupStopped` 和当日跟进记录 `lastFollowupWorkday`。
-- 串行按关联 GUID 回读。飞书普通任务显式状态只认 `todo/done`；缺省时检查 `completed_at`。检查时读失败、状态或截止异常均不催。标题、截止、成员和完成信息以飞书实时数据为准。查询和定时检查均按当前负责人核对 `local.feedbackBy`，不沿用旧负责人反馈。
+- 每群按关联 GUID 每批最多并行回读 4 条，按顺序消费，批量预读后发送催办前再次核验候选任务。飞书普通任务显式状态只认 `todo/done`；缺省时检查 `completed_at`。检查时读失败、状态或截止异常均不催。标题、截止、成员和完成信息以飞书实时数据为准。查询和定时检查均按当前负责人核对 `local.feedbackBy`，不沿用旧负责人反馈。
 - 逾期是实时推导结果。停催不改变飞书状态；`cancelled` 是已确认远端删除后的本地排除标记，不是飞书任务状态。
 
 ## 7. 幂等、部分失败、崩溃恢复与计划固定
 - **固定首份计划**：解析后按 `chats[chatId].plans[messageId]` 持久化有序子项、参数指纹及每项独立的 UUID `clientToken`。同消息重放须通过指纹校验，不能改参数或顺序；新消息是新计划。
 - 创建前先写 `ready`，每项请求前写 `pending` 并使用固定 `client_token`，返回后保存 `succeeded/failed/unknown`。已成功项跳过，未发项可继续，明确失败项才可按原令牌重试。超时、响应未知及恢复时遗留的 `pending` 均按 `unknown` 处理，人工核对，不自动重建。
-- 维护先按 GUID 回读再决定；响应未知不自动重试。催办及日报先持久化 `sending` 再发，成功记录消息 ID；即使崩溃或发送结果不明，也按当日至多一次处理，可能漏发。
+- 维护先按 GUID 回读再决定；响应未知不自动重试。催办及日报先持久化 `sending` 再发，成功记录消息 ID；根消息读取失败且尚未 POST 时释放占位，允许窗口内下轮复核。即使崩溃或发送结果不明，也按当日至多一次处理，可能漏发。
 
 ## 8. 受信操作者、负责人反馈与独立改期路径
 - 操作者仅来自本轮可信身份。管理操作限已启用且绑定匹配的群内 owner；成员完成自己的任务见第 12 节。
@@ -72,6 +72,6 @@
 
 ## 12. 成员权限（04F-1，2026-12-23 已确认）
 - **显式开关与可信身份**：仅当群配置已启用、绑定有效且显式 `group.memberAccess === true` 时，对可信 `source=user, chatType=group, role=guest` 开放成员窄入口；缺少/关闭开关、绑定不匹配、群停用、非用户入站或伪造身份一律拒绝。主人 owner 权限与既有工具保持不变。
-- **访客工具面**：成员仅可见 `task_assigned_query`（查询本人当前负责或关注）与 `task_assigned_update`（仅 `feedback` / `complete`）；不提供任何 owner 工具、确认删除或其他写动作。工具参数不接受操作者/群/身份覆盖字段，操作者只取可信 `runCtx.senderId`。
+- **访客工具面**：汇总轮仅可直接调用 `task_summary` 查看本人负责的任务。常规任务轮成员仅可见 `task_assigned_query`（查询本人当前负责或关注）与 `task_assigned_update`（仅 `feedback` / `complete`）；不提供任何 owner 工具、确认删除或其他写动作。工具参数不接受操作者/群/身份覆盖字段，操作者只取可信 `runCtx.senderId`。
 - **查询边界**：只回读当前群已关联且未取消的任务，逐条实时 GET 成功且返回 `guid` 匹配；按实时 `members` 中 `role` 为负责人/关注人的用户 `open_id` 精确等于 `senderId` 过滤。无关、未知、失败、GUID 不匹配任务不可见，不返回其标题、GUID、错误、计数或历史；结果仅含可见任务的最小字段与群内可解析姓名本人标识，不透出原始 openId。
 - **更新边界**：反馈仅当前负责人本人且在原任务话题内，写入本地 `progress/eta/blocked/reason` 与 `feedbackBy`，不 PATCH、不改 due，保留停催语义；完成仅当前唯一负责人本人（多负责人/会签拒绝），仅显式 `complete` 才写 `completed_at`，改派后旧负责人拒绝。未知或失败不假成功、不泄露任务信息。

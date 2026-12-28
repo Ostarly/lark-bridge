@@ -2,13 +2,12 @@ import { randomBytes } from 'node:crypto';
 import { log, errorMessage } from '../log.js';
 import { buildTaskPrompt } from '../prompt.js';
 import { buildTaskResult } from '../tasks/result.js';
-import { taskIntent } from '../tasks/intent.js';
 import { executeTask } from '../tasks/execution.js';
 import { createCardSession } from '../card-session.js';
 import { resolveModelState } from '../sessions.js';
 import { createRunState, deliverableText, renderCard, renderCardPages, renderDeliveryFallbackCard } from '../card.js';
 import { deliverCardPages, deliverFallbackText } from '../delivery/sender.js';
-import { buildPluginRunContext, startSummary, toolsForRun } from './tools.js';
+import { buildPluginRunContext, startDirectTool, toolsForRun } from './tools.js';
 import { createRunContext } from './run-context.js';
 
 export function groupFinishText(state) {
@@ -73,13 +72,14 @@ export function createRunHandler({
       await reply(ctx, '命名授权已失效，未执行。');
       return;
     }
-    const pluginContext = ctx.namingOnly ? null : buildPluginRunContext(ctx);
-    const taskGroup = pluginContext && pluginRegistry?.taskConfigured?.(ctx.chatId);
-    const intent = taskGroup ? taskIntent(pluginContext.text, saved.taskOnly) : null;
-    ctx.taskOnly = Boolean(intent || ctx.namingOnly);
-    const resumeSession =
-      !ctx.namingOnly && Boolean(saved.taskOnly) === ctx.taskOnly && (saved.agentType || 'dsh') === runtime.type
-        ? saved.sessionId : undefined;
+    const direct = ctx.namingOnly ? null : buildPluginRunContext(ctx);
+    const route = direct && pluginRegistry?.routeForRun?.(direct, saved);
+    const pluginContext = route ? Object.freeze({ ...direct, pluginId: route.id }) : direct;
+    ctx.pluginRoute = route;
+    ctx.taskOnly = Boolean(route || ctx.namingOnly);
+    const resumeSession = !ctx.namingOnly && Boolean(saved.taskOnly) === ctx.taskOnly &&
+      (!route || saved.pluginId === route.id) && (saved.agentType || 'dsh') === runtime.type
+      ? saved.sessionId : undefined;
     const agentCwd = ctx.guest && runtime.guestCwd ? runtime.guestCwd : cwd;
     const modelState = resolveModelState(store, {
       scope: ctx.scope,
@@ -97,12 +97,12 @@ export function createRunHandler({
       peer: Boolean(ctx.peer),
       pricing,
       stopId,
-      agentLabel: ctx.namingOnly ? '项目命名' : ctx.taskOnly ? '任务助手' : runtime.label,
+      agentLabel: ctx.namingOnly ? '项目命名' : route?.label ?? runtime.label,
       taskOnly: ctx.taskOnly,
     });
-    const active = { stopping: false, stop: null, state, updateCard: null, timeoutKind: null };
+    const active = { pluginAbort: new AbortController(), stopping: false, stop: null, state, updateCard: null, timeoutKind: null };
     st.active = active;
-    if (intent === 'summary') {
+    if (route?.direct) {
       state.pricing = null;
       state.model = null;
     } else if (pricingSnapshot) {
@@ -124,7 +124,7 @@ export function createRunHandler({
     let planError = null;
     active.lastActivityAt = Date.now();
     const token = randomBytes(16).toString('hex');
-    const pluginTools = toolsForRun({ ctx, pluginContext, pluginRegistry, access, taskGroup, intent });
+    const pluginTools = toolsForRun({ ctx, pluginContext, pluginRegistry, access });
     const runCtx = createRunContext({
       ctx, token, stopId, state, active, cwd, pluginContext, pluginTools, access, queues, stopActiveRun, getRelay,
     });
@@ -177,8 +177,8 @@ export function createRunHandler({
           log,
           onStarted: (run) => activeRuns?.update(stopId, { pid: run.pid, cmdHint: run.cmdHint }),
           start: (onEvent) => {
-            if (!ctx.namingOnly && ctx.taskOnly && (intent === 'summary' || !pluginTools.length)) {
-              return startSummary({ runCtx, pluginRegistry, onEvent });
+            if (!ctx.namingOnly && ctx.taskOnly && (route?.direct || !pluginTools.length)) {
+              return startDirectTool({ runCtx, pluginRegistry, onEvent, route });
             }
             return taskRunner.startTask({
               ctx, cwd, agentCwd, sessionId: resumeSession, role: runCtx.role, model: runModel,
@@ -220,6 +220,7 @@ export function createRunHandler({
         // 这里再失败也没有更稳的出口了。
       }
     } finally {
+      active.pluginAbort.abort();
       cardSession.close();
       notificationErrors.push(...cardSession.errors);
       stopRuns.delete(stopId);

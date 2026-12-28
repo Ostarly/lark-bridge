@@ -1,16 +1,8 @@
-function responseStatus(response) {
-  if (!response || typeof response !== 'object') return NaN;
-  return Number(response.status ?? response.statusCode ?? response.response?.status);
-}
-
-function responseCode(response) {
-  if (!response || typeof response !== 'object') return undefined;
-  return response.code ?? response.data?.code;
-}
+import { responseCode, responseHttpStatus } from './api.mjs';
 
 function isApiFailure(response) {
   if (!response || typeof response !== 'object') return true;
-  const status = responseStatus(response);
+  const status = responseHttpStatus(response);
   if (Number.isFinite(status) && status >= 400) return true;
   const code = responseCode(response);
   return code !== undefined && code !== null && code !== '' && Number(code) !== 0;

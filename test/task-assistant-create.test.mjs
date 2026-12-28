@@ -971,3 +971,36 @@ test('批量回读：三种入口限并发、乱序仍按关联返回，撤权�
   assert.equal(channel.requests.length, 4);
   assert.equal(active, 0);
 });
+
+
+test('跨群创建独立推进，停止只阻止本轮剩余写入，两个群的关联均保留', async t => {
+  const temp = makeTemp();
+  t.after(temp.cleanup);
+  const binding = { profile: 'profile-a', appId: 'cli_a' };
+  writeBindings(temp.rootDir, { oc_g1: binding, oc_g2: binding });
+  const gate = deferred(), entered = deferred();
+  const sent = [];
+  const channel = new FakeChannel({ handler: async req => {
+    const guid = req.data.summary;
+    sent.push(guid);
+    if (guid === 'A1') { entered.resolve(); await gate.promise; }
+    return { code: 0, data: { task: { guid } } };
+  } });
+  const plugin = createPlugin(makeContext({ temp, channel }));
+  t.after(() => plugin.stop());
+  const controller = new AbortController();
+  const item = summary => ({ summary, assignee: '我', due: '2027-02-01T12:00:00+08:00' });
+  const first = plugin.handleTool(ownerRun({ signal: controller.signal }), 'task_create', { items: [item('A1'), item('A2')] });
+  await entered.promise;
+  const second = plugin.handleTool(ownerRun({ chatId: 'oc_g2' }), 'task_create', { items: [item('B')] });
+  await new Promise(resolve => setImmediate(resolve));
+  const before = [...sent];
+  controller.abort();
+  gate.resolve();
+  await Promise.all([first, second]);
+  assert.deepEqual(sent, ['A1', 'B']);
+  assert.deepEqual(before, ['A1', 'B']);
+  const { chats } = JSON.parse(readFileSync(join(temp.stateDir, 'state.json')));
+  assert.ok(chats.oc_g1.associations.A1 && chats.oc_g2.associations.B);
+  assert.equal(chats.oc_g1.plans.om_create_1.items[1].status, 'ready');
+});
