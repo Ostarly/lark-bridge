@@ -395,10 +395,21 @@ export function createPluginRegistry({
     return stopPromise;
   }
 
+  async function onOwnerReply(run, reply) {
+    if (!isTrustedDirectGroupUser(run) || run.role !== 'owner' || run.pluginId || !reply.text) return;
+    await Promise.all(activePlugins().map(async ({ id, instance }) => {
+      try {
+        await instance.onOwnerReply?.(run, reply);
+      } catch {
+        logPhase(id, 'owner_reply', 'warn');
+      }
+    }));
+  }
+
   const running = (id) => activePlugins().some((plugin) => plugin.id === id);
   function healthIssues() {
     return plugins.filter(plugin => plugin.state === 'failed').map(plugin =>
       `插件 ${plugin.id} ${plugin.timedOut ? '启动超时' : '启动失败'}`);
   }
-  return { start, stop, toolsForRun, handleTool, guestToolsForRun, handleGuestTool, running, healthIssues };
+  return { start, stop, onOwnerReply, toolsForRun, handleTool, guestToolsForRun, handleGuestTool, running, healthIssues };
 }

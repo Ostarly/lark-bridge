@@ -116,7 +116,7 @@ export async function summarizeTasks({ group, chat, readTask, canSend, mine, byP
   }
   const b = buckets;
   const lines = [`**${mine ? '我负责的任务' : '本群任务概览'} · ${today}**（${timezone}）`];
-  if (partial) lines.push('本话题创建回执未全部核实，仅统计已确认的任务。');
+  if (partial) lines.push('本群任务关联或创建回执未全部核实，仅统计已确认的任务。');
   if (unknown) lines.push(mine ? '部分数据未核实，仅展示已确认结果。' : `${unknown} 项未核实，未计入以下统计。`);
   if (!verified && (partial || unknown)) return { ok: true, partial: true, text: lines.join('\n') };
   lines.push(`今日新增 ${b.createdToday.length} · 今日完成 ${b.completedToday.length}`,

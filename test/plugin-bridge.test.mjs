@@ -9,6 +9,7 @@ import { AccessStore } from '../src/access.js';
 import { ApprovalManager } from '../src/approvals.js';
 import { selectRoute } from '../src/tasks/intent.js';
 import * as notice from '../docs/plugins/examples/notice.js';
+import { createPlugin as taskPlugin } from '../plugins/task-assistant/plugin.mjs';
 import * as taskRoute from '../plugins/routes/task-assistant.js';
 import { createBridge } from '../src/bridge.js';
 import { startGuardServer } from '../src/guard-server.js';
@@ -1497,4 +1498,77 @@ test('受限策略异常、返回非法工具范围或绑定失效时拒绝执�
   assert.ok(issues.some(issue => issue.includes('任务助手')));
   assert.ok(issues.some(issue => issue.includes('群公告')));
   assert.doesNotMatch(JSON.stringify(issues), /PRIVATE_EXAMPLE/);
+});
+
+test('普通轮创建回执在插件重启后可从新话题查到，访客、错群和未核验任务不可见', async t => {
+  const opts = pluginProfile(t, ['task-assistant']);
+  const identity = { profile: opts.profile, appId: opts.appId };
+  writeFileSync(join(opts.rootDir, 'task-assistant/bindings/groups.json'), JSON.stringify({ oc_g1: identity, oc_g2: identity }));
+  const context = { ...opts, stateDir: join(opts.stateDir, 'plugins/task-assistant'), channel: {},
+    config: { groups: { oc_g1: { enabled: true, memberAccess: true }, oc_g2: { enabled: true } } } };
+  const guid = '12345678-1111-2222-3333-000000000001';
+  const other = guid.slice(0, -1) + '2';
+  const link = id => `[报表](https://applink.feishu.cn/client/todo/detail?guid=${id})`;
+  let now, title = '报表', denied = false;
+  const calls = [];
+  const cli = async (_, args) => {
+    calls.push(args[0]);
+    if (denied) return { code: 1 };
+    const id = JSON.parse(args[args.indexOf('--params') + 1]).task_guid;
+    const data = id ? { task: { guid: id, summary: title, created_at: String(id === guid ? now : 1),
+      creator: { type: 'user', id: 'ou_cli' }, members: [{ type: 'user', role: 'assignee', id: 'ou_cli' }],
+      status: 'todo', completed_at: '0', due: { timestamp: String(now + 3600000) } } } : {
+      items: [{ message_id: 'om_group_1', chat_id: 'oc_g1', root_id: 'om_root_1', sender: { sender_type: 'user', id: 'ou_cli' } }] };
+    return { code: 0, json: { ok: true, data } };
+  };
+  const indexed = deferred();
+  const registry = createPluginRegistry({ entries: [{ id: 'task-assistant', enabled: true, load: () => taskPlugin(context, cli) },
+    { id: 'broken', enabled: true, load: () => ({ onOwnerReply() { throw new Error('isolated'); } }) }],
+    restricted: new Set(['task-assistant']) });
+  await registry.start();
+  t.after(() => registry.stop());
+  const observe = registry.onOwnerReply;
+  registry.onOwnerReply = (...args) => observe(...args).finally(indexed.resolve);
+  const env = await setupBridge({ pluginRegistry: registry, runTaskFactory: () => ({ onEvent }) => ({
+    stop() {}, done: Promise.resolve().then(() => {
+      now = Date.now();
+      onEvent({ type: 'final', reason: { kind: 'completed' }, text: `已创建 ${link(guid)} ${link(other)}` });
+      return { code: 0 };
+    }),
+  }) });
+  t.after(env.cleanup);
+  env.channel.handlers.message(groupMsg({ content: '安排一下' }));
+  await env.channel.waitForStreams();
+  await indexed.promise;
+  await registry.stop();
+  assert.deepEqual(calls, ['api', 'task', 'task']);
+  title = '改名后的报表';
+  const plugin = taskPlugin(context, cli);
+  t.after(() => plugin.stop());
+  const run = { source: 'user', role: 'owner', chatType: 'group', pluginId: 'task-assistant', chatId: 'oc_g1',
+    messageId: 'om_new', rootId: 'om_new', senderId: 'ou_owner', text: '查刚才建的任务' };
+  const query = (patch = {}) => plugin.handleTool({ ...run, ...patch }, 'task_query', {});
+  calls.length = 0;
+  assert.deepEqual((await query()).tasks.map(task => task.summary), [title]);
+  assert.deepEqual(calls, ['task']);
+  assert.match((await plugin.handleTool({ ...run, text: '总结我的任务' }, 'task_summary', {})).text, /改名后的报表/);
+  calls.length = 0;
+  assert.deepEqual((await query({ chatId: 'oc_g2' })).tasks, []);
+  assert.deepEqual((await query({ senderId: 'ou_different' })).tasks, []);
+  for (const changed of [{ ...identity, profile: 'profile-b' }, { ...identity, appId: 'cli_b' }]) {
+    writeFileSync(join(opts.rootDir, 'task-assistant/bindings/groups.json'), JSON.stringify({ oc_g1: changed }));
+    const rebound = taskPlugin({ ...context, ...changed }, cli);
+    assert.deepEqual((await rebound.handleTool(run, 'task_query', {})).tasks, []);
+    await rebound.stop();
+    assert.equal((await query()).code, 'disabled');
+  }
+  writeFileSync(join(opts.rootDir, 'task-assistant/bindings/groups.json'), JSON.stringify({ oc_g1: identity }));
+  const guest = { ...run, role: 'guest', guestAccessCheck: () => true };
+  assert.deepEqual((await plugin.handleTool(guest, 'task_assigned_query', {})).tasks, []);
+  assert.deepEqual(calls, []);
+  denied = true;
+  assert.equal((await query()).ok, false);
+  const summary = await plugin.handleTool({ ...run, text: '总结我的任务' }, 'task_summary', {});
+  assert.equal(summary.partial, true);
+  assert.doesNotMatch(summary.text, /今日新增 0/);
 });

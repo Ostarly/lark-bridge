@@ -81,10 +81,14 @@ async function resolveCreateRequest(args, { channel, chatId, runCtx }) {
   return { ok: true, items };
 }
 
-async function executePlan({ store, state, chat, plan, isNew, channel, canSend }) {
+async function executePlan({ store, links, state, chat, plan, isNew, channel, canSend }) {
   let blocked = false;
   for (const item of plan.items) {
-    if (item.status === 'succeeded') continue;
+    if (item.status === 'succeeded') {
+      const saved = chat.associations[item.taskGuid];
+      if (saved && !saved.cancelled) await links.save(saved);
+      continue;
+    }
     if (!isNew) {
       if (item.status === 'pending') {
         item.status = 'unknown';
@@ -171,7 +175,11 @@ async function executePlan({ store, state, chat, plan, isNew, channel, canSend }
       item.error = failure.error;
       if (item.status === 'unknown') stripItemPayload(item);
     }
-    store.write(state);
+    try {
+      store.write(state);
+    } finally {
+      if (item.status === 'succeeded') await links.save(chat.associations[item.taskGuid]);
+    }
   }
 
   const items = plan.items.map((item) => ({
@@ -211,7 +219,7 @@ async function executePlan({ store, state, chat, plan, isNew, channel, canSend }
   };
 }
 
-export async function handleTaskCreate(runCtx, args, { store, channel, canSend }) {
+export async function handleTaskCreate(runCtx, args, { store, links, channel, canSend }) {
   let state;
   try {
     state = store.read();
@@ -238,7 +246,7 @@ export async function handleTaskCreate(runCtx, args, { store, channel, canSend }
       };
     }
     state.chats[chatId] = chat;
-    return executePlan({ store, state, chat, plan: existing, isNew: false, channel, canSend });
+    return executePlan({ store, links, state, chat, plan: existing, isNew: false, channel, canSend });
   }
   const plan = {
     messageId,
@@ -267,5 +275,5 @@ export async function handleTaskCreate(runCtx, args, { store, channel, canSend }
   } catch {
     return { ok: false, error: '状态保存失败，未创建任务' };
   }
-  return executePlan({ store, state, chat, plan, isNew: true, channel, canSend });
+  return executePlan({ store, links, state, chat, plan, isNew: true, channel, canSend });
 }

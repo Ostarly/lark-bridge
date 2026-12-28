@@ -206,6 +206,12 @@ export function createRunHandler({
         runCtx.updateCard = null;
         active.updateCard = null;
       });
+      if (cardSession.delivered && state.terminal === 'done' && direct?.role === 'owner' && !route && cardSession.messageId) {
+        void pluginRegistry?.onOwnerReply?.(direct, Object.freeze({
+          text: state.finalText, messageId: cardSession.messageId,
+          startedAt: state.startedAt, finishedAt: state.finishedAt,
+        }));
+      }
     } catch (err) {
       runError = errorMessage(err);
       log.error('运行失败', { scope: ctx.scope, error: runError });

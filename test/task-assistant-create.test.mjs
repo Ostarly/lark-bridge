@@ -7,6 +7,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -124,7 +125,7 @@ function createEchoHandler() {
   return { handler, tasks };
 }
 
-test('本人原话题查询与汇总：核实创建回执，不导入、不串群、不混用不同应用的身份', async t => {
+test('本人原话题查询与汇总：核实创建回执，不串群、不混用不同应用的身份', async t => {
   const temp = makeTemp();
   t.after(temp.cleanup);
   writeBindings(temp.rootDir, { oc_g1: { profile: 'profile-a', appId: 'cli_a' } });
@@ -205,6 +206,26 @@ test('本人原话题查询与汇总：核实创建回执，不导入、不串�
   assert.equal(incomplete.partial, true);
   assert.match(incomplete.text, /未.*核实/);
   assert.doesNotMatch(incomplete.text, /今日新增 0/);
+  fault = undefined;
+  Object.assign(items[1], { message_id: 'om_receipt', parent_id: run.messageId });
+  assert.equal((await query()).ok, true);
+  calls.length = 0;
+  const newTopic = { ...run, messageId: 'om_new', rootId: 'om_new', threadId: null };
+  const reopened = createPlugin(context, async (_, args) => {
+    assert.equal(args[0], 'task');
+    const guid = JSON.parse(args[args.indexOf('--params') + 1]).task_guid;
+    calls.push(guid);
+    return { code: 0, json: { ok: true, data: { task: { guid, summary: '新标题', created_at: String(now),
+      creator: { type: 'user', id: 'ou_cli' }, members: [] } } } };
+  });
+  const fromDb = await reopened.handleTool(newTopic, 'task_query', {});
+  assert.equal(fromDb.ok, true);
+  assert.deepEqual(fromDb.tasks.map(task => task.summary), ['新标题', '新标题']);
+  assert.deepEqual(calls.sort(), guids.slice(0, 2));
+  await reopened.stop();
+  calls.length = 0;
+  assert.equal((await query()).tasks.length, 2);
+  assert.equal(calls.length, 3);
   fault = 'revoked';
   calls.length = 0;
   assert.equal((await query()).code, 'disabled');
@@ -333,6 +354,13 @@ test('task-assistant：批量创建、人员/时间解析、API 契约、原始 
       assert.equal(typeof req.data.due.timestamp, 'string');
       assert.equal('reminders' in req.data, false);
     }
+    const db = new DatabaseSync(join(temp.stateDir, 'links.db'), { readOnly: true });
+    try {
+      const rows = db.prepare('SELECT value FROM db_metadata').all().map(row => JSON.parse(row.value));
+      assert.deepEqual(rows.map(row => row.taskGuid).sort(), ['guid-1', 'guid-2']);
+      assert.ok(rows.every(row => row.rootId === run.rootId && row.messageId === run.messageId));
+      assert.doesNotMatch(JSON.stringify(rows), /clientToken|写文档|评审/);
+    } finally { db.close(); }
     const firstReq = channel.requests[0].data;
     assert.equal(firstReq.summary, '写文档');
     assert.deepEqual(firstReq.members, [
@@ -1091,4 +1119,28 @@ test('跨群创建独立推进，停止只阻止本轮剩余写入，两个群�
   const { chats } = JSON.parse(readFileSync(join(temp.stateDir, 'state.json')));
   assert.ok(chats.oc_g1.associations.A1 && chats.oc_g2.associations.B);
   assert.equal(chats.oc_g1.plans.om_create_1.items[1].status, 'ready');
+});
+
+test('关联库不可写时明示警告并保留飞书成功结果，重放不重复创建，读库失败不报零条', async t => {
+  const temp = makeTemp();
+  t.after(temp.cleanup);
+  const id = { profile: 'profile-a', appId: 'cli_a' };
+  writeBindings(temp.rootDir, { oc_g1: id, oc_g2: id });
+  mkdirSync(join(temp.stateDir, 'links.db'));
+  const channel = new FakeChannel({ members: [{ id: 'ou_owner', name: '本人' }], handler: createEchoHandler().handler });
+  const plugin = createPlugin(makeContext({ temp, channel }));
+  const run = ownerRun({ pluginId: 'task-assistant' });
+  const args = { items: [{ summary: '报表', assignee: '我', due: '2027-01-01T10:00:00+08:00' }] };
+  for (let i = 0; i < 2; i++) {
+    const result = await plugin.handleTool(run, 'task_create', args);
+    assert.equal(result.ok, true);
+    assert.match(result.warning, /关联保存失败/);
+  }
+  assert.equal(channel.requests.length, 1);
+  const query = await plugin.handleTool(run, 'task_query', {});
+  assert.equal(query.ok, false);
+  assert.equal(query.tasks[0].summary, '报表');
+  const empty = await plugin.handleTool({ ...run, chatId: 'oc_g2', text: '总结本群任务' }, 'task_summary', {});
+  assert.equal(empty.partial, true);
+  assert.doesNotMatch(empty.text, /今日新增 0/);
 });

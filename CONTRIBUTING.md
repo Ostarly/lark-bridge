@@ -19,7 +19,7 @@
 | 卡片展示、长回复和发送失败 | `card.js` 渲染，`card-session.js` 更新卡片，`delivery/planner.js` 分页，`delivery/sender.js` 投递 | `card`、`delivery-bridge` |
 | 访客开关、审批和工具权限 | `access.js` 管群开关，`approvals.js` 管审批，`bridge/run-context.js` 传身份，`guard-server.js` 统一鉴权，`guard/policy.js` 判定读取权限 | `access`、`guard`、`agent-guards` |
 | 文件、云文档、消息检索 | `media.js` 收附件，`guard/attachments.js` 发附件，`guard/documents.js`、`guard/messages.js` 做授权，`feishu.js`、`feishu-doc-write.js` 调接口，`outbound-audit.js` 审计结果 | `attachments`、`feishu-doc-write`、`outbound-audit` |
-| 插件发现、启停和自检 | `plugins/loader.js` 读取配置，`plugins/registry.js` 管实例生命周期，`startup-check.js` 汇总故障 | `plugin-loader`、`plugin-registry`、`startup-check` |
+| 插件发现、启停和自检 | `plugins/loader.js` 读取配置，`plugins/registry.js` 管实例生命周期和本人普通群回复回调，`startup-check.js` 汇总故障 | `plugin-loader`、`plugin-registry`、`startup-check` |
 | 插件路由、工具授权和取消 | `tasks/intent.js` 选路由，`bridge/tools.js` 筛选工具，`plugins/tool-list.js` 校验描述，`guard/plugins.js` 复核授权并传递取消信号 | `plugin-bridge`、`plugin-registry`、`plugin-runtime` |
 | 任务助手的业务规则 | 见[模块归属](docs/plugins/task-assistant/design.md#2-模块归属)。业务代码和受限策略都在仓库根目录的 `plugins/` 下 | `task-assistant-*`、`plugin-bridge` |
 | 定时任务、通报、Meego、Linear | `cron/` 管调度，`notices.js` 取通报，`business-grants.js` 核对授权和确认卡，`business-meego.js` 调 Meego，`linear.js` 同步 Issue | `cron-bridge-e2e`、`notices`、`business-grants`、`linear` |
