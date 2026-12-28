@@ -122,7 +122,7 @@ export function buildTaskPrompt(ctx, { cwd, agentCwd, profile = 'default' } = {}
           '如需把生成的图片/文件发回当前聊天（群聊会发在当前话题），调用 send_attachment 工具（若可用），或在 shell 运行：',
           `  ${BRIDGE_CLI} send --image <绝对路径> --file <绝对路径> [--caption "说明"]`,
           '多个文件重复 --image/--file；路径必须为本机已存在文件。',
-          '本人在群里明确要求将单个附件发回当前话题时，直接调用发送工具一次，不要重复询问。其它群内附件由桥向本人私聊确认；不要把指定私聊或其它群的附件发到当前群。',
+          '本人直接发起的群聊任务在原话题发送附件整轮免审批。按用户要求选择附件，文件有歧义时先确认具体文件。不要把指定私聊或其它群的附件发到当前群。',
           '处理 GitHub / GitLab 仓库（PR/MR、合并、核对权限）用仓库凭据工具，按仓库自动选择 token：',
           `  ${GIT_CLI} resolve --repo <host/owner/repo>`,
           `  ${GIT_CLI} whoami --repo <host/owner/repo>`,
