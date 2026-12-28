@@ -29,6 +29,8 @@
 - `load` 和 `start` 并行于其他实例，单实例默认共 10 秒。超时或失败会进入自检，晚到实例只清理。同步阻塞代码仍会占用整个事件循环。`abort()` 应立即停调度并拒绝后续操作，`stop()` 等待收尾并释放资源。桥默认最多等 5 秒，超时明确报错，未落定的异步工作仍需插件配合结束。
 - Guard 复核本轮工具及实时授权。停止、超时、执行结束或调用方断线会中止对应 `run.signal`。每次异步等待后，尤其在写入前，复核信号、业务授权和访客的 `run.guestAccessCheck()`。已发请求仍须记录结果，未知结果禁止盲重试。错误日志只记固定阶段与安全错误码。
 
+- 可选的 `onOwnerReply(run, reply)` 只接收本人在群里普通轮次的成功回复，包含 `text`、`messageId`、`startedAt`、`finishedAt`。不传工具输入输出。插件自行检查群绑定和数据来源，不能把回复正文当作成功凭据。失败不影响原回复。
+
 ## 离线验收
 
 执行 `node --test test/plugin-*.test.mjs test/startup-check.test.mjs test/task-assistant-*.test.mjs`，再执行 `npm test`。使用临时 profile、模拟飞书接口与本机 Guard。新增插件覆盖授权与撤销、重复调用、断线、启动失败、停用及工具冲突。受限插件另测跨插件会话、直接调用、无权或故障时禁止回退。业务案例见 [任务助手](./task-assistant/README.md)。

@@ -11,7 +11,8 @@ import { handleTaskCreate } from './create.mjs';
 import { handleTaskUpdate } from './maintain.mjs';
 import { createMemberResolver } from './members.mjs';
 import { handleTaskQuery, handleTaskAssignedQuery } from './query.mjs';
-import { queryScope } from './receipts.mjs';
+import { withLinks } from './links.mjs';
+import { queryScope, recordReply } from './receipts.mjs';
 import { summarizeTasks } from './report.mjs';
 import {
   TASK_SUMMARY,
@@ -182,7 +183,8 @@ export function createPlugin(context, runCli) {
         return handleCancelConfirmation({ runCtx, code: confirmCode, context, store, canSend });
       }
       if (toolName === 'task_create') {
-        return handleTaskCreate(runCtx, args, { store, channel: context.channel, canSend });
+        return withLinks(context, runCtx, links =>
+          handleTaskCreate(runCtx, args, { store, links, channel: context.channel, canSend }));
       }
       if (toolName === 'task_query') {
         let chat;
@@ -191,8 +193,10 @@ export function createPlugin(context, runCli) {
         } catch {
           return { ok: false, error: '本地状态不可用', code: 'state_invalid' };
         }
-        const scope = await queryScope(chat, runCtx, context, canSend, runCli);
-        return handleTaskQuery(runCtx, { ...scope, channel: context.channel, canSend });
+        return withLinks(context, runCtx, async links => {
+          const scope = await queryScope(chat, runCtx, context, canSend, runCli, links);
+          return handleTaskQuery(runCtx, { ...scope, channel: context.channel, canSend });
+        });
       }
       const resolver = createMemberResolver({
         channel: context.channel,
@@ -279,13 +283,15 @@ export function createPlugin(context, runCli) {
       return withLock(chatId, async () => {
         const store = storage.forChat(chatId);
         if (!canSend()) return { ok: false, code: 'disabled' };
-        const scope = await queryScope(store.read().chats[chatId], runCtx, context, canSend, runCli);
-        return summarizeTasks({
-          group: context.config.groups[chatId], chat: scope.chat, partial: scope.partial, canSend,
-          mine: owner && intent !== 'mine' ? null : senderId,
-          byPerson: intent === 'assignees',
-          readTask: (guid) => readTaskForCheck(guid, canSend, scope.request),
-          getMembers: () => context.channel.getChatMembers(chatId, { idType: 'open_id', force: true }),
+        return withLinks(context, runCtx, async links => {
+          const scope = await queryScope(store.read().chats[chatId], runCtx, context, canSend, runCli, links);
+          return summarizeTasks({
+            group: context.config.groups[chatId], chat: scope.chat, partial: scope.partial, canSend,
+            mine: owner && intent !== 'mine' ? null : senderId,
+            byPerson: intent === 'assignees',
+            readTask: (guid) => readTaskForCheck(guid, canSend, scope.request),
+            getMembers: () => context.channel.getChatMembers(chatId, { idType: 'open_id', force: true }),
+          });
         });
       }).catch(() => ({ ok: false, code: 'summary_unavailable' }));
     }
@@ -383,6 +389,12 @@ export function createPlugin(context, runCli) {
     },
     stop() {
       return shutdown();
+    },
+    onOwnerReply(run, reply) {
+      if (!isTrustedOwnerRun(run) || run.pluginId || !active || !isChatEnabled(run.chatId)) return;
+      const canSend = () => active && !run.signal?.aborted && isChatEnabled(run.chatId);
+      return withLock(run.chatId, () => withLinks(context, run, links =>
+        recordReply(run, reply, links, canSend, runCli)));
     },
     toolsForRun,
     handleTool,

@@ -37,7 +37,7 @@ export const TASK_CREATE_TOOL = Object.freeze({
 export const TASK_QUERY_TOOL = Object.freeze({
   name: 'task_query',
   description:
-    '实时核对本群关联任务和本人原话题创建回执。readOnly 仅供查询，不能维护；inTasklist 表示是否加入清单，不代表个人面板可见性。未核实不等于没有任务。',
+    '跨话题实时核对本群关联任务和本人已核验的创建回执。readOnly 仅供查询，不能维护；inTasklist 表示是否加入清单，不代表个人面板可见性。未核实不等于没有任务。',
   inputSchema: {
     type: 'object',
     properties: {},
