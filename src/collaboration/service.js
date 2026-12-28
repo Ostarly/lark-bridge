@@ -86,7 +86,7 @@ export async function createCollaborationService({
   const artifactStore = new ArtifactStore({ rootDir: artifactsDir });
   const isolation = resolveIsolation({ config, runtime: agent, guardUrl });
   const signal = createWakeSignal(dbPath, () => {
-    void runner.wake().catch(err => log?.warn?.('协作唤醒失败', { error: errorMessage(err) }));
+    runner.poll.wake();
     delivery.poll.wake();
     delegation.wake();
     progress.wake();

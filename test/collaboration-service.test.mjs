@@ -105,6 +105,40 @@ test('协作服务默认关闭：不初始化数据库也不启动调度器', as
   assert.equal(existsSync(join(dir, 'collaboration')), false);
 });
 
+test('两个 Profile 靠唤醒完成派单、验收和原话题投递，不手动 tick', { timeout: 8000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lb-collab-wake-'));
+  const calls = [];
+  const profiles = [];
+  t.after(async () => {
+    await Promise.all(profiles.map(p => p.service.stop()));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (const [botId, type] of [['bot_b', 'dsh'], ['bot_d', 'claude']]) {
+    profiles.push(await buildService({ stateDir: dir, runtime: fakeRuntime({ type, label: type, calls }),
+      botId, appId: `cli_${botId}`, profile: botId }));
+  }
+  const [manager, reviewer] = profiles;
+  const proposal = await manager.service.proposeForChat({ chatId: CHAT, actorUserId: OWNER,
+    managerBotId: 'bot_b', workerBotIds: ['bot_b'], reviewerBotIds: ['bot_d'] });
+  await manager.service.confirmForChat({ proposalId: proposal.proposalId, token: proposal.token, actorUserId: OWNER });
+  for (const { service } of profiles) service.start();
+  const { project } = await manager.service.dispatchConcretePlan({
+    chatId: CHAT, actorUserId: OWNER, threadRootMessageId: 'om_wake',
+    plan: { requirement: '自动推进', budgetLimitUsd: 1,
+      workItems: [{ key: 'one', workerBotId: 'bot_b', reviewerBotIds: ['bot_d'] }] },
+  });
+  // 轮询基准为 10 秒，测试只等待 5 秒，期间不主动驱动任何调度器。
+  const view = () => manager.service.workflow.getProjectView(project.projectId, { tenantId: TENANT, chatId: CHAT });
+  const end = Date.now() + 5000;
+  while ((await view()).status !== 'DELIVERED' && Date.now() < end) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal((await view()).status, 'DELIVERED');
+  assert.deepEqual(calls.map(c => c.role), ['worker', 'reviewer']);
+  assert.equal(reviewer.sent.length, 0);
+  assert.deepEqual(manager.sent.map(m => m.opts), [{ replyTo: 'om_wake', replyInThread: true }]);
+});
+
 test('E/G：两个 Profile 共享 SQLite，Manager 派单后 Worker/Reviewer 跨进程 Runner 自动推进并投递到原话题', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'lb-collab-svc-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

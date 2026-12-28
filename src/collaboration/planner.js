@@ -75,33 +75,25 @@ function normalizePlan(plan) {
 
 export async function dispatchPlan({ workflow, teamId, scope, actor, plan, managerRun, intake } = {}) {
   const normalized = normalizePlan(plan);
-  const team = await workflow.teams.getTeamView(teamId, scope);
-  const items = normalized.workItems.map(item => {
-    const workerBotId =
-      item.workerBotId || item.worker_bot_id || (team.workerBotIds.length ? team.workerBotIds[0] : undefined);
-    const reviewers =
-      item.reviewerBotIds ?? item.reviewer_bot_ids ??
-      team.reviewerBotIds.filter((botId) => botId !== workerBotId);
-    return {
-      key: item.key, dependsOn: item.dependsOn,
-      title: item.title || item.objective || item.key,
-      objective: item.objective || item.title || item.key,
-      workerBotId,
-      reviewerBotIds: reviewers,
-      reviewMode: item.reviewMode ?? item.review_mode ?? team.policy.reviewMode,
-      requiredCapabilities: item.requiredCapabilities ?? item.required_capabilities ?? [],
-      repository: item.repository ?? null,
-      baseRevision: item.baseRevision ?? item.base_revision ?? null,
-      allowedPaths: item.allowedPaths ?? item.allowed_paths ?? [],
-      constraints: item.constraints ?? [],
-      acceptance: item.acceptance ?? [],
-      exactOutput: item.exactOutput,
-      maxExecutionMinutes: item.maxExecutionMinutes ?? item.max_execution_minutes ?? 30,
-      maxReworks: item.maxReworks ?? item.max_reworks ?? 2,
-      estimatedCostUsd: item.estimatedCostUsd ?? item.estimated_cost_usd ?? 0,
-      reviewEstimatedCostUsd: item.reviewEstimatedCostUsd ?? item.review_estimated_cost_usd ?? 0,
-    };
-  });
+  const items = normalized.workItems.map(item => ({
+    key: item.key, dependsOn: item.dependsOn,
+    title: item.title || item.objective || item.key,
+    objective: item.objective || item.title || item.key,
+    workerBotId: item.workerBotId || item.worker_bot_id,
+    reviewerBotIds: item.reviewerBotIds ?? item.reviewer_bot_ids,
+    reviewMode: item.reviewMode ?? item.review_mode,
+    requiredCapabilities: item.requiredCapabilities ?? item.required_capabilities ?? [],
+    repository: item.repository ?? null,
+    baseRevision: item.baseRevision ?? item.base_revision ?? null,
+    allowedPaths: item.allowedPaths ?? item.allowed_paths ?? [],
+    constraints: item.constraints ?? [],
+    acceptance: item.acceptance ?? [],
+    exactOutput: item.exactOutput,
+    maxExecutionMinutes: item.maxExecutionMinutes ?? item.max_execution_minutes ?? 30,
+    maxReworks: item.maxReworks ?? item.max_reworks ?? 2,
+    estimatedCostUsd: item.estimatedCostUsd ?? item.estimated_cost_usd ?? 0,
+    reviewEstimatedCostUsd: item.reviewEstimatedCostUsd ?? item.review_estimated_cost_usd ?? 0,
+  }));
   return workflow.createPlan({
     teamId, scope, actor, managerRun, intake,
     title: normalized.title, requirement: normalized.requirement,

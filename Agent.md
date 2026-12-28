@@ -23,6 +23,7 @@ src/
   active-runs.js 运行中任务记录（重启清理/旧卡片标记）
   config.js      配置加载与校验（~/.lark-dsh-bridge/config.json 或 profiles/<name>/config.json）
   bridge.js      消息接入、owner/guest 角色、任务编排、附件/群通知、Linear 生命周期（历史兼容入口）
+  bridge/        真人消息分流、模型菜单、插件工具、单轮运行上下文与执行生命周期
   commands/      仅本人命令注册与实现（help/status/new/stop/cd/allow/revoke/approve/deny/model/linear/cron）
   relay/service.js bot 协作服务（peer 注册、请求/回复、等待与取消）
   tasks/result.js 统一任务结果（终态/耗时/费用/通知错误）
@@ -42,12 +43,14 @@ src/
   db/            Node 24 内置 SQLite 存储（专用 Worker、迁移互斥与备份恢复）
   delivery/      消息分页与可靠投递（Markdown 解析、容量预算、顺序发送与降级）
   collaboration/ 多 Bot 协作：团队/角色/权限（teams）、工作项/Job/租约/预算/整改（workflow）、Outbox（outbox/delivery）、成果冻结（artifacts）、隔离门禁（isolation）、Runner/派单/Runtime 适配/服务与命令
+  collaboration/workflow/ 工作流内部模块，按计划、项目控制、任务租约、结算、送审、验收与恢复拆分，保留 workflow.js 服务入口
   cron.js        内置定时任务兼容导出入口
   cron/          定时任务模块：expression（表达式/调度时刻）、store（配置/状态/历史/中断恢复）、exec（进程组超时）、scheduler（依赖/错过策略/并发/历史）
   sessions.js    per-scope 会话/工作目录存储
   access.js      群访客只读开关存储
   approvals.js   访客访问授权（授权卡、按钮/文本决定、超时、本轮放行）
   guard-server.js 本地 127.0.0.1 授权/飞书读取/附件/协作回调服务
+  guard/         访客策略、插件、附件、文档与消息处理，统一在 guard-server.js 校验会话和协作权限后分发
   feishu.js      lark-cli 封装：文档分享判定、文档读取、消息搜索
   log.js         控制台 + 日志文件
 dsh-plugin/

@@ -23,7 +23,7 @@ const events = {
   'access.local': 'Manager 放行本轮草稿读取', 'access.draft': 'Manager 放行新建草稿', 'access.read': '已授权读取指定文档',
   'access.once': '本人允许本次读取', 'access.project': '本人允许本项目读取', 'access.team': '本人允许本团队读取',
   'access.manager': '本人委托本群 Manager', 'access.deny': '拒绝额外访问', 'access.revoke': '已撤销授权', 'access.expired': '申请超时',
-  'project.created': '建项', 'work_item.created': '分配工作项', 'job.claimed': '领取任务',
+  'project.created': '建项', 'work_item.created': '分配工作项', 'job.claimed': '领取任务', 'job.released': '未启动，已退回队列',
   'work_item.submitted': '提交成果', 'review.submitted': '提交审查', 'work_item.rework': '退回整改',
   'work_item.accepted': '工作项通过', 'work_item.manual_accepted': '人工验收', 'work_item.blocked': '工作项阻塞',
   'project.paused': '暂停', 'project.resumed': '恢复', 'project.accepted': '验收通过',

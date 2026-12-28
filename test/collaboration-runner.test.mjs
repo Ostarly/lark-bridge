@@ -10,6 +10,7 @@ import { OutboxDeliveryWorker } from '../src/collaboration/delivery.js';
 import { OutboxService } from '../src/collaboration/outbox.js';
 import { dispatchPlan, dispatchRequirement } from '../src/collaboration/planner.js';
 import { CollaborationRunner } from '../src/collaboration/runner.js';
+import { createRuntimeExecutor } from '../src/collaboration/runtime-adapter.js';
 import { TeamService } from '../src/collaboration/teams.js';
 import { WorkflowService } from '../src/collaboration/workflow.js';
 
@@ -765,6 +766,93 @@ test('停止期间等在途任务完成，Runner 与 Outbox 均不再领取下�
   }
 });
 
+
+test('领取期间关停，未启动的 Worker 归还租约和预算，不消耗重试次数', async t => {
+  const { workflow, teams, db, artifactStore } = await setup(t);
+  const { teamId } = await createTeam(teams);
+  const args = { teamId, scope: SCOPE, actor: ACTOR_OWNER };
+  const { projectId } = await workflow.createProject({ ...args, title: '领取', requirement: '关停', budgetLimitUsd: 1 });
+  const item = await workflow.createWorkItem({ ...args, projectId, title: '领取', objective: '关停',
+    workerBotId: 'bot_b', reviewerBotIds: ['bot_d'], estimatedCostUsd: 1 });
+  let calls = 0;
+  const runner = new CollaborationRunner({ db, workflow, artifactStore, isolation: READY_ISOLATION,
+    botId: 'bot_b', execute: async () => { calls++; return { text: '意外执行' }; } });
+  await Promise.all([runner.tick(), runner.stop()]);
+  assert.equal(calls, 0);
+  assert.equal((await workflow.getProjectView(projectId, SCOPE)).budgetReservedUsd, 0);
+  assert.equal((await workflow.getWorkItemView(item.workItemId)).status, 'READY');
+  const job = await workflow.claimJob({ botId: 'bot_b' });
+  assert.equal(job.retryCount, 0);
+  assert.equal(job.leaseGeneration, 2);
+});
+
+test('等待价格快照时关停，Runtime 不启动也不把任务标成失败', async t => {
+  const { workflow, teams, db, artifactStore, dir } = await setup(t);
+  const { teamId } = await createTeam(teams);
+  const { workItems } = await dispatchPlan({ workflow, teamId, scope: SCOPE, actor: ACTOR_OWNER,
+    plan: { requirement: '价格快照', workItems: [{ key: 'one' }] } });
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  let calls = 0;
+  const execute = createRuntimeExecutor({ stateDir: dir, config: { workspace: dir },
+    runtime: { type: 'dsh', runTask() { calls++; } },
+    pricingSnapshot: async () => { entered.resolve(); await resume.promise; return () => undefined; } });
+  const runner = new CollaborationRunner({ db, workflow, artifactStore, isolation: READY_ISOLATION, botId: 'bot_b', execute });
+  const tick = runner.tick();
+  await entered.promise;
+  const stopped = runner.stop();
+  execute.stopAll();
+  resume.resolve();
+  await Promise.all([tick, stopped]);
+  assert.equal(calls, 0);
+  assert.equal((await workflow.getWorkItemView(workItems[0].workItemId)).status, 'READY');
+});
+
+test('Reviewer 准备上下文时关停，保留待审分配且不启动模型', async t => {
+  const { workflow, review, projectId } = await reviewFixture(t, async () => ({ text: '结果' }));
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  workflow.dependencyText = async () => { entered.resolve(); await resume.promise; return ''; };
+  let calls = 0;
+  const runner = review(async () => { calls++; return { verdict: 'PASS' }; });
+  const tick = runner.tick();
+  await entered.promise;
+  const stopped = runner.stop();
+  resume.resolve();
+  await Promise.all([tick, stopped]);
+  assert.equal(calls, 0);
+  assert.equal((await workflow.getProjectView(projectId, SCOPE)).budgetReservedUsd, 0);
+  assert.equal((await workflow.claimJob({ botId: 'bot_d' })).retryCount, 0);
+});
+
+test('领取投递记录期间关停，未发分片回到队首，过期领取不能撤销新一轮发送', async t => {
+  const { workflow, teams, outbox, db } = await setup(t);
+  const { teamId } = await createTeam(teams);
+  await outbox.enqueue({ teamId, eventType: 'test', targetChatId: CHAT_A, dedupeKey: 'stop', chunks: ['a', 'b'] });
+  let sends = 0;
+  const worker = new OutboxDeliveryWorker({ workflow, db, outbox, send: async () => { sends++; return 'om_a'; } });
+  await Promise.all([worker.tick(), worker.stop()]);
+  assert.equal(sends, 0);
+  const record = await outbox.claimNext();
+  assert.equal(record.chunkIndex, 0);
+  assert.equal(record.attemptCount, 2);
+  await outbox.releaseUnsent({ ...record, attemptCount: 1 });
+  assert.equal((await outbox.get(record.outboxId)).status, 'sending');
+  assert.equal(await outbox.claimNext(), null);
+});
+
+test('一个长任务占用槽位时，丢失唤醒的第二项仍能通过轮询补位', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const queue = [1], started = [], gate = Promise.withResolvers();
+  const runner = new CollaborationRunner({ workflow: { claimJob: async () => queue.shift() }, db: {},
+    botId: 'b', execute() {}, artifactStore: { rootDir: '.' }, maxConcurrency: 2, pollIntervalMs: 100 });
+  runner.runJob = async id => { started.push(id); await gate.promise; };
+  t.after(async () => { gate.resolve(); await runner.stop(); });
+  runner.start();
+  await new Promise(resolve => setImmediate(resolve));
+  queue.push(2);
+  t.mock.timers.tick(100);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(started, [1, 2]);
+});
 
 test('同一 Runner 按可用槽位补位，不超过 Bot 并发上限', { timeout: 3000 }, async () => {
   const queue = [1, 2, 3], started = [], gates = queue.map(() => Promise.withResolvers());

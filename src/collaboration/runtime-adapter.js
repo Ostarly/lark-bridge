@@ -38,7 +38,7 @@ export function createRuntimeExecutor({
         state.pricing = undefined;
       }
     }
-    if (closing) throw new Error('协作运行已停止');
+    if (closing) throw Object.assign(new Error('协作运行已停止'), { code: 'runtime_closed_before_start' });
     const runCtx = {
       taskOnly: true,
       delegated,

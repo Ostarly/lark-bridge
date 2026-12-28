@@ -65,6 +65,10 @@ export class OutboxDeliveryWorker {
       while (!this.stopped) {
         const record = await this.outbox.claimNext();
         if (!record) break;
+        if (this.stopped) {
+          await this.outbox.releaseUnsent(record);
+          break;
+        }
         processed += 1;
         const result = await this._deliver(record);
         results.push(result);
