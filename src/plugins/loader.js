@@ -6,11 +6,12 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createPluginRegistry } from './registry.js';
+import { createPluginRegistry, normalizeGuestToolNames } from './registry.js';
+import { selectRoute, unavailableRegistry } from '../tasks/intent.js';
+import { policies } from '../../plugins/routes/index.js';
 
 const DEFAULT_PLUGINS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'plugins');
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const GUEST_TOOL_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const EXECUTABLE_PATH_KEYS = new Set([
   'executable',
   'exe',
@@ -57,18 +58,6 @@ function isRealDirectory(path) {
   } catch {
     return false;
   }
-}
-
-function normalizeGuestTools(raw) {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set();
-  const tools = [];
-  for (const name of raw) {
-    if (typeof name !== 'string' || !GUEST_TOOL_NAME_RE.test(name) || seen.has(name)) continue;
-    seen.add(name);
-    tools.push(name);
-  }
-  return tools;
 }
 
 function readPluginConfig(stateDir, id, log) {
@@ -124,7 +113,7 @@ export function discoverPluginEntries({
   appId,
   channel,
   log,
-  taskConfig,
+  configs = new Map(),
 } = {}) {
   if (!isRealDirectory(pluginsRoot)) return [];
   let dirents;
@@ -148,7 +137,8 @@ export function discoverPluginEntries({
     } catch {
       continue;
     }
-    const configInfo = id === 'task-assistant' && taskConfig ? taskConfig : readPluginConfig(stateDir, id, log);
+    const configInfo = configs.get(id) ?? readPluginConfig(stateDir, id, log);
+    configs.set(id, configInfo);
     if (!configInfo.ok || !configInfo.enabled) continue;
     const { config, pluginStateDir } = configInfo;
     const entry = {
@@ -161,7 +151,7 @@ export function discoverPluginEntries({
         if (!mod || typeof mod.createPlugin !== 'function') {
           throw new Error('invalid plugin export');
         }
-        entry.guestTools = normalizeGuestTools(mod.guestTools);
+        entry.guestTools = normalizeGuestToolNames(mod.guestTools);
         const instance = await mod.createPlugin({
           config,
           profile,
@@ -182,19 +172,71 @@ export function discoverPluginEntries({
   return entries;
 }
 
+// 自检也覆盖配置已启用、但源码目录或入口缺失的插件。此处只读配置。
+function collectMissingConfigs(stateDir, configs, log) {
+  if (!stateDir) return;
+  const root = join(stateDir, 'plugins');
+  if (!isRealDirectory(root)) return;
+  let dirs;
+  try {
+    dirs = readdirSync(root, { withFileTypes: true });
+  } catch {
+    logIssue(log, 'plugins', 'config_directory');
+    return;
+  }
+  for (const dir of dirs) {
+    const id = dir.name;
+    if (!dir.isDirectory() || !PLUGIN_ID_RE.test(id) || configs.has(id)) continue;
+    configs.set(id, readPluginConfig(stateDir, id, log));
+  }
+}
+
 export function createPlugins(opts = {}) {
-  const task = opts.stateDir ? readPluginConfig(opts.stateDir, 'task-assistant', opts.log) : { ok: true };
-  const entries = discoverPluginEntries({ ...opts, taskConfig: task });
+  const configs = new Map();
+  const routes = [];
+  for (const [id, policy] of Object.entries(opts.policies ?? policies)) {
+    const settings = opts.stateDir ? readPluginConfig(opts.stateDir, id, opts.log) : { ok: true };
+    configs.set(id, settings);
+    routes.push({ id, policy, settings });
+  }
+  const entries = discoverPluginEntries({ ...opts, configs });
+  collectMissingConfigs(opts.stateDir, configs, opts.log);
   const registry = createPluginRegistry({
-    entries,
-    log: opts.log,
-    ...(opts.stopTimeoutMs ? { stopTimeoutMs: opts.stopTimeoutMs } : {}),
+    entries, log: opts.log, stopTimeoutMs: opts.stopTimeoutMs, startTimeoutMs: opts.startTimeoutMs,
+    restricted: new Set(routes.map(route => route.id)),
   });
-  // 即使插件启动失败，仍需识别已配置的群，不能降级到通用工具。
-  registry.taskConfigured = (chatId) => !task.ok || Boolean(task.config?.groups?.[chatId]);
-  registry.taskExpected = task.enabled === true || !task.ok;
-  registry.taskGroups = Object.keys(task.config?.groups ?? {}).filter((id) => task.config.groups[id]?.enabled === true);
+  const failures = registry.healthIssues;
+  registry.routeForRun = (run, saved) => selectRoute(routes, run, saved);
+  registry.healthIssues = ownerId => {
+    const issues = failures();
+    for (const [id, config] of configs) {
+      if (!config.ok) issues.push(`插件 ${id} 配置异常`);
+      else if (config.enabled && !entries.some(entry => entry.id === id)) issues.push(`插件 ${id} 缺少入口`);
+    }
+    for (const { id, policy, settings } of routes) {
+      if (!policy.probe || !registry.running(id)) continue;
+      for (const [chatId, group] of Object.entries(settings.config?.groups ?? {})) {
+        if (group?.enabled !== true) continue;
+        const run = {
+          source: 'user', role: 'owner', chatType: 'group', chatId, pluginId: id,
+          senderId: ownerId, messageId: 'startup-check', text: policy.probe.text,
+        };
+        const route = selectRoute(routes, run);
+        const tools = registry.toolsForRun(run);
+        if (route?.id !== id || !route.tools.includes(policy.probe.tool) ||
+            !tools.some(tool => tool.name === policy.probe.tool)) {
+          issues.push(`${policy.label}群绑定或工具注册异常`);
+          break;
+        }
+      }
+    }
+    return issues;
+  };
   return registry;
+}
+
+export function disabledPlugins() {
+  return unavailableRegistry(Object.entries(policies).map(([id, policy]) => ({ id, policy, settings: { ok: false } })));
 }
 
 export default createPlugins;

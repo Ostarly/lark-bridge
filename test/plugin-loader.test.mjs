@@ -409,3 +409,17 @@ export function createPlugin(context) {
     env.cleanup();
   }
 });
+
+test('普通插件已启用但未安装时自检指出缺少入口，不执行配置目录里的代码', async t => {
+  const env = await setup();
+  t.after(env.cleanup);
+  const dir = join(env.stateDir, 'plugins', 'absent');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ enabled: true }));
+  writeFileSync(join(dir, 'plugin.mjs'), defaultPluginSource());
+  const registry = createPlugins(env);
+  await registry.start();
+  t.after(() => registry.stop());
+  assert.equal(registry.running('absent'), false);
+  assert.deepEqual(registry.healthIssues('ou_owner'), ['插件 absent 缺少入口']);
+});

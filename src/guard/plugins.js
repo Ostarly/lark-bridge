@@ -44,6 +44,7 @@ export async function handlePlugin({ res, run, body, pluginRegistry, log }) {
   const tool = typeof body.tool === 'string' ? body.tool.trim() : '';
   const args = body.args;
   if (
+    run.pluginSignal?.aborted || res.destroyed ||
     !tool ||
     !pluginRegistry ||
     !isTrustedPluginContext(run.pluginContext)
@@ -56,6 +57,10 @@ export async function handlePlugin({ res, run, body, pluginRegistry, log }) {
     sendJson(res, 200, { ok: false, error: '工具不可用或未授权' });
     return;
   }
+  // 工具调用方超时断开时，正在排队的操作也必须停止。
+  const connection = new AbortController();
+  const disconnect = () => connection.abort();
+  const signal = run.pluginSignal ? AbortSignal.any([run.pluginSignal, connection.signal]) : connection.signal;
   let invoke = null;
   if (run.role === 'owner' && run.pluginContext.role === 'owner') {
     if (typeof pluginRegistry.handleTool !== 'function') {
@@ -77,7 +82,7 @@ export async function handlePlugin({ res, run, body, pluginRegistry, log }) {
         return;
       }
     }
-    invoke = () => pluginRegistry.handleTool(run.pluginContext, tool, args);
+    invoke = () => pluginRegistry.handleTool(Object.freeze({ ...run.pluginContext, signal }), tool, args);
   } else if (run.role === 'guest' && run.pluginContext.role === 'guest') {
     let accessOk = false;
     try {
@@ -115,7 +120,7 @@ export async function handlePlugin({ res, run, body, pluginRegistry, log }) {
       return;
     }
     const guestPluginContext = Object.freeze({
-      ...run.pluginContext,
+      ...run.pluginContext, signal,
       guestAccessCheck: () => {
         try {
           return typeof run.guestAccessCheck === 'function' && run.guestAccessCheck() === true;
@@ -129,6 +134,7 @@ export async function handlePlugin({ res, run, body, pluginRegistry, log }) {
     sendJson(res, 200, { ok: false, error: '工具不可用或未授权' });
     return;
   }
+  res.once?.('close', disconnect);
   try {
     const result = await invoke();
     sendJson(res, 200, { ok: true, result: result === undefined ? null : result });
@@ -143,5 +149,7 @@ export async function handlePlugin({ res, run, body, pluginRegistry, log }) {
     const safeCode = SAFE_PLUGIN_ERROR_CODES.has(code) ? code : 'error';
     log.warn('插件工具调用失败', { tool: tool.slice(0, 64), code: safeCode });
     sendJson(res, 200, { ok: false, error });
+  } finally {
+    res.off?.('close', disconnect);
   }
 }

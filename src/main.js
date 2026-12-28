@@ -18,7 +18,7 @@ import { createLinearService } from './linear.js';
 import { errorMessage, initLog, log } from './log.js';
 import { appendNotice } from './notices.js';
 import { createPricingCatalog } from './pricing.js';
-import { createPlugins } from './plugins/loader.js';
+import { createPlugins, disabledPlugins } from './plugins/loader.js';
 import { ensureRelaySecret } from './relay.js';
 import { resolveProfile } from './profiles.js';
 import { SessionStore } from './sessions.js';
@@ -161,7 +161,7 @@ export async function startBridge({ profile = 'default', stateDir: stateDirOverr
       });
     } catch {
       log.warn('初始化插件加载失败，插件功能已禁用', { profile: profileInfo.name });
-      pluginRegistry = { taskConfigured: () => true, taskExpected: true, start: async () => false, stop: async () => {} };
+      pluginRegistry = disabledPlugins();
     }
 
     let bridgeRef = null;

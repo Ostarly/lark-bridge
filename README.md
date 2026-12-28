@@ -24,6 +24,12 @@
 
 **加群前确认访客范围。** 未单独设置的群默认允许访客使用，访客对本机只读。若希望逐群开放，将 `guest.openAllGroups` 设为 `false` 并重启，再由本人在目标群 @ 机器人发送 `/allow group`。云文档修改另有[授权规则](docs/permissions.md)。
 
+## 在群里启用插件
+
+插件默认关闭，每个机器人单独配置。以[任务助手](docs/plugins/task-assistant/README.md)为例，先给应用开通所需权限，再配置目标群和群绑定。启用后，群里可以直接说「总结今日任务」。汇总只读取本群已关联的任务，获授权的成员只能汇总自己负责的任务。
+
+修改插件 `config.json` 后，在没有其他任务运行时[重启对应机器人并查看日志](docs/configuration.md)。看到「插件与运行时自检通过」后再验证群内功能。若提示绑定或工具异常，先核对群 ID、profile 和应用 ID。已配置群的任务请求在插件不可用时会停止执行，普通聊天仍可使用。
+
 ## 按需查阅
 
 | 想做什么 | 看这里 |
@@ -34,6 +40,7 @@
 | 让机器人互问、分工、审查和交付 | [Bot 协作](docs/collaboration.md) |
 | 设置周期任务、依赖和错过后的补跑策略 | [定时任务](docs/cron.md) |
 | 接入 Linear、GitHub 或 GitLab | [外部集成](docs/integrations.md) |
+| 开发和验证插件 | [插件接入与验收](docs/plugins/README.md) |
 | 在群里创建和跟进飞书任务 | [任务助手插件](docs/plugins/task-assistant/README.md) |
 
 ## 开发

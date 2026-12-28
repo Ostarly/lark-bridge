@@ -55,6 +55,8 @@ src/
   guard/         访客策略、插件、附件、文档与消息处理，统一在 guard-server.js 校验会话和协作权限后分发
   feishu.js      lark-cli 封装：文档分享判定、文档读取、消息搜索
   log.js         控制台 + 日志文件
+  plugins/       加载、生命周期、工具校验与健康检查
+plugins/         业务实例及 routes/ 受限策略，开发前读 docs/plugins/README.md
 dsh-plugin/
   guard.mjs      DSH 访客工具守卫插件（pre-execute + 飞书读工具 + send_attachment + ask_peer/list_peers）
 test/            node:test 单测（不访问飞书、不调真实模型）

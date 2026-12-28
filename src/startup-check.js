@@ -21,20 +21,8 @@ export async function checkStartup({ agent, pluginRegistry, channel, ownerId, pr
   const issues = [];
   try {
     const started = await pluginRegistry.start();
-    if (!started || (pluginRegistry.taskExpected && !pluginRegistry.running('task-assistant'))) {
-      issues.push('插件未能启动');
-    } else if (pluginRegistry.taskExpected) {
-      for (const chatId of pluginRegistry.taskGroups) {
-        const tools = pluginRegistry.toolsForRun({
-          source: 'user', role: 'owner', chatType: 'group', chatId,
-          senderId: ownerId, messageId: 'startup-check', text: '总结今日任务',
-        });
-        if (!tools.some((item) => item.name === 'task_summary')) {
-          issues.push('任务助手群绑定或工具注册异常');
-          break;
-        }
-      }
-    }
+    if (!started) issues.push('插件未能启动');
+    issues.push(...(pluginRegistry.healthIssues?.(ownerId) ?? []));
   } catch {
     issues.push('插件初始化异常');
   }
