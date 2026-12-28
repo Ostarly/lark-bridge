@@ -894,9 +894,9 @@ export function createBridge({
       }
       const text = (msg.content ?? '').trim();
       ctx.text = text;
-      // 只在本人直接发来的群消息入口记录，不能从引用、定时任务或协作任务推断授权。
+      // 定时任务和 Bot 协作也可能以 owner 运行，只有本人直接发来的消息能绑定原话题。
       if (isOwner && msg.chatType === 'group' && msg.messageId) {
-        ctx.directAttachmentRequest = text;
+        ctx.directOwnerMessageId = msg.messageId;
       }
 
       if (await business.handle(ctx)) return;
@@ -1219,8 +1219,7 @@ export function createBridge({
       relayAsk: null,
       listPeers: null,
       linear: ctx.linear ?? null,
-      startedAt: state.startedAt,
-      directAttachmentRequest: ctx.directAttachmentRequest,
+      directOwnerMessageId: ctx.directOwnerMessageId,
       requestText: (ctx.taskText ?? ctx.msg.content ?? '').trim().slice(0, 20000),
       pluginContext,
       pluginTools,

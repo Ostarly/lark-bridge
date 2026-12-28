@@ -63,7 +63,7 @@ export function createRuntimeExecutor({
       onPendingChange: () => {},
       onPeerPendingChange: () => {},
       startedAt: Date.now(),
-      directAttachmentRequest: null,
+      directOwnerMessageId: null,
       requestText: '',
     };
     let finalEvent = null;

@@ -124,26 +124,6 @@ function expandPath(input, base) {
   return resolve(base, p);
 }
 
-/** 只认短的直接发送指令；不从长任务、转述或工具的 caption 中提取授权。 */
-function requestedAttachment(run, item) {
-  const request = run.directAttachmentRequest;
-  if (!request || request.length > 160 || /[\r\n]/.test(request)) return false;
-  const text = request.trim().replace(/[。！!]$/, '').trim().replace(/^(?:麻烦|请)?(?:帮我)?\s*(?:把|将)?\s*/, '');
-  const name = basename(item.fullPath);
-  const send = '(?:发送?|传)(?:给我|到这里|到本群|到当前话题|回来|过来)';
-  const match = text.match(new RegExp(`^(.+?)\\s*${send}(?:一份|一下)?$`))
-    || text.match(new RegExp(`^${send}\\s*(?:一份|一张)?(.+)$`));
-  if (!match) return false;
-  const target = match[1].trim();
-  if (target === name || target === item.fullPath) return true;
-  if (!Number.isFinite(run.startedAt) || !(item.createdAt >= run.startedAt)) return false;
-  if (/^(?:最新的?\s*)?(?:skill|技能|项目|代码|原型|文件)?\s*打包(?:成\s*zip)?$/i.test(target)) {
-    return item.kind === 'file' && /\.(?:zip|tar\.gz|tgz|7z)$/i.test(name);
-  }
-  if (/^(?:截图|图片|这张图|图表)$/.test(target)) return /\.(?:png|jpe?g|webp|gif)$/i.test(name);
-  return /^(?:这个|这份|该)?(?:文件|附件)$/.test(target) && item.kind === 'file';
-}
-
 function isOwnAttachmentRead(tool, input, run) {
   if (!run?.attachmentDir) return false;
   if (!['read', 'read_image', 'glob', 'grep'].includes(tool)) return false;
@@ -471,7 +451,7 @@ export async function startGuardServer({
               errors.push(`${basename(fullPath)} 超过大小限制（${formatBytes(maxBytes)}）`);
               continue;
             }
-            prepared.push({ ...item, fullPath, createdAt: stat.birthtimeMs });
+            prepared.push({ ...item, fullPath });
           } catch {
             errors.push(`文件不存在或无法读取：${item.input}`);
           }
@@ -481,11 +461,9 @@ export async function startGuardServer({
           sendJson(res, 200, { ok: false, error: '本人已拒绝本轮发送' });
           return;
         }
-        if (groupDelivery && run.sendOpts?.replyInThread && run.sendOpts.replyTo &&
-            items.length === 1 && requestedAttachment(run, prepared[0])) {
-          // 在首次 await 前消费；不能把一次明确请求扩大为整轮放行。
-          run.directAttachmentRequest = undefined;
-        } else if (groupDelivery && !run.roundAllowed?.has('attachment')) {
+        const directOwnerReply = run.directOwnerMessageId && run.sendOpts?.replyInThread === true &&
+          run.sendOpts.replyTo === run.directOwnerMessageId;
+        if (groupDelivery && !directOwnerReply && !run.roundAllowed?.has('attachment')) {
           const names = prepared.map((item) => basename(item.fullPath)).join('、');
           const imageCount = prepared.filter((item) => item.kind === 'image').length;
           const fileCount = prepared.filter((item) => item.kind === 'file').length;

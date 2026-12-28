@@ -148,9 +148,16 @@ test('guard /attachment：本人可发图片/文件与说明，访客被拒，�
   }
 });
 
-test('本人群聊明确要求打包发回：只免一次，只发到原话题', { timeout: 5000 }, async (t) => {
+for (const content of ['把Demo｜统计优化需求发出来', '帮我分析一下今天的数据']) {
+  test(`本人直接发起的任务可在原话题多次发送附件：${content}`, { timeout: 5000 }, (t) => checkDirectSend(t, content));
+}
+
+async function checkDirectSend(t, content) {
   const dir = mkdtempSync(join(tmpdir(), 'lb-att-owner-'));
-  const file = join(dir, 'metadata-pack-review-20261223.zip');
+  const file = join(dir, 'report.md');
+  const image = join(dir, 'chart.png');
+  writeFileSync(file, 'existing');
+  writeFileSync(image, 'chart');
   const channel = new FakeChannel();
   const handlers = {};
   channel.on = (h) => Object.assign(handlers, h);
@@ -166,9 +173,11 @@ test('本人群聊明确要求打包发回：只免一次，只发到原话题',
     agent: {
       type: 'claude', label: 'mock', modelLabel: 'default',
       runTask({ guard: run }) {
-        writeFileSync(file, 'zip');
-        const send = () => post(run.url, '/attachment', { token: run.token, files: [file] });
-        pending = Promise.all([send(), send()]);
+        const send = (args) => post(run.url, '/attachment', { token: run.token, ...args });
+        pending = Promise.all([
+          send({ files: [file], images: [image] }),
+          send({ files: [file], chatId: 'oc_other', replyTo: 'om_other' }),
+        ]);
         return { done: pending.then(() => ({ code: 0 })) };
       },
     },
@@ -181,23 +190,23 @@ test('本人群聊明确要求打包发回：只免一次，只发到原话题',
   await bridge.init();
   await handlers.message({
     senderId: 'owner', chatType: 'group', chatId: 'oc_group', messageId: 'om_request',
-    content: '最新的 skill 打包发给我', resources: [],
+    content, resources: [],
   });
-  const first = await channel.nextSend();
-  assert.equal(first.input.file?.source, file);
-  assert.equal(first.to, 'oc_group');
-  assert.deepEqual(first.opts, { replyTo: 'om_request', replyInThread: true });
-  const approval = await channel.nextSend();
-  assert.equal(approvals.decide(approvalIdFromCard(approval.input.card), 'deny', 'owner').ok, true);
-  assert.deepEqual((await pending).map((r) => r.ok).sort(), [false, true]);
-});
+  await channel.nextSend();
+  assert.deepEqual((await pending).map((r) => r.ok), [true, true]);
+  assert.deepEqual(channel.sent.map(({ input }) => input.file?.source ?? input.image?.source).sort(), [file, file, image].sort());
+  for (const msg of channel.sent) {
+    assert.equal(msg.to, 'oc_group');
+    assert.deepEqual(msg.opts, { replyTo: 'om_request', replyInThread: true });
+  }
+}
 
-test('guard /attachment：不明确、非本人直接发起或附件不符时保留群内确认', async (t) => {
+test('guard /attachment：定时任务、协作、来源缺失或话题不符时不能继承本人直发权限', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'lb-att-confirm-'));
   const file = join(dir, 'report.zip');
   writeFileSync(file, 'zip');
   const channel = new FakeChannel();
-  const approvals = new ApprovalManager({ channel, getOwnerId: () => 'owner' });
+  const approvals = new ApprovalManager({ channel, getOwnerId: () => 'owner', timeoutMs: 1500 });
   const guard = await startGuardServer({ approvals, channel, config: {} });
   t.after(async () => {
     await guard.close();
@@ -206,28 +215,21 @@ test('guard /attachment：不明确、非本人直接发起或附件不符时保
   const text = '把 report.zip 发给我';
   const owner = {
     role: 'owner', chatType: 'group', chatId: 'oc_group', cwd: dir,
-    sendOpts: { replyTo: 'om_request', replyInThread: true }, directAttachmentRequest: text,
-    startedAt: Date.now() + 1000, guest: {}, roundAllowed: new Set(),
+    sendOpts: { replyTo: 'om_request', replyInThread: true }, requestText: text,
+    guest: {}, roundAllowed: new Set(),
   };
-  approvals.registerRun('named', { ...owner });
-  const named = await post(guard.url, '/attachment', { token: 'named', files: [file] });
-  assert.equal(named.ok, true);
-  assert.equal((await channel.nextSend()).input.file.source, file);
   for (const [i, overrides] of [
-    { directAttachmentRequest: '最新的 skill 打包发给我' },
-    { directAttachmentRequest: '先不要把 report.zip 发给我' },
-    { directAttachmentRequest: '解释一下「把 report.zip 发给我」' },
-    { directAttachmentRequest: '把 report.zip 发给我同事' },
-    { directAttachmentRequest: '把 report.zip 私聊发给我' },
-    { directAttachmentRequest: '把 report.zip 发到别的群' },
-    { directAttachmentRequest: '把 other.zip 发给我' },
-    { directAttachmentRequest: '截图发给我' },
-    { directAttachmentRequest: undefined, requestText: text },
-    { sendOpts: {} }, { roundDenied: true }, { role: 'guest' },
+    {},
+    { scope: 'cron:report', sendOpts: {} },
+    { relayChain: ['peer'], requester: { openId: 'owner' } },
+    { directOwnerMessageId: 'om_other' },
+    { directOwnerMessageId: 'om_request', sendOpts: { replyTo: 'om_request', replyInThread: false } },
+    { directOwnerMessageId: 'om_request', roundDenied: true },
+    { directOwnerMessageId: 'om_request', role: 'guest' },
   ].entries()) {
     const token = `task-${i}`;
     approvals.registerRun(token, { ...owner, ...overrides });
-    const req = post(guard.url, '/attachment', { token, files: [file], caption: text });
+    const req = post(guard.url, '/attachment', { token, files: [file], caption: text, directOwnerMessageId: 'om_request' });
     if (!overrides.role && !overrides.roundDenied) {
       const msg = await channel.nextSend();
       assert.ok(msg.input.card, JSON.stringify(overrides));
@@ -235,17 +237,11 @@ test('guard /attachment：不明确、非本人直接发起或附件不符时保
     }
     assert.equal((await req).ok, false);
   }
-  approvals.registerRun('batch', { ...owner });
-  const extra = join(dir, 'extra.zip');
-  writeFileSync(extra, 'zip');
-  const batch = post(guard.url, '/attachment', { token: 'batch', files: [file, extra] });
-  const card = (await channel.nextSend()).input.card;
-  approvals.decide(approvalIdFromCard(card), 'deny', 'owner');
-  assert.equal((await batch).ok, false);
-  assert.ok(channel.sent.slice(1).every((m) => m.input.card));
+  assert.equal(channel.sent.length, 5);
+  assert.ok(channel.sent.every((m) => m.input.card));
 });
 
-test('guard /attachment：本人未明确要求群发时需授权，本轮允许后不再弹卡', async () => {
+test('guard /attachment：非本人直接发起的群任务经本轮允许后不再弹卡', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lb-att-'));
   const channel = new FakeChannel();
   const approvals = new ApprovalManager({
