@@ -77,13 +77,14 @@ export function classifyTask(buckets, task, association, now, today, timezone) {
 }
 
 // 手动汇总不运行定时检查器，不写入催办、反馈或日报发送状态。
-export async function summarizeTasks({ group, chat, readTask, canSend, mine, byPerson, getMembers, now = Date.now() }) {
+export async function summarizeTasks({ group, chat, readTask, canSend, mine, byPerson, getMembers, partial = false, now = Date.now() }) {
   const { timezone, invalidTimezone } = getTimeConfig(group);
   if (invalidTimezone) return { ok: false, code: 'invalid_timezone' };
   const today = getZonedParts(now, timezone).date;
   const buckets = reportBuckets();
   const open = [];
   let unknown = 0;
+  let verified = 0;
   const disabled = { ok: false, code: 'disabled' };
   for await (const { guid, association, result } of readAssociations(chat, readTask, canSend)) {
     if (!canSend()) return disabled;
@@ -93,6 +94,7 @@ export async function summarizeTasks({ group, chat, readTask, canSend, mine, byP
       continue;
     }
     if (mine && !task.assignees.some((person) => person.openId === mine)) continue;
+    verified++;
     invalidateStaleFeedback(association, task);
     classifyTask(buckets, task, association, now, today, timezone);
     if (!task.completed) open.push({ task, association });
@@ -114,7 +116,9 @@ export async function summarizeTasks({ group, chat, readTask, canSend, mine, byP
   }
   const b = buckets;
   const lines = [`**${mine ? '我负责的任务' : '本群任务概览'} · ${today}**（${timezone}）`];
+  if (partial) lines.push('本话题创建回执未全部核实，仅统计已确认的任务。');
   if (unknown) lines.push(mine ? '部分数据未核实，仅展示已确认结果。' : `${unknown} 项未核实，未计入以下统计。`);
+  if (!verified && (partial || unknown)) return { ok: true, partial: true, text: lines.join('\n') };
   lines.push(`今日新增 ${b.createdToday.length} · 今日完成 ${b.completedToday.length}`,
     `今日到期未完 ${b.dueToday.length} · 逾期未完 ${b.overdueOpen.length} · 明日到期 ${b.tomorrowDue.length}`);
   if (b.blockedProgress.length || b.estimated.length) {
@@ -130,13 +134,16 @@ export async function summarizeTasks({ group, chat, readTask, canSend, mine, byP
     const deadline = task.isAllDay ? `${date} 全天` : date === today ? due.slice(11) : due;
     const label = `${safe(task.summary)} · ${deadline} 到期${eta ? ` · 预计 ${eta}` : ''}${isBlocked(association) ? ' · 阻塞' : ''}`;
     const owners = mine ? [] : task.assignees.map((a) => names.get(a.openId) || '负责人未解析');
+    if (!mine && association.receipt && association.unresolvedOwners) {
+      owners.push(`${association.unresolvedOwners} 位负责人未解析`);
+    }
     rows.push(owners.length ? `${owners.join('、')}：${label}` : label);
   }
   if (byPerson) rows.sort((a, b) => a.localeCompare(b, 'zh-CN'));
   if (rows.length) lines.push('', byPerson ? '**截至今日到期未完**' : '**待完成**');
   lines.push(...rows.slice(0, 20).map((r) => `- ${r}`));
   if (rows.length > 20) lines.push(`另有 ${rows.length - 20} 项未展开。`);
-  return { ok: true, partial: unknown > 0, text: lines.join('\n') };
+  return { ok: true, partial: partial || unknown > 0, text: lines.join('\n') };
 }
 
 export function buildReportText({ buckets, today, timeZone }) {

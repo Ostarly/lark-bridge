@@ -5,7 +5,7 @@
 ## 1. 范围与硬约束
 - 范围：自然语言批量建任务与维护、逾期跟进、日报、查询；不另建任务库、审批或升级流程。
 - 飞书 Task v2 为任务真源；本地只存本插件在本群创建并关联的 GUID、`originalDue`、进度/ETA 上下文、去重/幂等状态、配置。
-- 只逐条 `GET /task/v2/tasks/{guid}` 回读本群关联任务；禁用 `/tasks` 全量列表与 `/tasks/search` 作数据源；不要求固定清单或用户 OAuth。
+- 逐条 GET 本群关联任务，不扫个人列表、不搜索全量任务。仅 owner 在原话题手动查询、汇总时，`receipts.mjs` 可用本机已授权的 lark-cli 补查本应用在该话题发出的创建回执。按当前消息在 CLI 下的发送者、任务创建人、回执时间窗、标题和 GUID 核实；跨应用不复用 open_id，只映射已核验的本人。临时结果不写关联，不用于维护、访客查询、催办或日报。
 - 进度/ETA 不改 `due`；不主动设原生提醒；原话题 @ 仅催逾期负责人；日报不 @；个人反馈限本人任务；访客不获通用写；仅取消任务需逐次二次确认后 `DELETE`，确认产品方案不等于确认删除某条任务。
 
 ## 2. 模块归属
@@ -15,6 +15,7 @@
 `plugins/task-assistant/` 内按职责分工。
 
 - `plugin.mjs` 管绑定、群队列与定时器，`tools.mjs` 定义工具和成员白名单。
+- `receipts.mjs` 只为本人手动查询构造临时视图。同一个 GUID 只查一次，标题与创建时间必须同时匹配同一张回执。本应用的卡片无法解析时标记结果不完整，继续核对其余可用回执。
 - `create.mjs` 固定创建计划，`query.mjs` 做查询和可见性过滤，`api.mjs` 统一接口解析与错误分类。
 - `maintain.mjs` 管本人维护，`assigned.mjs` 管成员更新，`members.mjs` 解析成员与改派，`feedback.mjs` 校验反馈，`cancel.mjs` 管删除确认。
 - `checker.mjs` 执行巡检，`schedule.mjs` 判断时段，`observations.mjs` 回读和解析任务，`report.mjs` 汇总，`transport.mjs` 校验并回复原话题。

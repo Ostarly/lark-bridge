@@ -124,6 +124,94 @@ function createEchoHandler() {
   return { handler, tasks };
 }
 
+test('本人原话题查询与汇总：核实创建回执，不导入、不串群、不混用不同应用的身份', async t => {
+  const temp = makeTemp();
+  t.after(temp.cleanup);
+  writeBindings(temp.rootDir, { oc_g1: { profile: 'profile-a', appId: 'cli_a' } });
+  const channel = new FakeChannel({ members: [{ id: 'ou_owner', name: '甲' }] });
+  const context = makeContext({ temp, channel, groups: { oc_g1: { enabled: true, memberAccess: true } } });
+  const run = ownerRun({ pluginId: 'task-assistant', messageId: 'om_ask', threadId: 'omt_1', text: '任务面板看不见' });
+  const topic = { chat_id: run.chatId, root_id: run.rootId, thread_id: run.threadId };
+  const guids = Array.from({ length: 13 }, (_, i) => `12345678-1111-2222-3333-${String(i + 1).padStart(12, '0')}`);
+  const now = Date.now();
+  const receipt = indexes => ({ ...topic, msg_type: 'interactive', sender: { sender_type: 'app', id: 'cli_a' },
+    create_time: String(now - 1000), update_time: String(now + 1000),
+    body: { content: JSON.stringify({ header: { title: { content: 'Claude · 已完成' } }, body: { elements: [
+      { tag: 'markdown', content: '两项飞书任务均已创建并核验成功。' },
+      { tag: 'markdown', content: indexes.map(i => `[改造${i}](https://applink.feishu.cn/client/todo/detail?guid=${guids[i]}&suite_entity_num=t${i})`).join('\n') },
+    ] } }) } });
+  const items = [{ ...topic, message_id: run.messageId, sender: { sender_type: 'user', id: 'ou_cli' } },
+    receipt([0, 1, 0]), { ...receipt([2]), chat_id: 'oc_other' }, { ...receipt([2]), root_id: 'om_other' },
+    { ...receipt([2]), sender: { sender_type: 'app', id: 'cli_b' } }, { ...receipt([2]), deleted: true }];
+  const calls = [];
+  let fault;
+  const plugin = createPlugin(context, async (_, args) => {
+    calls.push(args);
+    if (args[0] === 'api') {
+      if (fault === 'revoked') writeBindings(temp.rootDir, {});
+      if (fault === 'denied') return { code: 1 };
+      return { code: 0, json: { ok: true, data: { items } } };
+    }
+    const guid = JSON.parse(args[args.indexOf('--params') + 1]).task_guid;
+    const i = guids.indexOf(guid);
+    const task = { guid, summary: `改造${i}`, created_at: String(now), creator: { type: 'user', id: 'ou_cli' },
+      members: [{ type: 'user', id: i ? 'ou_owner' : 'ou_cli', role: 'assignee' }], tasklists: [],
+      status: 'todo', completed_at: '0', due: { timestamp: String(now + 60000) }, ...fault };
+    return { code: 0, json: { ok: true, data: { task } } };
+  });
+  const query = () => plugin.handleTool(run, 'task_query', {});
+  const result = await query();
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.tasks.map(task => task.summary), ['改造0', '改造1']);
+  assert.equal(result.tasks[0].assignees[0].isSelf, true);
+  assert.equal(result.tasks[0].inTasklist, false);
+  assert.equal(result.tasks[0].readOnly, true);
+  assert.equal(calls.length, 3);
+  // 同一任务有多份回执时，较早的无效回执不能覆盖有效回执，也不能拼接时间窗。
+  items.push({ ...receipt([0, 2]), update_time: String(now - 50) },
+    { ...receipt([2]), create_time: String(now + 50) });
+  calls.length = 0;
+  const repeated = await query();
+  assert.equal(repeated.ok, false);
+  assert.deepEqual(repeated.tasks.map(task => task.summary), ['改造0', '改造1']);
+  assert.equal(calls.length, 4);
+  items.splice(-2);
+  items.push({ ...receipt([2]), body: { content: '{' } });
+  const damaged = await query();
+  assert.equal(damaged.ok, false);
+  assert.deepEqual(damaged.tasks.map(task => task.summary), ['改造0', '改造1']);
+  items.pop();
+  calls.length = 0;
+  items.push(receipt(guids.map((_, i) => i)));
+  const limited = await query();
+  assert.equal(limited.ok, false);
+  assert.equal(limited.tasks.length, 12);
+  assert.equal(calls.length, 13);
+  items.pop();
+  const mine = await plugin.handleTool({ ...run, text: '总结我的任务' }, 'task_summary', {});
+  assert.match(mine.text, /改造0/);
+  assert.doesNotMatch(mine.text, /改造1/);
+  calls.length = 0;
+  const guest = { ...run, role: 'guest', guestAccessCheck: () => true };
+  assert.deepEqual((await plugin.handleTool(guest, 'task_assigned_query', {})).tasks, []);
+  assert.deepEqual((await plugin.handleTool({ ...run, threadId: null }, 'task_query', {})).tasks, []);
+  assert.equal(calls.length, 0);
+  for (fault of [{ guid: guids[2] }, { creator: { id: 'ou_other' } }, { created_at: '1' }, { summary: '无关' }, 'denied']) {
+    const failed = await query();
+    assert.equal(failed.ok, false);
+    assert.deepEqual(failed.tasks, []);
+  }
+  const incomplete = await plugin.handleTool({ ...run, text: '总结我的任务' }, 'task_summary', {});
+  assert.equal(incomplete.partial, true);
+  assert.match(incomplete.text, /未.*核实/);
+  assert.doesNotMatch(incomplete.text, /今日新增 0/);
+  fault = 'revoked';
+  calls.length = 0;
+  assert.equal((await query()).code, 'disabled');
+  assert.equal(calls.length, 1);
+  assert.equal(channel.requests.length, 0);
+});
+
 test('task-assistant：仅 owner 直接群 + 群启用 + 静态绑定匹配暴露与执行；关停/隔离拒绝', async () => {
   const temp = makeTemp();
   try {

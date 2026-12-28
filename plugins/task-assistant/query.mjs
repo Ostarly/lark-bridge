@@ -71,20 +71,17 @@ function queryRoster(channel, runCtx) {
   return { getRoster, resolvePeople };
 }
 
-export async function handleTaskQuery(runCtx, { store, channel, canSend }) {
-  let state;
-  try {
-    state = store.read();
-  } catch {
-    return { ok: false, error: '本地状态不可用', code: 'state_invalid' };
-  }
-  const chat = state.chats[runCtx.chatId];
+export async function handleTaskQuery(runCtx, { chat, request, partial, channel, canSend }) {
   const tasks = [];
-  let allOk = true;
+  let allOk = !partial;
   const { getRoster, resolvePeople } = queryRoster(channel, runCtx);
   const disabled = { ok: false, error: '任务助手已停用或绑定已撤销', code: 'disabled' };
-  for await (const { association, result } of readAssociations(chat, guid => requestTask(channel, guid), canSend)) {
+  for await (const { association, result } of readAssociations(chat, request, canSend)) {
     if (!canSend()) return disabled;
+    if (association.receipt && result.status === 'rejected') {
+      allOk = false;
+      continue;
+    }
     try {
       if (result.status === 'rejected') throw result.reason;
       const parsed = extractTask(result.value);
@@ -127,6 +124,12 @@ export async function handleTaskQuery(runCtx, { store, channel, canSend }) {
               ? task.url
               : association.url ?? null,
           ...queryFeedbackFields(association, task),
+          ...(association.receipt ? {
+            readOnly: true,
+            inTasklist: Array.isArray(task.tasklists) ? task.tasklists.length > 0 : null,
+            assigneeCount: task.members.filter(m => m.role === 'assignee').length,
+            assignedToMe: task.members.some(m => m.role === 'assignee' && m.id === runCtx.senderId),
+          } : {}),
           assignees: resolvePeople(task, 'assignee', roster),
           followers: resolvePeople(task, 'follower', roster),
         });
@@ -155,7 +158,7 @@ export async function handleTaskQuery(runCtx, { store, channel, canSend }) {
     }
   }
   if (!canSend()) return disabled;
-  return { ok: allOk, tasks, ...(allOk ? {} : { error: '部分任务读取失败' }) };
+  return { ok: allOk, tasks, ...(allOk ? {} : { error: '部分任务或话题回执未核实，仅展示已确认结果' }) };
 }
 
 export async function handleTaskAssignedQuery(runCtx, { store, channel, canSend }) {
