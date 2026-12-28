@@ -1,5 +1,7 @@
 # Agent.md — lark-bridge
 
+> **开发前、发 PR 前必读 [CONTRIBUTING.md](CONTRIBUTING.md)。** 修改已有功能先定位负责模块。全新功能先写清职责、接入点、权限和验证方法，再动手。提交 PR 时按[模板](.github/pull_request_template.md)说明模块选择和验证结果。
+
 飞书/Lark 消息 ↔ 本机 coding agent（DSH / Claude Code）的轻量桥。参考 `zarazhangrui/lark-coding-agent-bridge`
 的思路；默认 agent 是 DSH（`dsh --profile headless --json`），每个 profile 可固定选 Claude Code。
 
