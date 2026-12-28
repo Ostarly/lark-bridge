@@ -1,3 +1,4 @@
+import { createWakeSignal } from './poll.js';
 import { dirname, join } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { errorMessage } from '../log.js';
@@ -84,7 +85,13 @@ export async function createCollaborationService({
   const workflow = new WorkflowService({ db, teams, outbox });
   const artifactStore = new ArtifactStore({ rootDir: artifactsDir });
   const isolation = resolveIsolation({ config, runtime: agent, guardUrl });
-  const delegation = createDelegation({ db, teams, localBotId, tenantId: cfg.tenantId || 'default', config, isolation,
+  const signal = createWakeSignal(dbPath, () => {
+    void runner.wake().catch(err => log?.warn?.('协作唤醒失败', { error: errorMessage(err) }));
+    delivery.poll.wake();
+    delegation.wake();
+    progress.wake();
+  }, log);
+  const delegation = createDelegation({ notify: signal.notify, db, teams, localBotId, tenantId: cfg.tenantId || 'default', config, isolation,
     root: isolation.isolatedWorkspaceRoot || join(artifactStore.rootDir, 'work'),
     channel, approvals, log, readDoc, assess: ctx => execute(ctx), pollIntervalMs: cfg.pollIntervalMs || 2000 });
   const execute = createRuntimeExecutor({
@@ -99,9 +106,8 @@ export async function createCollaborationService({
     isolation,
     pollIntervalMs: cfg.pollIntervalMs || 2000,
     log,
-    notify: async (botId) => {
-      if (botId === localBotId) await runner.wake();
-    },
+    maxConcurrency: cfg.maxConcurrency || 2,
+    onSettled: signal.notify,
   });
   const delivery = new OutboxDeliveryWorker({
     outbox,
@@ -135,11 +141,7 @@ export async function createCollaborationService({
       [scope.tenantId, scope.chatId],
     );
     if (!row) return null;
-    try {
-      return await teams.getTeamView(row.team_id, scope);
-    } catch (err) {
-      throw err;
-    }
+    return teams.getTeamView(row.team_id, scope);
   }
 
   async function listProjects(teamId, chatId) {
@@ -196,7 +198,7 @@ export async function createCollaborationService({
       executeManager: execute,
       intake,
     });
-    void runner.wake().catch(() => {});
+    signal.notify();
     return result;
   }
 
@@ -209,7 +211,7 @@ export async function createCollaborationService({
       actor: actorFor(actorUserId),
       plan: { ...plan, threadRootMessageId },
     });
-    void runner.wake().catch(() => {});
+    signal.notify();
     return result;
   }
 
@@ -226,6 +228,7 @@ export async function createCollaborationService({
     if (!['confirmed', 'not_found'].includes(result)) throw new Error('请先核对平台实际送达情况');
     const updated = await outbox.reconcile({ outboxId, result, remoteMessageId });
     if (updated.status === 'confirmed') await delivery.recoverConfirmed();
+    signal.notify();
     return updated;
   }
 
@@ -257,7 +260,7 @@ export async function createCollaborationService({
     }
     if (action === 'resume') {
       const result = await workflow.resumeProject({ teamId: team.teamId, scope, actor: actorFor(actorUserId), projectId, expectedVersion });
-      void runner.wake().catch(() => {});
+      signal.notify();
       return result;
     }
     if (action === 'cancel') {
@@ -293,6 +296,7 @@ export async function createCollaborationService({
     start() {
       if (heartbeatTimer) return;
       void recover();
+      signal.start();
       runner.start();
       delivery.start();
       progress.start();
@@ -303,6 +307,7 @@ export async function createCollaborationService({
     async stop() {
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       heartbeatTimer = null;
+      signal.stop();
       const draining = [runner.stop(), delivery.stop()];
       execute.stopAll?.();
       await Promise.allSettled([...draining, recovering, progress.stop(), delegation.stop()]);

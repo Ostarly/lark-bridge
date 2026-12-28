@@ -764,3 +764,22 @@ test('停止期间等在途任务完成，Runner 与 Outbox 均不再领取下�
     assert.equal(worker.running, false);
   }
 });
+
+
+test('同一 Runner 按可用槽位补位，不超过 Bot 并发上限', { timeout: 3000 }, async () => {
+  const queue = [1, 2, 3], started = [], gates = queue.map(() => Promise.withResolvers());
+  const worker = new CollaborationRunner({ workflow: { claimJob: async () => queue.shift() }, db: {},
+    botId: 'b', execute() {}, artifactStore: { rootDir: '.' }, maxConcurrency: 2 });
+  worker.runJob = async id => { started.push(id); await gates[id - 1].promise; };
+  const done = worker.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(started, [1, 2]);
+  await worker.tick();
+  assert.deepEqual(started, [1, 2]);
+  gates[1].resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(started, [1, 2, 3]);
+  gates[0].resolve(); gates[2].resolve();
+  assert.equal((await done).processed, 3);
+  await worker.stop();
+});

@@ -38,6 +38,9 @@ export function classifyIntent(text, mode = 'smart', members = []) {
   if (/^(?:先)?(?:暂不执行|取消协作提案|先别执行|不用执行了)$/.test(s)) return 'cancel';
   if (/^(?:(?:按|按照)(?:刚才|之前|上面)的分工)?(?:开始(?:执行)?|确认协作|启用团队协作)(?:吧)?$/.test(s)) return 'confirm';
   if (discussionOnly(s) || greeting.test(s)) return 'ordinary';
+  // 仅跳过明确的单项查询，复合任务仍按原有流程确认或澄清。
+  if (/^(?:请|麻烦)?(?:帮我)?(?:看看|看下|看一下|查查|查下|查一下|查询)?(?:今天|今日|昨天|昨日|本周|上周)(?:的)?(?:新增|收入|付费|留存|活跃|天气)(?:人数|数据|怎么样|如何|是多少)?[？?]?$/.test(s) ||
+      /^(?:这个|这句话|这|这段话)(?:怎么理解|是什么意思)[？?]?$/.test(s)) return 'ordinary';
   if (question.test(s)) return 'assess';
   const { workers, reviewers } = assignments(s, members);
   const split = workers.length > 0 && reviewers.length > 0 &&

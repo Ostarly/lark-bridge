@@ -1,3 +1,4 @@
+import { createPoller } from './poll.js';
 import { classifyDeliveryError } from '../delivery/sender.js';
 import { CollabError } from './errors.js';
 
@@ -27,28 +28,22 @@ export class OutboxDeliveryWorker {
     this.send = send;
     this.db = db;
     this.log = log;
-    this.pollIntervalMs = pollIntervalMs;
     this.onDelivered = onDelivered;
-    this.timer = null;
-    this.stopped = null; // 未启动定时器时也支持手动 tick。
+    this.stopped = false;
     this.running = false;
+    this.poll = createPoller(pollIntervalMs, async () => (await this.tick()).processed,
+      err => this._log('warn', 'Outbox tick 失败', { error: err.message }));
   }
 
   start() {
-    if (this.stopped === false) return;
     this.stopped = false;
-    this.timer = setInterval(() => {
-      void this.tick().catch((err) => this._log('warn', 'Outbox tick 失败', { error: err.message }));
-    }, this.pollIntervalMs);
-    this.timer.unref?.();
-    void this.tick().catch((err) => this._log('warn', 'Outbox 启动 tick 失败', { error: err.message }));
+    this.poll.start();
   }
 
-  stop() {
+  async stop() {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-    return this.inflight;
+    await this.poll.stop();
+    await this.inflight;
   }
 
   _log(level, message, fields = {}) {

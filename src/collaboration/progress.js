@@ -1,3 +1,4 @@
+import { createPoller } from './poll.js';
 import { createHash, randomUUID } from 'node:crypto';
 
 export const PLANNING_LEASE_MS = 90_000;
@@ -179,7 +180,7 @@ function transient(err) {
 
 // 只处理新确认且显式绑定 live.bot 的卡。每次从共享库重建快照，不重放派单或成果投递。
 export function createProgress({ db, channel, localBotId, tenantId, teams, log, pollIntervalMs, now = Date.now }) {
-  let timer, stopped = false;
+  let stopped = false;
   const pending = new Map();
   const planning = new Map();
   const bound = `tenant_id=? AND token_hash='task' AND json_extract(payload_json,'$.live.bot')=?
@@ -208,6 +209,8 @@ export function createProgress({ db, channel, localBotId, tenantId, teams, log, 
   }
 
   const eligible = `${bound}
+    AND EXISTS (SELECT 1 FROM teams t WHERE t.team_id=json_extract(team_proposals.payload_json,'$.teamId')
+      AND t.manager_bot_id=json_extract(team_proposals.payload_json,'$.live.bot') AND t.status='active')
     AND COALESCE(json_extract(payload_json,'$.live.done'),0)=0
     AND COALESCE(json_extract(payload_json,'$.live.retryAt'),0)<=?
     AND COALESCE(json_extract(payload_json,'$.live.until'),0)<=?`;
@@ -297,19 +300,15 @@ export function createProgress({ db, channel, localBotId, tenantId, teams, log, 
     if (stopped) return;
     const rows = await db.all(`SELECT proposal_id FROM team_proposals WHERE ${eligible}`, filters());
     await Promise.all(rows.map(row => refresh(row.proposal_id)));
+    return rows.length;
   }
+  const poll = createPoller(pollIntervalMs, tick, () => log?.warn?.('扫描协作进度卡失败'));
   return {
     tick, refresh, trackPlanning, endPlanning,
-    start() {
-      if (timer) return;
-      const poll = () => void tick().catch(() => log?.warn?.('扫描协作进度卡失败'));
-      timer = setInterval(poll, pollIntervalMs);
-      timer.unref?.();
-      poll();
-    },
+    start: poll.start, wake: poll.wake,
     async stop() {
       stopped = true;
-      clearInterval(timer);
+      await poll.stop();
       for (const id of planning.keys()) endPlanning(id);
       await Promise.allSettled([...pending.values()].map(entry => entry.promise));
     },

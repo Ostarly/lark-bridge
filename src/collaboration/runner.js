@@ -1,3 +1,4 @@
+import { createPoller } from './poll.js';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { readFrozenText } from './artifacts.js';
@@ -132,7 +133,7 @@ function buildReviewerPrompt({ contract, workItem, artifacts, job, contents, dep
 export class CollaborationRunner {
   constructor({
     workflow, db, botId, execute, artifactStore, isolation,
-    notify = () => {}, log = null, pollIntervalMs = 2000, workRoot = null, leaseMs = 60_000,
+    notify, onSettled, maxConcurrency = 1, log = null, pollIntervalMs = 2000, workRoot = null, leaseMs = 60_000,
   } = {}) {
     if (!workflow || !db || !botId || typeof execute !== 'function' || !artifactStore) {
       throw new CollabError('CollaborationRunner 参数不完整', 'invalid_config');
@@ -144,31 +145,32 @@ export class CollaborationRunner {
     this.artifactStore = artifactStore;
     this.isolation = isolation || { readOnlyReady: false, writeReady: false, reason: '未评估隔离状态' };
     this.notify = notify;
+    this.onSettled = onSettled;
+    this.maxConcurrency = maxConcurrency;
+    this.slots = new Set();
+    this.claiming = false;
     this.log = log;
-    this.pollIntervalMs = pollIntervalMs;
     this.leaseMs = leaseMs;
     this.workRoot = workRoot || this.isolation.isolatedWorkspaceRoot || join(artifactStore.rootDir, 'work');
     this.stopped = null; // 未启动定时器时也支持手动 tick。
-    this.timer = null;
-    this.running = false;
-    this._again = false;
+    this.poll = createPoller(pollIntervalMs, async () => {
+      const { processed } = await this.tick();
+      return processed || this.running;
+    }, err => this._log('warn', '协作调度失败', { error: err.message }));
   }
+
+  get running() { return this.slots.size > 0; }
 
   start() {
-    if (this.stopped === false) return;
     this.stopped = false;
-    this.timer = setInterval(() => {
-      void this.tick().catch((err) => this._log('warn', '协作 Runner tick 失败', { error: err.message }));
-    }, this.pollIntervalMs);
-    this.timer.unref?.();
-    void this.tick().catch((err) => this._log('warn', '协作 Runner 启动 tick 失败', { error: err.message }));
+    this.poll.start();
   }
 
-  stop() {
+  async stop() {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-    return this.inflight;
+    await this.poll.stop();
+    await this.claimDone;
+    await Promise.allSettled([...this.slots]);
   }
 
   async wake() {
@@ -183,6 +185,7 @@ export class CollaborationRunner {
   }
 
   async _notifyRole(workItemId, jobType) {
+    if (!this.notify) return;
     try {
       const rows = await this.db.all(
         `SELECT target_bot_id FROM jobs
@@ -190,9 +193,7 @@ export class CollaborationRunner {
         [workItemId, jobType],
       );
       for (const row of rows) {
-        if (row.target_bot_id === this.botId) {
-          this._again = true;
-        } else {
+        if (row.target_bot_id !== this.botId) {
           try {
             await this.notify(row.target_bot_id, { workItemId, jobType });
           } catch (err) {
@@ -207,33 +208,42 @@ export class CollaborationRunner {
     }
   }
 
-  tick() {
-    if (this.stopped) return Promise.resolve({ processed: 0, skipped: true });
-    if (this.running) return Promise.resolve({ processed: 0, skipped: true });
-    this.inflight = this._drain();
-    return this.inflight;
-  }
-
-  async _drain() {
-    this.running = true;
+  async tick() {
+    if (this.stopped || this.claiming || this.slots.size >= this.maxConcurrency) return { processed: 0, skipped: true };
+    const batch = new Set();
     let processed = 0;
-    try {
-      while (!this.stopped) {
-        let job;
+    do {
+      // 串行领取、并行执行，空队列只查询一次。并发资格仍以数据库事务为准。
+      if (!this.claiming && !this.stopped) {
+        this.claiming = true;
+        const finished = Promise.withResolvers();
+        this.claimDone = finished.promise;
         try {
-          job = await this.workflow.claimJob({ botId: this.botId, leaseMs: this.leaseMs });
+          while (!this.stopped && this.slots.size < this.maxConcurrency) {
+            const job = await this.workflow.claimJob({ botId: this.botId, leaseMs: this.leaseMs });
+            if (!job) break;
+            const slot = this.runJob(job).catch(err => {
+              this._log('warn', '协作任务失败', { error: err.message });
+            }).finally(() => {
+              this.slots.delete(slot);
+              if (!this.stopped) this.onSettled?.();
+            });
+            this.slots.add(slot);
+            batch.add(slot);
+            processed++;
+          }
         } catch (err) {
           this._log('warn', '领取 Job 失败', { error: err.message });
-          break;
+        } finally {
+          this.claiming = false;
+          finished.resolve();
         }
-        if (!job) break;
-        processed += 1;
-        await this.runJob(job);
       }
-      return { processed };
-    } finally {
-      this.running = false;
-    }
+      if (!batch.size) break;
+      await Promise.race(batch);
+      for (const slot of batch) if (!this.slots.has(slot)) batch.delete(slot);
+    } while (batch.size || (!this.stopped && !this.claiming && this.slots.size < this.maxConcurrency));
+    return { processed };
   }
 
   async runJob(job) {
