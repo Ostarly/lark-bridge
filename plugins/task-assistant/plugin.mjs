@@ -11,6 +11,7 @@ import { handleTaskCreate } from './create.mjs';
 import { handleTaskUpdate } from './maintain.mjs';
 import { createMemberResolver } from './members.mjs';
 import { handleTaskQuery, handleTaskAssignedQuery } from './query.mjs';
+import { queryScope } from './receipts.mjs';
 import { summarizeTasks } from './report.mjs';
 import {
   TASK_SUMMARY,
@@ -78,7 +79,7 @@ function hasGuestIdentityArgs(args) {
   );
 }
 
-export function createPlugin(context) {
+export function createPlugin(context, runCli) {
   const storage = createTaskStore(context.stateDir, {
     appId: context.appId,
     profile: context.profile,
@@ -184,7 +185,14 @@ export function createPlugin(context) {
         return handleTaskCreate(runCtx, args, { store, channel: context.channel, canSend });
       }
       if (toolName === 'task_query') {
-        return handleTaskQuery(runCtx, { store, channel: context.channel, canSend });
+        let chat;
+        try {
+          chat = store.read().chats[runCtx.chatId];
+        } catch {
+          return { ok: false, error: '本地状态不可用', code: 'state_invalid' };
+        }
+        const scope = await queryScope(chat, runCtx, context, canSend, runCli);
+        return handleTaskQuery(runCtx, { ...scope, channel: context.channel, canSend });
       }
       const resolver = createMemberResolver({
         channel: context.channel,
@@ -271,12 +279,12 @@ export function createPlugin(context) {
       return withLock(chatId, async () => {
         const store = storage.forChat(chatId);
         if (!canSend()) return { ok: false, code: 'disabled' };
-        const chat = store.read().chats[chatId] ?? {};
+        const scope = await queryScope(store.read().chats[chatId], runCtx, context, canSend, runCli);
         return summarizeTasks({
-          group: context.config.groups[chatId], chat, canSend,
+          group: context.config.groups[chatId], chat: scope.chat, partial: scope.partial, canSend,
           mine: owner && intent !== 'mine' ? null : senderId,
           byPerson: intent === 'assignees',
-          readTask: (guid) => readTaskForCheck(guid, canSend),
+          readTask: (guid) => readTaskForCheck(guid, canSend, scope.request),
           getMembers: () => context.channel.getChatMembers(chatId, { idType: 'open_id', force: true }),
         });
       }).catch(() => ({ ok: false, code: 'summary_unavailable' }));
@@ -306,9 +314,9 @@ export function createPlugin(context) {
     if (timer && typeof timer.unref === 'function') timer.unref();
   }
 
-  async function readTaskForCheck(guid, canSend) {
+  async function readTaskForCheck(guid, canSend, request = id => requestTask(context.channel, id)) {
     if (!canSend()) throw new Error('disabled');
-    const parsed = extractTask(await requestTask(context.channel, guid));
+    const parsed = extractTask(await request(guid));
     if (!parsed.ok || parsed.task.guid !== guid) throw new Error('task_lookup_failed');
     return parsed.task;
   }
