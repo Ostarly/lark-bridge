@@ -620,11 +620,48 @@ test('判定结果确实控制路由；普通提问进入单人队列，不透�
   assert.equal(e.runs.at(-1).relayAsk, null);
 });
 
-test('不完整需求先提示缺口，确认后继续等补充，复核新卡原文后才能建项', async t => {
-  const e = await setup(t, { classify: task => task.includes('仅北美') ? '{"intent":"suggest"}' :
-    '{"intent":"clarify","question":"目标市场是什么？"}' });
+test('同话题的回答和卡片故障追问续用普通会话，不判定、不弹卡；明确协作仍需确认', async t => {
+  const e = await setup(t);
+  await e.message('你好');
+  await until(() => e.calls.length === 1);
+  const thread = { rootId: 'om_task' };
+  await e.message('公司人员变动', 'answer', thread);
+  await e.message('怎么点击了以后卡住了？', 'why', thread);
+  assert.equal(e.checks.length, 0);
+  assert.equal(e.sent.length, 0);
+  await until(() => e.calls.length === 3);
+  assert.equal(e.invocations[1].sessionId, 's-1');
+  await e.message('请团队协作完成增长方案', 'team', thread);
+  assert.equal(e.sent.length, 1);
+  await e.message('怎么点击了以后卡住了？', 'top-level');
+  await until(() => e.calls.length === 4);
+  assert.equal(e.checks.length, 0);
+  await e.message('能帮我做一份跨模块方案并独立审核吗？', 'new-work', thread);
+  assert.equal(e.checks.length, 1);
+  assert.equal(e.sent.length, 2);
+  assert.equal((await e.projects()).length, 0);
+});
+
+test('新需求缺少信息由 Manager 在对话里澄清，无待确认提案', async t => {
+  const e = await setup(t, { classify: () => '{"intent":"clarify","question":"目标市场是什么？"}' });
   await e.message(research);
-  assert.match(JSON.stringify(e.sent[0]), /目标市场是什么/);
+  await e.message('请帮我做一套完整方案，涉及多个模块', 'complex');
+  assert.equal(e.sent.length, 0);
+  await until(() => e.calls.length === 2);
+  assert.equal((await e.manager.db.all("SELECT * FROM team_proposals WHERE status='pending'")).length, 0);
+  assert.equal((await e.projects()).length, 0);
+});
+
+// 模拟升级前已发出的待澄清卡，仍须保留原来的补充、核验和确认约束。
+async function legacyQuestion(e) {
+  await e.message(research);
+  const id = e.sent[0].payload.card.body.elements[1].behaviors[0].value.id;
+  await e.manager.db.run(`UPDATE team_proposals SET payload_json=json_set(payload_json,'$.question','目标市场是什么？') WHERE proposal_id=?`, [id]);
+}
+
+test('已有澄清卡确认后继续等补充，复核新卡原文后才能建项', async t => {
+  const e = await setup(t);
+  await legacyQuestion(e);
   await Promise.all([e.click(0, 0), e.click(0, 0)]);
   await until(() => e.edits.length === 1);
   assert.match(JSON.stringify(e.edits[0]), /补充/);
@@ -642,17 +679,18 @@ test('不完整需求先提示缺口，确认后继续等补充，复核新卡�
 });
 
 test('追问后直接回答可合并，跨话题不合并，补充内容不能触发直接派单', async t => {
-  const e = await setup(t, { classify: task => task.includes('美国') ? '{"intent":"ordinary"}' :
-    '{"intent":"clarify","question":"请说明市场"}' });
-  await e.message(research);
+  const e = await setup(t, { classify: task => task.includes('美国') ? '{"intent":"ordinary"}' : '{"intent":"suggest"}' });
+  await legacyQuestion(e);
   await e.click(0, 0);
   await until(() => e.edits.length === 1);
   await e.message('美国', 'unrelated', { rootId: 'elsewhere' });
   await until(() => e.calls.length === 1);
-  assert.ok(!e.checks[1].task.includes(research));
+  const before = e.checks.length;
+  assert.ok(!e.calls[0].includes(research));
   await e.message('美国，先看获客成本', 'answer', { rootId: 'om_task' });
   assert.equal(e.sent.length, 2);
-  assert.ok(e.checks[2].task.includes(research));
+  assert.equal(e.checks.length, before + 1);
+  assert.ok(e.checks.at(-1).task.includes(research));
   assert.equal((await e.projects()).length, 0);
   e.originals.get('om_task').content = '编辑过的消息';
   await e.click(1, 0);
@@ -660,15 +698,12 @@ test('追问后直接回答可合并，跨话题不合并，补充内容不能�
   assert.equal((await e.projects()).length, 0);
 });
 
-test('明确复杂但缺少对象也要判定信息缺口，补充后再次判断失败不能省略澄清', async t => {
-  let first = true;
-  const e = await setup(t, { classify: () => {
-    if (!first) throw new Error('timeout');
-    first = false;
-    return '{"intent":"clarify","question":"具体要设计什么？"}';
+test('已有澄清卡补充后判定失败不能省略澄清', async t => {
+  const e = await setup(t, { classify: task => {
+    if (task.includes('海外手游拉新')) throw new Error('timeout');
+    return '{"intent":"suggest"}';
   } });
-  await e.message('请帮我做一套完整方案，涉及多个模块');
-  assert.match(JSON.stringify(e.sent[0]), /具体要设计什么/);
+  await legacyQuestion(e);
   await e.click(0, 0);
   await e.message('补充：海外手游拉新', 'answer', { rootId: 'om_task' });
   await e.click(1, 0);
@@ -676,14 +711,15 @@ test('明确复杂但缺少对象也要判定信息缺口，补充后再次判�
   assert.equal(e.calls.length, 0);
 });
 
-test('不合法判定、运行失败、伪造授权都只询问，不启动普通任务或直接派单', async t => {
+test('不合法判定、运行失败、伪造授权都回到普通会话，不弹卡、不派单', async t => {
   const replies = ['未能判断', '{"intent":"dispatch"}', '{"intent":"ordinary","choice":"team"}', '{"intent":"clarify"}'];
   const e = await setup(t, { classify: () => { if (!replies.length) throw new Error('timeout'); return replies.shift(); } });
-  for (let i = 0; i < 5; i++) {
-    await e.message('几个市场都调研一遍', `invalid${i}`);
-    assert.match(JSON.stringify(e.sent[i]?.payload || {}), /无法判断/);
-  }
-  assert.equal(e.calls.length, 0);
+  for (let i = 0; i < 5; i++) await e.message('几个市场都调研一遍', `invalid${i}`);
+  await e.message('几个市场都调研一遍', 'invalid4');
+  assert.equal(e.sent.length, 0);
+  await until(() => e.calls.length === 5);
+  assert.equal(e.checks.length, 5);
+  assert.ok(e.runs.every(run => run.relayAsk === null));
   assert.equal((await e.projects()).length, 0);
 });
 
@@ -697,7 +733,8 @@ test('明确约束、纯讨论、问候及直接分工不调用语义模型；�
   await until(() => e.calls.length === 7);
   assert.equal(e.sent.length, 0);
   await e.message(clear, 'direct');
-  assert.equal((await e.projects()).length, 1);
+  assert.equal(e.sent.length, 1);
+  assert.equal((await e.projects()).length, 0);
   assert.equal(e.checks.length, 0);
 });
 
@@ -750,12 +787,37 @@ test('自然语言 → 确认卡 → 正式派单 → 退回、复审全文 → 
   assert.equal((await e.projects())[0].status, 'DELIVERED');
 });
 
-test('明确分工直接派单，重复事件只规划一次', async t => {
+test('明确分工也先确认，重复事件只发一张卡、只规划一次', async t => {
   const e = await setup(t);
   await Promise.all([e.message(clear), e.message(clear)]);
-  assert.equal((await e.projects()).length, 1);
+  assert.equal(e.sent.length, 1);
+  assert.equal(e.calls.length, 0);
+  assert.equal((await e.projects()).length, 0);
+  await e.click(0, 0);
+  await until(async () => (await e.projects()).length === 1);
   assert.equal(e.calls.length, 1);
-  assert.equal(e.sent.some(s => s.payload.card), false);
+});
+
+test('回查缺少 isBot 时只兼容真实本机提及，不忽略伪造文本、其他人或正文变化', async t => {
+  const e = await setup(t);
+  const name = '星星助手';
+  const cases = [
+    [`${fuzzy}@${name}`, [{ name }], true], [`@${name}${fuzzy}`, [{ name }], true],
+    [`@${name} ${fuzzy}`, [{ name }], true], [`${fuzzy} @${name}`, [{ name }], true],
+    [`${fuzzy}@${name}`, [], false], [`${fuzzy}@${name}`, [{ name, openId: 'ou_other' }], false],
+    [`修改过@${name}`, [{ name }], false], [`${fuzzy}@其他人`, [{ name: '其他人' }], false],
+    [undefined, [{ name }], false],
+  ];
+  for (const [i, [content, mentions, allowed]] of cases.entries()) {
+    const id = `mention-${i}`;
+    await e.message(fuzzy, id, { mentions: [{ name, openId: 'ou_lead', isBot: true }] });
+    Object.assign(e.originals.get(id), { content, mentions, chatId: '' });
+    await e.click(i, 1);
+    await until(() => e.edits.length > i);
+    assert.match(JSON.stringify(e.edits[i].card), allowed ? /加入单人队列/ : /无法核实/);
+  }
+  await until(() => e.calls.length === 4);
+  assert.equal((await e.projects()).length, 0);
 });
 
 test('仅 Manager 走普通执行队列，不能调用 Relay；暂不执行不启动模型', async t => {
@@ -800,12 +862,12 @@ test('禁止执行、讨论分工、举例和复述都不能构成授权', () =>
       assert.equal(classifyIntent(text, mode, members), 'ordinary', text);
     }
   }
-  assert.equal(classifyIntent('你们三个协作完成这个需求'), 'dispatch');
+  assert.equal(classifyIntent('你们三个协作完成这个需求'), 'proposal');
   assert.equal(classifyIntent('这个需求比较复杂，帮我好好研究一下。'), 'suggest');
   assert.equal(classifyIntent('帮我把这个方案做完整一点，最好能保证没有逻辑漏洞。'), 'suggest');
   assert.equal(classifyIntent('你看看这个项目怎么推进比较好。'), 'suggest');
-  assert.equal(classifyIntent('让河流助手负责输出，山峰助手负责审核。', 'smart', members), 'dispatch');
-  assert.notEqual(classifyIntent('让山峰助手负责输出，河流助手负责审核。', 'smart', members), 'dispatch');
+  assert.equal(classifyIntent('让河流助手负责输出，山峰助手负责审核。', 'smart', members), 'proposal');
+  assert.notEqual(classifyIntent('让山峰助手负责输出，河流助手负责审核。', 'smart', members), 'proposal');
 });
 
 test('谨慎、智能、主动按团队独立保存，普通讨论不发卡，未建队保留普通会话', async t => {
@@ -827,7 +889,10 @@ test('谨慎、智能、主动按团队独立保存，普通讨论不发卡，�
   assert.equal(e.sent.filter(s => s.payload.card).length, 1);
   assert.equal((await e.projects()).length, 0);
   await e.message('帮我设计一个复杂的推广方案', 'new');
-  assert.equal((await e.projects()).length, 1);
+  assert.equal(e.sent.filter(s => s.payload.card).length, 2);
+  assert.equal((await e.projects()).length, 0);
+  await e.click(e.sent.length - 1, 0);
+  await until(async () => (await e.projects()).length === 1);
 });
 
 test('重复文字确认不串单；多个候选要求点卡片', async t => {
