@@ -44,7 +44,7 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
     await channel.send(task.chatId, { markdown: state }, { replyTo: task.messageId, replyInThread: true });
   }
 
-  async function offer(task, intent = 'refresh') {
+  async function offer(task, intent = 'refresh', ctx) {
     const now = Date.now();
     // 判定前占位，重复投递不重复推理，判定期间允许在本话题取消。
     const { changes } = await db.run(`INSERT OR IGNORE INTO team_proposals
@@ -53,19 +53,15 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
     if (!changes) return true;
     if (intent === 'assess' || intent === 'suggest') {
       const result = await assessIntent(service, task.requirement, task.id, log);
-      if (intent === 'assess' && result.intent === 'ordinary' && task.sources.length === 1) {
+      if (result.intent !== 'suggest' && task.sources.length === 1) {
         const released = await db.run(`UPDATE team_proposals SET status='cancelled',payload_json='{}'
           WHERE proposal_id=? AND status='pending'`, [task.id]);
+        if (released.changes && result.intent === 'clarify') ctx.needsClarification = true;
         return !released.changes;
       }
-      if (!result.uncertain) task.question = result.question;
-      task.uncertain = result.uncertain;
+      // 更新已有提案时不能因判定不可用而清除上次的待澄清问题。
+      if (!result.unavailable) task.question = result.question;
       if (!await db.get(`SELECT 1 FROM team_proposals WHERE proposal_id=? AND status='pending'`, [task.id])) return true;
-    }
-    if (intent === 'dispatch') {
-      if (await claim(task, 'team')) await execute(task, 'team');
-      else if (await cancel(task)) await report(task, '团队状态发生变化，未执行。请核对后重发。');
-      return true;
     }
     try {
       const sent = await channel.send(task.chatId, { card: proposalCard(task) }, { replyTo: task.messageId, replyInThread: true });
@@ -103,15 +99,19 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
   async function checkOriginal(task) {
     for (const { messageId, text, botMention = task.botMention } of task.sources) {
       const msg = await channel.fetchMessage(messageId);
-      if (msg?.messageId !== messageId || msg.senderId !== task.senderId || (msg.chatId && msg.chatId !== task.chatId)) return false;
-      let content = msg.content.trim();
+      if (msg?.messageId !== messageId || msg.senderId !== task.senderId || (msg.chatId && msg.chatId !== task.chatId) || typeof msg.content !== 'string') return false;
+      let content = msg.content;
       for (const mention of msg.mentions || []) {
         if (mention.isBot && mention.name) content = content.replace(`@${mention.name}`, ' ');
       }
       const normalized = content.replace(/[ \t]+/g, ' ').trim();
       const original = text.replace(/[ \t]+/g, ' ').trim();
-      // 部分 SDK 的消息回查仅有 mention.name，无法标出 isBot；仅容许原始入站的本 Bot 前缀。
-      if (normalized !== original && !(botMention && normalized === `@${botMention} ${original}`)) return false;
+      // 消息回查可能丢失 mention 的 bot 标记；仅容许入站消息记录的本 Bot 提及位于首尾。
+      if (normalized === original) continue;
+      if (!botMention || !msg.mentions?.some(m => m.name === botMention && !m.openId)) return false;
+      const tag = `@${botMention}`;
+      if (!(normalized.startsWith(tag) && normalized.slice(tag.length).trimStart() === original) &&
+          !(normalized.endsWith(tag) && normalized.slice(0, -tag.length).trimEnd() === original)) return false;
     }
     return true;
   }
@@ -307,14 +307,17 @@ export function createTaskIntake({ service, channel, enqueueSolo, log }) {
       sources.unshift(...old.sources);
       question = old.question;
       intent = 'suggest';
-    } else if (intent === 'ordinary' || (ctx.collabProgress && semantic && /[？?]|解释|怎么|为何|原因|情况/.test(text))) return false;
+    } else if (intent === 'ordinary' || (semantic && (root !== msg.messageId || ctx.collabProgress))) {
+      // 优先处理已有提案的补充；其余话题续聊由原会话理解，不把片段当作独立需求。
+      return false;
+    }
     if (msg.resources?.length) { await say('团队派单当前只支持文字，请把附件中的必要内容补充为文字。未启动任务。'); return true; }
     if (!team.workerBotIds.some(w => team.reviewerBotIds.some(r => w !== r))) throw new Error('需要独立审查人');
     const requirement = sources.map(s => s.text).join('\n需求更新：');
     const assigned = assignments(requirement, members);
     return offer({ id, root, sources, assigned, question, messageId: msg.messageId, rootId: msg.rootId, threadId: msg.threadId,
       senderId, chatId, owner: team.ownerUserId, teamId: team.teamId, tenantId: team.tenantId,
-      version: team.configVersion, members, requirement }, intent);
+      version: team.configVersion, members, requirement }, intent, ctx);
   }
   return { action, handle };
 }
