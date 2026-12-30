@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
-import { listDshModels, parseProviderModels, prepareDshHome, runDshTask } from '../src/dsh.js';
+import { listDshModels, parseProviderModels, prepareDshHome, resolveModelProvider, runDshTask } from '../src/dsh.js';
 import { legacyDshRuntime } from '../src/agent-runtime.js';
 import { createBridge } from '../src/bridge.js';
 
@@ -139,7 +139,9 @@ test('DSH 重启和切换默认模型保留已导入的 provider，守卫只注�
 
 test('DSH 新建 patch 含默认模型及守卫；已有 patch 异常不覆盖、不输出原文', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-patch-'));
+  const oldHome = process.env.HOME;
   try {
+    process.env.HOME = dir;
     const dsh = { home: dir, provider: 'p', model: 'm' };
     const file = join(dir, 'profiles', 'headless', 'cordis.patch.yml');
     prepareDshHome(dsh);
@@ -153,6 +155,8 @@ test('DSH 新建 patch 含默认模型及守卫；已有 patch 异常不覆盖�
       assert.equal(readFileSync(file, 'utf8'), bad);
     }
   } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -279,6 +283,98 @@ process.stdin.on('end', () => {
     assert.equal(existsSync(result.patchPath), false);
     assert.equal(existsSync(join(result.patchPath, '..')), false);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Bridge 同步 settings 中的新 provider，并可选 ChatGPT 模型通过对应 provider 调用', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-dsh-provider-sync-'));
+  const oldHome = process.env.HOME;
+  try {
+    process.env.HOME = dir;
+    const home = join(dir, 'bridge');
+    const profile = join(home, 'profiles', 'headless');
+    mkdirSync(profile, { recursive: true });
+    const settings = [
+      'llm-pi-ai:',
+      '  providers:',
+      '    magpie:',
+      '      api: openai-completions',
+      '      baseURL: http://127.0.0.1:3425/v1',
+      '      models:',
+      '        - id: auto/gpt-6.3-astra',
+      '          name: GPT-6.3 Astra · routing group',
+      '        - id: nag-lumosolo/deepseek-flash',
+      '          name: DeepSeek Flash',
+      '    magpie-responses:',
+      '      api: openai-responses',
+      '      baseURL: http://127.0.0.1:3425/v1',
+      '      models:',
+      '        - id: codex/gpt-6.3-astra',
+      '          name: GPT-6.3 Astra · ChatGPT',
+      '',
+    ].join('\n');
+    mkdirSync(join(dir, '.dsh'), { recursive: true });
+    writeFileSync(join(dir, '.dsh', 'settings.yaml'), settings);
+    writeFileSync(join(home, 'settings.yaml.imported'), settings);
+    const dsh = { home, provider: 'magpie', model: 'nag-lumosolo/deepseek-flash' };
+    const patchFile = join(profile, 'cordis.patch.yml');
+    writeFileSync(patchFile, [
+      '- id: agent-default-model',
+      '  config: { provider: magpie, model: nag-lumosolo/deepseek-flash }',
+      '- insert:',
+      '    - id: lark-dsh-guard',
+      '      name: ./lark-dsh-guard.mjs',
+      '- id: llm-pi-ai',
+      '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+      '  config:',
+      '    providers:',
+      '      magpie:',
+      '        models:',
+      '          - id: old-model',
+      '',
+    ].join('\n'));
+
+    prepareDshHome(dsh);
+    const synced = parse(readFileSync(patchFile, 'utf8'));
+    const llm = synced.find((row) => row.id === 'llm-pi-ai');
+    assert.ok(llm.config.providers.magpie.models.some((m) => m.id === 'auto/gpt-6.3-astra'));
+    assert.equal(llm.config.providers['magpie-responses'].api, 'openai-responses');
+    assert.deepEqual(listDshModels(dsh).map((m) => m.model), [
+      'auto/gpt-6.3-astra',
+      'nag-lumosolo/deepseek-flash',
+      'codex/gpt-6.3-astra',
+    ]);
+    assert.equal(resolveModelProvider(dsh, 'codex/gpt-6.3-astra'), 'magpie-responses');
+    assert.equal(resolveModelProvider(dsh, 'auto/gpt-6.3-astra'), 'magpie');
+
+    const capture = join(dir, 'capture.json');
+    const executable = makeFakeDsh(
+      dir,
+      `const fs = require('node:fs');
+const args = process.argv.slice(2);
+const idx = args.indexOf('--patch');
+const patchPath = idx >= 0 ? args[idx + 1] : null;
+const patch = patchPath ? fs.readFileSync(patchPath, 'utf8') : null;
+process.stdin.resume();
+process.stdin.on('end', () => {
+  fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ args, patch }));
+  process.stdout.write(JSON.stringify({ type: 'session', sessionId: 's', cwd: process.cwd() }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'final', sessionId: 's', reason: { kind: 'completed' }, text: 'ok' }) + '\\n');
+});`,
+    );
+    const run = runDshTask({ ...dsh, executable, installDir: join(dir, 'install') }, {
+      task: 'ping',
+      cwd: dir,
+      model: 'codex/gpt-6.3-astra',
+    });
+    await run.done;
+    const result = JSON.parse(readFileSync(capture, 'utf8'));
+    assert.match(result.patch, /provider: "magpie-responses"/);
+    assert.match(result.patch, /model: "codex\/gpt-6.3-astra"/);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
     rmSync(dir, { recursive: true, force: true });
   }
 });

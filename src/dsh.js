@@ -15,6 +15,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 export const DEFAULT_PROVIDER = 'magpie';
 export const DEFAULT_MODEL = 'nag-lumosolo/deepseek-flash';
@@ -154,14 +155,64 @@ export function readDshSettingsText(dsh) {
   return null;
 }
 
-/** 列出当前 DSH provider 下配置的模型，供 /model 选择。 */
+function readSettingsProviders(settingsText) {
+  if (!settingsText) return null;
+  try {
+    const doc = parseDocument(settingsText, { prettyErrors: false, logLevel: 'silent' });
+    if (doc.errors.length || doc.warnings.length) return null;
+    const data = doc.toJSON();
+    const providers = data?.['llm-pi-ai']?.providers;
+    if (!providers || typeof providers !== 'object' || Array.isArray(providers)) return null;
+    return providers;
+  } catch {
+    return null;
+  }
+}
+
+/** 列出当前 DSH 设置中可用的模型（优先默认 provider），供 /model 选择。 */
 export function listDshModels(dsh) {
   const text = readDshSettingsText(dsh);
   if (!text) return [];
-  return parseProviderModels(text, dsh.provider).map((item) => ({
-    model: item.id,
-    label: item.name || item.id,
-  }));
+  const providers = readSettingsProviders(text);
+  if (!providers) {
+    return parseProviderModels(text, dsh.provider).map((item) => ({
+      model: item.id,
+      label: item.name || item.id,
+    }));
+  }
+  const order = [dsh.provider, ...Object.keys(providers).filter((name) => name !== dsh.provider)];
+  const seen = new Set();
+  const out = [];
+  for (const name of order) {
+    const models = providers[name]?.models;
+    if (!Array.isArray(models)) continue;
+    for (const item of models) {
+      if (!item || typeof item.id !== 'string' || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push({ model: item.id, label: item.name || item.id });
+    }
+  }
+  return out;
+}
+
+/** 查找模型所在 provider，未找到时回退到默认 provider。 */
+export function resolveModelProvider(dsh, model) {
+  // 只读取本 profile 的 settings（prepareDshHome 已负责把用户设置软链进来），
+  // 避免测试或未导入设置的 profile 误读全局 ~/.dsh。
+  const localSettings = dsh?.home
+    ? ['settings.yaml', 'settings.yaml.imported'].map((name) => {
+      try { return readFileSync(join(dsh.home, name), 'utf8'); } catch { return null; }
+    }).find((value) => value != null)
+    : null;
+  const providers = readSettingsProviders(localSettings);
+  if (!providers || !model) return dsh.provider;
+  const inProvider = (name) => Array.isArray(providers[name]?.models) &&
+    providers[name].models.some((item) => item?.id === model);
+  if (inProvider(dsh.provider)) return dsh.provider;
+  for (const name of Object.keys(providers)) {
+    if (inProvider(name)) return name;
+  }
+  return dsh.provider;
 }
 
 const APP_DIR_CANDIDATES = [
@@ -196,7 +247,7 @@ export function resolveDsh(config, stateDir) {
   };
 }
 
-// DSH 也会把已导入的供应商写进这个文件，桥只维护默认模型和守卫。
+// DSH 也会把已导入的供应商写进这个文件，桥维护默认模型、守卫和最新 provider 列表。
 function updateHeadlessPatch(file, dsh) {
   const original = existsSync(file) ? readFileSync(file, 'utf8') : '[]';
   const invalid = () => new Error('DSH headless patch 格式异常，已保留原文件');
@@ -204,11 +255,15 @@ function updateHeadlessPatch(file, dsh) {
   if (doc.errors.length || doc.warnings.length || !isSeq(doc.contents)) throw invalid();
   let model;
   let guard;
+  let llmRow;
   for (const row of doc.contents.items) {
     if (!isMap(row)) throw invalid();
     if (row.get('id') === 'agent-default-model') {
       if (model || !isMap(row.get('config'))) throw invalid();
       model = row.get('config');
+    }
+    if (row.get('id') === 'llm-pi-ai' || row.get('name') === '@deepseek-ai/dsh-llm-pi-ai') {
+      if (!llmRow) llmRow = row;
     }
     if (!row.has('insert')) continue;
     const entries = row.get('insert');
@@ -219,10 +274,30 @@ function updateHeadlessPatch(file, dsh) {
       guard = entry;
     }
   }
+  // 模型定义属于用户级 DSH 设置；Bridge 启动时同步到 headless patch，
+  // 这样 Magpie/桌面 DSH 新增模型或 provider（如 magpie-responses）无需重装。
+  const providers = readSettingsProviders(readDshSettingsText(dsh));
+  let providersChanged = false;
+  if (providers && Object.keys(providers).length > 0) {
+    if (llmRow) {
+      const llmConfig = llmRow.get('config');
+      if (!isMap(llmConfig)) throw invalid();
+      const current = llmConfig.get('providers');
+      const plain = current && typeof current.toJSON === 'function' ? current.toJSON() : current;
+      if (!isDeepStrictEqual(plain, providers)) {
+        llmConfig.set('providers', providers);
+        providersChanged = true;
+      }
+    } else {
+      doc.add({ id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers } });
+      providersChanged = true;
+    }
+  }
   const name = './lark-dsh-guard.mjs';
   const config = { provider: dsh.provider, model: dsh.model };
-  if (model?.get('provider') === config.provider && model.get('model') === config.model &&
-      guard?.get('name') === name) return;
+  const modelChanged = !(model?.get('provider') === config.provider && model.get('model') === config.model &&
+      guard?.get('name') === name);
+  if (!modelChanged && !providersChanged) return;
   if (model) {
     model.set('provider', config.provider);
     model.set('model', config.model);
@@ -295,13 +370,14 @@ export function runDshTask(dsh, opts) {
   let patchDir = null;
   let patchPath = null;
   if (activeModel && activeModel !== dsh.model) {
+    const activeProvider = resolveModelProvider(dsh, activeModel);
     patchDir = mkdtempSync(join(tmpdir(), 'lark-dsh-model-'));
     patchPath = join(patchDir, 'model.patch.yml');
     const patch = [
       '# generated by lark-dsh-bridge — per-run model override',
       '- id: agent-default-model',
       '  config:',
-      `    provider: ${JSON.stringify(dsh.provider)}`,
+      `    provider: ${JSON.stringify(activeProvider)}`,
       `    model: ${JSON.stringify(activeModel)}`,
       '',
     ].join('\n');

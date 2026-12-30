@@ -39,7 +39,7 @@ src/
   agent-process.js JSONL 子进程管理（stdin 任务、stderr、进程组停止）
   agent-utils.js   agent CLI 可执行文件定位与 shell 转义
   claude.js         Claude Code 适配（stream-json、session 续接、费用、干净访客配置）
-  dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装、模型列表与按任务 --patch 切换模型）
+  dsh.js         DSH headless 进程管理（JSON 事件流、session 续接、停止、guard 插件安装、模型/provider 同步、模型列表与按任务 --patch 切换模型）
   card.js        卡片 2.0 状态与渲染（agent 标签、streaming_mode、费用、停止按钮）
   card-session.js 卡片流式生命周期（终态一次更新、迟到更新忽略、失败隔离）
   db/            Node 24 内置 SQLite 存储（专用 Worker、迁移互斥与备份恢复）
