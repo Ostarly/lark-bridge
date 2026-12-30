@@ -6,7 +6,14 @@
 
 ## 快速开始：在本机跑通第一次私聊
 
-准备一台 Mac，安装 Git 和 [Node.js](https://nodejs.org/) 24 或更高版本（用 `node -v` 检查）。先确认 DeepSeek Harness.app 或 Claude Code CLI 能在本机正常回答问题，任选一个即可。
+**运行环境**
+
+- macOS，已安装 Git 和 [Node.js](https://nodejs.org/) ≥ 24.0.0（用 `node -v` 检查）。
+- 以下 Agent **二选一**，建议使用近期版本，并先确认能在本机正常回答问题：
+  - DeepSeek Harness.app：`0.4.0-rc.2` 已通过本机启动和权限守卫自检。
+  - Claude Code CLI：`2.1.222` 已在本机核对桥接所需的主要命令行参数。
+
+这两个 Agent 的版本号仅供参考，不是最低版本要求。
 
 ### 1. 创建飞书机器人
 
