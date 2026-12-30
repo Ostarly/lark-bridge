@@ -4,23 +4,43 @@
 
 **参与开发或提交 PR 前，必读 [开发与 PR 规范](CONTRIBUTING.md)。** 里面有功能对应的源码模块、测试入口和新功能拆分原则。
 
-## 快速开始
+## 快速开始：在本机跑通第一次私聊
 
-准备 macOS、Node.js 24 或更高版本，以及本机可用的 DeepSeek Harness.app 或 Claude Code CLI。
+准备一台 Mac，安装 Git 和 [Node.js](https://nodejs.org/) 24 或更高版本（用 `node -v` 检查）。先确认 DeepSeek Harness.app 或 Claude Code CLI 能在本机正常回答问题，任选一个即可。
 
-1. 在飞书开放平台创建自建应用，开启机器人能力。选择长连接订阅 `im.message.receive_v1`，申请 `im:message` 和 `im:message:send_as_bot` 权限并发布应用版本。
-2. 在仓库根目录安装依赖。以下命令只在默认配置不存在时创建文件，已有配置保持不变。
+### 1. 创建飞书机器人
 
-   ```bash
-   npm ci
-   mkdir -p ~/.lark-dsh-bridge
-   if [ ! -e ~/.lark-dsh-bridge/config.json ]; then
-     install -m 600 config.example.json ~/.lark-dsh-bridge/config.json
-   fi
-   ```
+在[飞书开放平台](https://open.feishu.cn/app)创建企业自建应用，添加「机器人」能力。在「权限管理」申请收发消息所需的 `im:message`、`im:message:send_as_bot` 和流式卡片所需的 `cardkit:card:write`。打开「凭证与基础信息」待用，等本机连上飞书后再配置事件订阅。
 
-3. 编辑 `~/.lark-dsh-bridge/config.json`，填写 `appId`、`appSecret`、当前应用下本人的 `ownerOpenId` 和已存在的 `workspace`。默认使用 `dsh`，请核对供应商和模型。使用 Claude Code 时将 `agent` 改为 `claude`。国际版 Lark 还需将 `domain` 改为 `lark`。
-4. 运行 `npm start`。看到「飞书长连接已建立」后，私聊机器人发送 `/status` 核对身份和工作目录，再发一句普通消息验证模型回复。
+### 2. 安装并填写本机配置
+
+在终端粘贴以下命令。已下载仓库的用户直接在仓库根目录从 `npm ci` 开始。已有的配置文件会保留。
+
+```bash
+git clone https://github.com/Ostarly/lark-bridge.git
+cd lark-bridge
+npm ci
+mkdir -p ~/.lark-dsh-bridge
+if [ ! -e ~/.lark-dsh-bridge/config.json ]; then
+  install -m 600 config.example.json ~/.lark-dsh-bridge/config.json
+fi
+open -t ~/.lark-dsh-bridge/config.json
+```
+
+在打开的 `config.json` 里改好以下几项并保存。密钥只填在这个本机文件里。
+
+- `appId`、`appSecret` 填「凭证与基础信息」里的 App ID 和 App Secret。国际版 Lark 还需把 `domain` 改为 `lark`。
+- `ownerOpenId` 填本人在**这个应用**下的 Open ID（`ou_` 开头）。可在[飞书 API 调试台](https://open.feishu.cn/api-explorer/)选中该应用，用「获取用户 ID」选择自己并复制 Open ID。
+- `workspace` 填要让机器人工作的已有文件夹。可以在终端输入 `pwd`，复制当前目录的完整路径。
+- 用 Claude Code 就把 `agent` 改为 `claude`。用 DeepSeek Harness 则保留 `dsh`，把 `dsh.provider` 和 `dsh.model` 改成本机可用的供应商和模型。
+
+### 3. 启动并验证
+
+1. 在刚才的终端运行 `npm start`。看到「飞书长连接已建立」后，保持终端运行。
+2. 回到开放平台，在「事件与回调」选择「使用长连接接收事件」，保存后添加「接收消息」事件 `im.message.receive_v1`。创建并发布应用版本，确保可用范围包含自己。
+3. 在飞书私聊机器人，发送 `/status`，确认角色是「本人（读写）」且工作目录正确。再发「请只回复 OK」，收到 `OK` 就跑通了。
+
+**想关掉终端后继续用？** 先按 `Ctrl+C` 停止前台进程，再运行 `node bin/lark-bridge service install`，即可在后台启动并在登录时自启。[查看服务状态和日志](docs/configuration.md#常驻运行)
 
 **加群前确认访客范围。** 未单独设置的群默认允许访客使用，访客对本机只读。若希望逐群开放，将 `guest.openAllGroups` 设为 `false` 并重启，再由本人在目标群 @ 机器人发送 `/allow group`。云文档修改另有[授权规则](docs/permissions.md)。
 
